@@ -39,25 +39,21 @@ struct ModelDesc {
     void   (*deinit)(base::I2cDevice &bus); /**< Restore the sensor to its idle state. 把传感器恢复到空闲状态。 */
     /**
      * Read the model's common group delay from its filter registers and convert it
-     * into nanoseconds. A null pointer means the model has no documented delay, which
-     * the wrapper reports as Status::Unsupported. The call reads registers, so it must
-     * not run while the model is streaming.
-     * 从该型号的滤波寄存器读取公共群延迟并换算成纳秒。指针为空表示该型号没有文档化的
-     * 延迟，此时封装层报告 Status::Unsupported。本调用会读取寄存器，因此不得在该型号
-     * 出流期间执行。
+     * into nanoseconds. 
+     * 从该型号的滤波寄存器读取公共群延迟并换算成纳秒。
      */
     Status (*group_delay_ns)(base::I2cDevice &bus, uint64_t *delay_ns) = nullptr;
 };
 
 /**
- * Model-independent IMU wrapper around one I2C device.
- * 围绕一个 I2C 设备的与型号无关的 IMU 封装。
+ * IMU wrapper.
+ * IMU 封装。
  *
  * Construction opens the bus and probes registered models in registration order.
  * The object owns the I2C descriptor. It is not thread-safe; callers must serialize
  * configuration, streaming, and FIFO access.
- * 构造时打开总线，并按注册顺序探测已注册的型号。对象拥有该 I2C 描述符。它不是线程
- * 安全的；调用方必须串行化配置、出流与 FIFO 访问。
+ * 构造时打开总线，并按注册顺序探测已注册的型号。对象拥有该 I2C 描述符。无线程安全；
+ * 调用方必须串行化配置、出流与 FIFO 访问。
  */
 class Imu {
 public:

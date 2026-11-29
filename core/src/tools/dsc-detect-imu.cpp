@@ -1,7 +1,7 @@
 /**
  * @file dsc-detect-imu.cpp
- * @brief Detect registered IMU models at I2C address 0x68.
- * @brief 在 I2C 地址 0x68 探测已注册的 IMU 型号。
+ * @brief Detect registered IMU models.
+ * @brief 探测已注册的 IMU 型号。
  *
  * Usage: dsc detect imu [-b <bus...>]
  * 用法：dsc detect imu [-b <bus...>]
@@ -47,7 +47,7 @@ static void print_block(const char *indent, const char *text)
 int main(int argc, char **argv)
 {
     std::vector<int> buses;
-    const std::vector<int> addrs = {0x68};
+    const std::vector<int> addrs = {0x68, 0x69};
     for(int i = 1; i < argc; i++){
         if(strcmp(argv[i], "-b")){
             fprintf(stderr, "unknown option: %s\n", argv[i]);
