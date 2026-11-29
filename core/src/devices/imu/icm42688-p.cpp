@@ -1,5 +1,5 @@
 /**
- * @file icm42688.cpp
+ * @file icm42688-p.cpp
  * @brief ICM-42688-P implementation.
  * @brief ICM-42688-P 的实现。
  *
@@ -358,7 +358,7 @@ void deinit(base::I2cDevice &bus)
 
 // The definition must use extern: a namespace-scope const has internal linkage by default in C++
 // 定义必须使用 extern：在 C++ 中，命名空间作用域的 const 默认具有内部链接
-extern const ModelDesc kIcm42688 = {
+extern const ModelDesc kIcm42688P = {
     kWhoAmI,
     0x47,
     "ICM-42688-P",
@@ -387,7 +387,7 @@ extern const ModelDesc kIcm42688 = {
     group_delay_ns,
 };
 
-DSC_IMU_REGISTER_MODEL(kIcm42688);
+DSC_IMU_REGISTER_MODEL(kIcm42688P);
 
 } // namespace imu
 } // namespace dsc
