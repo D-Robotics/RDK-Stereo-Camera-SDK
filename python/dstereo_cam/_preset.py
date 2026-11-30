@@ -1,4 +1,4 @@
-"""Ready-made configurations for known hardware.
+"""Python equivalents of the C presets in core/include/dstereo_cam_define.h."""
 
 Mirrors ``DSC_CONFIG_*`` in ``core/include/dstereo_cam_define.h``.  One function
 per C macro, setting exactly what that macro sets, so the two can be compared

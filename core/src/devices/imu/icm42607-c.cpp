@@ -1,37 +1,18 @@
 /**
- * @file icm42607.cpp
- * @brief ICM-42607-C implementation (the part fitted to A1P).
- * @brief ICM-42607-C 的实现（A1P 上装配的型号）。
+ * @file icm42607-c.cpp
+ * @brief ICM-42607-C implementation.
+ * @brief ICM-42607-C 的实现。
  *
- * The register map differs from the ICM-42688-P one in icm42688.cpp, so the two models do
- * not share code.  Two differences matter here:
- * 本型号的寄存器映射与 icm42688.cpp 中 ICM-42688-P 的不同，因此两个型号不共享代码。
- * 这里有两处差异值得注意：
- *
- *   - the configuration registers live at 0x1F..0x28 instead of 0x4E..0x5F, the FIFO
- *     count sits at 0x3D and the data port at 0x3F;
- *   - the FIFO enable bits (accelerometer, gyroscope, F-SYNC timestamp) are not in bank 0
- *     at all but in MREG1, which is reached indirectly through BLK_SEL_W / MADDR_W / M_W
- *     (0x79/0x7A/0x7B).  Without writing MREG1 FIFO_CONFIG5 no packet ever reaches the
- *     FIFO, which reads back as "count 0" while the data registers keep updating.
- *   - 配置寄存器位于 0x1F..0x28，而不是 0x4E..0x5F，FIFO 计数位于 0x3D，数据端口位于 0x3F；
- *   - FIFO 使能位（加速度计、陀螺仪、F-SYNC 时间戳）完全不在 bank 0 中，而在 MREG1 中，
- *     需通过 BLK_SEL_W / MADDR_W / M_W（0x79/0x7A/0x7B）间接访问。如果不写 MREG1 的
- *     FIFO_CONFIG5，任何数据包都不会进入 FIFO，此时读回的计数为 0，而数据寄存器仍在更新。
- *
- * Per MREG1 FDATA, the FIFO record is Packet 3 (datasheet section "13 FIFO"): one header
- * byte, accelerometer XYZ, gyroscope XYZ, a two byte timestamp and one byte of
- * temperature, 16 bytes in total.
- * 按 MREG1 的 FDATA 说明，FIFO 记录为 Packet 3（数据手册“13 FIFO”一节）：一个头部字节、
- * 加速度计 XYZ、陀螺仪 XYZ、两字节时间戳和一个字节温度，共 16 字节。
+ * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
+ * Copyright (c) 2026 D-Robotics.
+ * SPDX-License-Identifier: MIT
+ * See the LICENSE file in the project root for the full license text.
  */
+#include "devices/imu/imu.hpp"
 
-#include <cstring>
-#include <vector>
 #include <unistd.h>
 
-#include "base/i2c/i2c.hpp"
-#include "devices/imu/imu.hpp"
+#include <vector>
 
 namespace dsc {
 namespace imu {
