@@ -3,12 +3,6 @@
  * @brief UNION stereo (no IMU), fisheye, v1.3, rotation 0 deg, 4 distortion coefficients.
  * @brief UNION 双目（无 IMU），鱼眼，v1.3，旋转 0 度，4 个畸变系数。
  *
- * The camera calibration uses the same byte layout as UNION V1.2: double-precision
- * intrinsics, distortion coefficients and stereo extrinsics. The identification header
- * selects V1.3 without an IMU, so no IMU area is required or interpreted.
- * 相机标定使用与 UNION V1.2 相同的字节布局：双精度内参、畸变系数与双目外参。识别头部
- * 声明的是不含 IMU 的 V1.3，因此不需要也不解析 IMU 区。
- *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
  * SPDX-License-Identifier: MIT
