@@ -3,7 +3,6 @@
  * @brief SZYGSJKJ stereo (no IMU), pinhole, v1.1, rotation index 1 (=90 deg), 8 distortion coefficients.
  * @brief SZYGSJKJ 双目（无 IMU），针孔，v1.1，旋转索引 1（=90 度），8 个畸变系数。
  *
- *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
  * SPDX-License-Identifier: MIT

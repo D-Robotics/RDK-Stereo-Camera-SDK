@@ -52,7 +52,7 @@
     .imu_config = {                                                         \
         .bus = {4, 6}, .bus_num = 2, .addr = 0x68,                          \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {4, 6}, .bus_num = 2, .addr = 0x50 },         \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
@@ -76,15 +76,12 @@
     .imu_config = {                                                         \
         .bus_num = 0, .addr = 0x68,                                         \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {4, 6}, .bus_num = 2, .addr = 0x50 },         \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
 }
-/* A1: the same SC132GS stereo pair as the A1P without the IMU, so the pipeline
-   starts streaming directly instead of waiting for the F-SYNC handshake.
-   A1：与 A1P 相同的 SC132GS 双目模组，只是不含 IMU，因此管线直接开始出流；
-   而不必等待 F-SYNC 握手。 */
+
 #define DSC_CONFIG_A1(mode_, width_, height_, fps_, odr_) {                 \
     .camera_config = {                                                      \
         .bus = {4, 6}, .bus_num = 2,                                        \
@@ -102,15 +99,12 @@
     .imu_config = {                                                         \
         .bus_num = 0, .addr = 0x68,                                         \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {4, 6}, .bus_num = 2, .addr = 0x50 },         \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
 }
 
-/* A1P: SC132GS stereo pair, 70 mm baseline, IMU (ICM-42607) with its
-   F-SYNC input wired to the right eye.
-   A1P：SC132GS 双目模组，70 mm 基线，IMU（ICM-42607）的 F-SYNC 输入接到右目。 */
 #define DSC_CONFIG_A1P(mode_, width_, height_, fps_, odr_) {         \
     .camera_config = {                                                      \
         .bus = {4, 6}, .bus_num = 2,                                        \
@@ -128,7 +122,7 @@
     .imu_config = {                                                         \
         .bus = {4, 6}, .bus_num = 2, .addr = 0x68,                          \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {4, 6}, .bus_num = 2, .addr = 0x50 },         \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
@@ -152,7 +146,7 @@
     .imu_config = {                                                         \
         .bus = {2}, .bus_num = 1, .addr = 0x68,                             \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {2}, .bus_num = 1, .addr = 0x50 },            \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
@@ -176,7 +170,7 @@
     .imu_config = {                                                         \
         .bus_num = 0, .addr = 0x68,                                         \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {1, 2}, .bus_num = 2, .addr = 0x50 },         \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
@@ -199,7 +193,7 @@
     .imu_config = {                                                         \
         .bus = {5}, .bus_num = 1, .addr = 0x68,                             \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {5}, .bus_num = 1, .addr = 0x50 },            \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
@@ -223,14 +217,12 @@
     .imu_config = {                                                         \
         .bus_num = 0, .addr = 0x68,                                         \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {4, 5}, .bus_num = 2, .addr = 0x50 },         \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
 }
 
-/* A1P on RDKS100: SC132GS stereo pair with the ICM-42607 IMU on bus 2.
-   RDKS100 上的 A1P：SC132GS 双目模组，ICM-42607 IMU 接在总线 2 上。 */
 #define DSC_CONFIG_RDKS100_A1P(mode_, width_, height_, fps_, odr_) {      \
     .camera_config = {                                                      \
         .bus = {1, 2}, .bus_num = 2,                                        \
@@ -248,15 +240,13 @@
     .imu_config = {                                                         \
         .bus = {2}, .bus_num = 1, .addr = 0x68,                             \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {2}, .bus_num = 1, .addr = 0x50 },            \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
     .imu_fifo    = { .depth = 1024, .mode = DSC_FIFO_DROP_OLD },          \
 }
 
-/* A1 on RDKS100: A1P without the IMU.
-   RDKS100 上的 A1：A1P 去掉 IMU。 */
 #define DSC_CONFIG_RDKS100_A1(mode_, width_, height_, fps_, odr_) {       \
     .camera_config = {                                                      \
         .bus = {1, 2}, .bus_num = 2,                                        \
@@ -274,14 +264,12 @@
     .imu_config = {                                                         \
         .bus_num = 0, .addr = 0x68,                                         \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {2}, .bus_num = 1, .addr = 0x50 },            \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
 }
 
-/* A1P on RDKS600: SC132GS stereo pair with the ICM-42607 IMU on bus 5.
-   RDKS600 上的 A1P：SC132GS 双目模组，ICM-42607 IMU 接在总线 5 上。 */
 #define DSC_CONFIG_RDKS600_A1P(mode_, width_, height_, fps_, odr_) {      \
     .camera_config = {                                                      \
         .bus = {4, 5}, .bus_num = 2,                                        \
@@ -299,15 +287,13 @@
     .imu_config = {                                                         \
         .bus = {5}, .bus_num = 1, .addr = 0x68,                             \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {5}, .bus_num = 1, .addr = 0x50 },            \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
     .imu_fifo    = { .depth = 1024, .mode = DSC_FIFO_DROP_OLD },          \
 }
 
-/* A1 on RDKS600: A1P without the IMU.
-   RDKS600 上的 A1：A1P 去掉 IMU。 */
 #define DSC_CONFIG_RDKS600_A1(mode_, width_, height_, fps_, odr_) {       \
     .camera_config = {                                                      \
         .bus = {4, 5}, .bus_num = 2,                                        \
@@ -325,7 +311,7 @@
     .imu_config = {                                                         \
         .bus_num = 0, .addr = 0x68,                                         \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
-        .bw_sel = 0,                                                        \
+        .bw_sel = 1,                                                        \
     },                                                                      \
     .eeprom_config = { .bus = {5}, .bus_num = 1, .addr = 0x50 },            \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
