@@ -62,7 +62,7 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
     attr.vin_node_attr.cim_attr.y_uv_swap     = 0;
 
     attr.vin_node_attr.cim_attr.func.enable_frame_id   = 1;
-    attr.vin_node_attr.cim_attr.func.set_init_frame_id = 0;
+    attr.vin_node_attr.cim_attr.func.set_init_frame_id = 1;
     attr.vin_node_attr.cim_attr.func.enable_pattern    = 0;
 
     attr.vin_node_attr.cim_attr.rdma_input.rdma_en = 0;
