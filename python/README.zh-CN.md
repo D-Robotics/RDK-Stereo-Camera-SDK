@@ -23,9 +23,11 @@
 | 型号 | IMU | RDK X5 | RDK S100 | RDK S600 |
 | --- | --- | --- | --- | --- |
 | GS130W | 无 | 支持 | 支持 | 支持 |
-| GS130WI | 有，ICM42688-P | 支持 | 支持 | 支持 |
-| A1 | 无 | 支持 | 支持 | 支持 |
-| A1P | 有，ICM-42607-C | 支持 | 支持 | 支持 |
+| GS130WI | 有 | 支持 | 支持 | 支持 |
+| A1 | 无 | 支持 | 预设 | 预设 |
+| A1P | 有，ICM-42607-C | 支持 | 预设 | 预设 |
+
+**支持**表示已在对应平台完成构建和运行；**预设**表示配置已提供，但尚未完成实机验证。
 
 ## 依赖
 
@@ -154,7 +156,7 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 | 节 | 字段 |
 | --- | --- |
 | `camera_config` | `bus`、`left_addr`、`right_addr`、`sensor_width`、`sensor_height`、`fps`、`line_length`、`frame_length`、`tuning_file`、`output_width`、`output_height`、`mode`、`stereo_layout`、`bus_mipi_rx`、`bus_reset_gpio`、`fsync_camera` |
-| `imu_config` | `bus`、`addr`、`odr_hz`、`accel_fsr_g`、`gyro_fsr_dps`、`bw_sel` |
+| `imu_config` | `bus`、`addr`、`odr_hz`、`accel_fsr_g`、`gyro_fsr_dps`、`accel_bw_sel`、`gyro_bw_sel` |
 | `eeprom_config` | `bus`、`addr` |
 | `camera_fifo` | `depth`、`mode` |
 | `imu_fifo` | `depth`、`mode` |
