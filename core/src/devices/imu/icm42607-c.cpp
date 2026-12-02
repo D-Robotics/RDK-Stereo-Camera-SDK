@@ -293,12 +293,47 @@ bool full(base::I2cDevice &bus)
     return (val & 0x02) != 0;   // INT_STATUS bit1 = FIFO_FULL (auto-cleared on read) INT_STATUS bit1 = FIFO_FULL（读取时自动清除）
 }
 
-// No compensation until the filter delay is confirmed for this model.
-// 在本型号的滤波延迟得到确认之前，不做补偿。
-Status group_delay_ns(base::I2cDevice &, uint64_t *delay_ns)
+// DC signal-path group delay (Table 3), in milliseconds, including bypass.
+// 表 3 的信号链直流群延迟，单位毫秒，包含旁路档。
+struct DelayRow {
+    uint8_t odr;
+    uint8_t ms[kBwSelCount];
+};
+constexpr DelayRow kGroupDelay[] = {
+    // ODR code (Hz)          UI filter bandwidth code: 0 .. 7
+    {0x05, { 1,  1,  2,  3,  3,  5,  7, 10}}, // 1600 Hz
+    {0x06, { 1,  2,  2,  3,  4,  5,  7, 10}}, //  800 Hz
+    {0x07, { 2,  2,  3,  3,  4,  6,  8, 11}}, //  400 Hz
+    {0x08, { 3,  3,  4,  5,  6,  7,  9, 12}}, //  200 Hz
+    {0x09, { 5,  6,  6,  7,  8, 10, 11, 15}}, //  100 Hz
+    {0x0A, {10, 11, 11, 12, 13, 15, 16, 20}}, //   50 Hz
+    {0x0B, {20, 21, 21, 22, 23, 25, 26, 30}}, //   25 Hz
+    {0x0C, {40, 41, 41, 42, 43, 45, 46, 50}}, // 12.5 Hz
+};
+
+Status group_delay_ns(base::I2cDevice &bus, uint64_t *delay_ns)
 {
     if(!delay_ns)return Status::ParamError;
-    *delay_ns = 0;
+
+    uint8_t gyro_config0 = 0, accel_config0 = 0, gyro_config1 = 0, accel_config1 = 0;
+    if(bus.read(kGyroConfig0, &gyro_config0) != Status::Ok ||
+       bus.read(kAccelConfig0, &accel_config0) != Status::Ok ||
+       bus.read(kGyroConfig1, &gyro_config1) != Status::Ok ||
+       bus.read(kAccelConfig1, &accel_config1) != Status::Ok)
+        return Status::HwError;
+
+    const uint8_t gyro_odr  = gyro_config0 & 0x0F;
+    const uint8_t accel_odr = accel_config0 & 0x0F;
+    const uint8_t gyro_bw   = gyro_config1 & 0x07;
+    const uint8_t accel_bw  = accel_config1 & 0x07;
+
+    uint8_t gyro_delay = 0, accel_delay = 0;
+    for(const DelayRow &row : kGroupDelay){
+        if(row.odr == gyro_odr)gyro_delay = row.ms[gyro_bw];
+        if(row.odr == accel_odr)accel_delay = row.ms[accel_bw];
+    }
+    if(gyro_delay == 0 || gyro_delay != accel_delay)return Status::Unsupported;
+    *delay_ns = static_cast<uint64_t>(gyro_delay) * 1000000ULL;
     return Status::Ok;
 }
 
