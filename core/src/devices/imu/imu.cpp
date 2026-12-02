@@ -1,6 +1,7 @@
 /**
  * @file imu.cpp
  * @brief IMU model registry table and probe loop.
+ * @brief IMU 型号注册表与探测循环。
  *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
@@ -18,9 +19,10 @@ namespace {
 
 // Auto-populated model registry: each model file self-registers via
 // DSC_IMU_REGISTER_MODEL at static-init time.
+// 自动填充的型号注册表：每个型号文件在静态初始化阶段通过 DSC_IMU_REGISTER_MODEL 自行注册。
 std::vector<const ModelDesc *> &registry()
 {
-    static std::vector<const ModelDesc *> r;   // function-local static: safe init order
+    static std::vector<const ModelDesc *> r;   // function-local static: safe init order 函数内静态变量：初始化顺序安全
     return r;
 }
 
@@ -61,6 +63,13 @@ void Imu::stop(){desc_->stop(bus_);}
 Status Imu::read(ImuHwFifo16Packet *out, std::size_t cap, std::size_t *n_out){return desc_->read(bus_, out, cap, n_out);}
 
 bool Imu::full(){return desc_ && desc_->full(bus_);}
+
+Status Imu::group_delay_ns(uint64_t *delay_ns)
+{
+    if(!desc_ || !delay_ns)return Status::ParamError;
+    if(!desc_->group_delay_ns)return Status::Unsupported;
+    return desc_->group_delay_ns(bus_, delay_ns);
+}
 
 const char *Imu::name() const{return desc_->name;}
 
