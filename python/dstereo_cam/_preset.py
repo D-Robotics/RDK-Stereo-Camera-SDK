@@ -1,4 +1,4 @@
-"""Python equivalents of the C presets in core/include/dstereo_cam_define.h."""
+"""Python equivalents of the C presets in core/include/dstereo_cam_define.h.
 
 Mirrors ``DSC_CONFIG_*`` in ``core/include/dstereo_cam_define.h``.  One function
 per C macro, setting exactly what that macro sets, so the two can be compared
@@ -126,7 +126,7 @@ def DSC_CONFIG_RDKS100_GS130W(mode, width, height, fps, odr):
         mode=mode,
         stereo_layout=StereoLayout.NONE,
         bus_mipi_rx={1: 0, 2: 1},
-        bus_reset_gpio={},
+        bus_reset_gpio={1: 502, 2: 494},
         fsync_camera=CameraIndex.RIGHT,
     )
     values["imu_config"].update(
@@ -151,16 +151,16 @@ def DSC_CONFIG_RDKS100_GS130WI(mode, width, height, fps, odr):
         mode=mode,
         stereo_layout=StereoLayout.NONE,
         bus_mipi_rx={1: 0, 2: 1},
-        bus_reset_gpio={},
+        bus_reset_gpio={1: 502, 2: 494},
         fsync_camera=CameraIndex.RIGHT,
     )
     values["imu_config"].update(
-        bus=[2], addr=0x68,
+        bus=[1, 2], addr=0x68,
         odr_hz=odr,
         accel_fsr_g=16, gyro_fsr_dps=2000,
         bw_sel=1,
     )
-    values["eeprom_config"].update(bus=[2], addr=0x50)
+    values["eeprom_config"].update(bus=[1, 2], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
     values["imu_fifo"].update(depth=1024, mode=FifoMode.DROP_OLD)
     return values
@@ -176,7 +176,7 @@ def DSC_CONFIG_RDKS100_A1(mode, width, height, fps, odr):
         mode=mode,
         stereo_layout=StereoLayout.NONE,
         bus_mipi_rx={1: 0, 2: 1},
-        bus_reset_gpio={},
+        bus_reset_gpio={1: 502, 2: 494},
         fsync_camera=CameraIndex.RIGHT,
     )
     values["imu_config"].update(
@@ -185,7 +185,7 @@ def DSC_CONFIG_RDKS100_A1(mode, width, height, fps, odr):
         accel_fsr_g=16, gyro_fsr_dps=2000,
         bw_sel=1,
     )
-    values["eeprom_config"].update(bus=[2], addr=0x50)
+    values["eeprom_config"].update(bus=[1, 2], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
     values["imu_fifo"].update(depth=0, mode=FifoMode.DROP_NEW)
     return values
@@ -201,16 +201,16 @@ def DSC_CONFIG_RDKS100_A1P(mode, width, height, fps, odr):
         mode=mode,
         stereo_layout=StereoLayout.NONE,
         bus_mipi_rx={1: 0, 2: 1},
-        bus_reset_gpio={},
+        bus_reset_gpio={1: 502, 2: 494},
         fsync_camera=CameraIndex.RIGHT,
     )
     values["imu_config"].update(
-        bus=[2], addr=0x68,
+        bus=[1, 2], addr=0x68,
         odr_hz=odr,
         accel_fsr_g=16, gyro_fsr_dps=2000,
         bw_sel=1,
     )
-    values["eeprom_config"].update(bus=[2], addr=0x50)
+    values["eeprom_config"].update(bus=[1, 2], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
     values["imu_fifo"].update(depth=1024, mode=FifoMode.DROP_OLD)
     return values
@@ -285,7 +285,7 @@ def DSC_CONFIG_RDKS600_A1(mode, width, height, fps, odr):
         accel_fsr_g=16, gyro_fsr_dps=2000,
         bw_sel=1,
     )
-    values["eeprom_config"].update(bus=[5], addr=0x50)
+    values["eeprom_config"].update(bus=[4, 5], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
     values["imu_fifo"].update(depth=0, mode=FifoMode.DROP_NEW)
     return values

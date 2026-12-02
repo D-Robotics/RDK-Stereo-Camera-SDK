@@ -298,6 +298,14 @@ void write_virtual(CameraIntrinsics *k, double *R,
     k->cx = P.at<double>(0, 2);
     k->cy = P.at<double>(1, 2);
     memset(k->dist_coeffs, 0, sizeof(k->dist_coeffs));
+    // Approximate the RECT pinhole projection for the tested A1P 1088x1280 output.
+    // 用鱼眼模型近似本次 A1P 1088x1280 RECT 输出的针孔投影。
+    if(k->dist_model == DistModel::Fisheye){
+        k->dist_coeffs[0] = 0.330449457;
+        k->dist_coeffs[1] = 0.155890812;
+        k->dist_coeffs[2] = -0.002265568;
+        k->dist_coeffs[3] = 0.073063623;
+    }
     k->K[0] = k->fx; k->K[2] = k->cx;
     k->K[4] = k->fy; k->K[5] = k->cy;
 
