@@ -33,15 +33,23 @@ int vflow_build(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
      *
      *   gdc_before_pym == 0: isp -> pym -> [gdc]. PYM scales; a GDC, when present, only
      *     transforms the frame it is handed.
-     *   gdc_before_pym == 1: isp -> gdc -> pym. The GDC resamples onto the rectification
-     *     grid, which is larger than the sensor frame, and PYM windows and scales that.
+     *   gdc_before_pym == 1: isp -> gdc -> [pym]. The GDC rectifies; when a PYM is present
+     *     it windows and scales the rectified frame, otherwise the GDC is the terminal node
+     *     and its rectified (already output-sized) frame is read directly.
      */
     if(isp != 0 && hbn_vflow_bind_vnode(*vflow, vin, 0, isp, 0) != 0)return -1;
-    if(pym != 0 && isp != 0 && gdc_before_pym && gdc != 0){
+    if(gdc_before_pym && gdc != 0 && isp != 0){
         if(hbn_vflow_bind_vnode(*vflow, isp, 0, gdc, 0) != 0) return -1;
-        if(hbn_vflow_bind_vnode(*vflow, gdc, 0, pym, 0) != 0) return -1;
-        *out_node = pym;
-        *out_chn  = pym_chn;
+        if(pym != 0){
+            if(hbn_vflow_bind_vnode(*vflow, gdc, 0, pym, 0) != 0) return -1;
+            *out_node = pym;
+            *out_chn  = pym_chn;
+        }
+        else{
+            /* Terminal GDC: read the rectified frame straight from the GDC. */
+            *out_node = gdc;
+            *out_chn  = 0;
+        }
     }
     else if(pym != 0 && isp != 0){
         /* The ISP's offline/DDR output on channel 0 binds straight to PYM. */

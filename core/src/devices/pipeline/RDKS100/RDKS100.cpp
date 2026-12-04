@@ -225,8 +225,9 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
     }
 
     // PYM reads pym_in_* and writes mid_*; output_roi is the crop the intrinsics
-    // correction below assumes. For Rect the GDC runs first and resamples onto the
-    // rectification grid, which stereo_rectify() grows past the sensor size.
+    // correction below assumes. For Rect the GDC runs first and resamples straight onto
+    // the requested output (terminal GDC), so PYM is not opened and pym_in/mid/output_roi
+    // are only filled for coherence there.
     impl_->pym_in_w = impl_->input_w;
     impl_->pym_in_h = impl_->input_h;
 
@@ -252,23 +253,25 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
             // rotated orientation and the source size is swapped
             const uint32_t src_w = swap ? impl_->input_h : impl_->input_w;
             const uint32_t src_h = swap ? impl_->input_w : impl_->input_h;
-            uint32_t rect_w = 0, rect_h = 0;
 
-            // Generate the rectification tables: stereo_rectify() chooses the rectified
-            // grid size, one table per eye (index 0 = Right, 1 = Left)
+            // The GDC is the terminal node: it rectifies and scales straight to the
+            // requested output size, so the map and the grid are that size (no intermediate
+            // rectification grid and no PYM stage). stereo_rectify_to() writes the virtual
+            // intrinsics at the output resolution, so the calibration needs no further
+            // crop/scale correction below.
+            const uint32_t rect_w = impl_->output_w;
+            const uint32_t rect_h = impl_->output_h;
+
             std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
-            Status st = base::stereo_rectify(cal, src_w, src_h, &rect_w, &rect_h,
-                                             &map[static_cast<std::size_t>(CamIndex::Left)],
-                                             &map[static_cast<std::size_t>(CamIndex::Right)]);
+            Status st = base::stereo_rectify_to(
+                cal, src_w, src_h, rect_w, rect_h,
+                &map[static_cast<std::size_t>(CamIndex::Left)],
+                &map[static_cast<std::size_t>(CamIndex::Right)]);
             if(st != Status::Ok){
                 deinit();
                 return Status::Unsupported;
             }
 
-            // The GDC rectifies onto the grid stereo_rectify() chose, which is larger than
-            // the sensor frame (1088x1280 -> 1088x1536 here); its output size is that grid,
-            // not the requested output. This mirrors the X5 path, which also hands the
-            // rectified grid on to its scaling stage.
             for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
                 int ret = gdc_open(
                     &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
@@ -280,14 +283,13 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                 }
             }
 
-            // PYM now reads the rectified frame and scales it to the requested size; the
-            // aspect crop it takes is the crop reported to the caller.
+            // Terminal GDC: the rectified frame already has the requested size, the whole
+            // frame is handed to the caller, and the calibration is already at that size.
             impl_->pym_in_w = rect_w;
             impl_->pym_in_h = rect_h;
-            impl_->mid_w    = impl_->output_w;
-            impl_->mid_h    = impl_->output_h;
-            impl_->output_roi = aspect_roi(rect_w, rect_h,
-                                           impl_->output_w, impl_->output_h);
+            impl_->mid_w    = rect_w;
+            impl_->mid_h    = rect_h;
+            impl_->output_roi = dsc_rect_t{0, 0, rect_w, rect_h};
         }
         else if(impl_->install_angle != 0){
             // Resize with an install rotation: PYM scales and the GDC only rotates. The
@@ -332,20 +334,15 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                                            impl_->mid_w, impl_->mid_h);
     }
 
-    // PYM node: reads pym_in_w x pym_in_h (the sensor frame, or the GDC's rectified
-    // frame on Rect) and writes mid_w x mid_h
-    if(cfg.mode != OutputMode::Raw){
-        // The caller chooses the output size; there is no supported-size table here. The
-        // aspect crop is the one thing that must line up before the node is opened, since
-        // output_roi is derived from it. Any size the hardware cannot serve is left to
-        // fail in pym_open(), which fails init.
-        if(roi_ratio_exact(impl_->pym_in_w, impl_->pym_in_h,
-                           impl_->mid_w, impl_->mid_h) != 0){
-            deinit();
-            return Status::Unsupported;
-        }
-
-        // pym_open per camera
+    // PYM node: reads pym_in_w x pym_in_h and writes mid_w x mid_h. Rect has no PYM stage:
+    // the GDC is the terminal node and already rectified+scaled to the output, with the
+    // calibration written at that resolution by stereo_rectify_to().
+    if(cfg.mode == OutputMode::Resize){
+        // pym_open per camera. The caller chooses the output size; there is no supported-
+        // size table here. aspect_roi() may round the crop by up to one pixel for an
+        // arbitrary output size, which only makes the horizontal and vertical scale differ
+        // by that same sub-pixel amount and is recorded by the intrinsics write-back below.
+        // Any size the hardware truly cannot serve fails in pym_open(), which fails init.
         for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
             int ret = pym_open(
                 &impl_->cam[i].pym, impl_->pym_in_w, impl_->pym_in_h,
@@ -373,7 +370,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
     }
 
     // Bind each eye's nodes into its own flow and remember the node/channel to fetch frames
-    // from (Raw: ISP, Resize: PYM, Rect: PYM, which reads what the GDC rectified)
+    // from (Raw: ISP, Resize: PYM, Rect: GDC, which rectifies+scales to the output)
     const int gdc_before_pym = (cfg.mode == OutputMode::Rect) ? 1 : 0;
     for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
         int ret = vflow_build(
