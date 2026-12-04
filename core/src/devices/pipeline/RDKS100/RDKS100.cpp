@@ -35,9 +35,12 @@ namespace {
 constexpr uint16_t kChipIdReg = 0x3107;
 constexpr uint16_t kChipId    = 0x0132;
 
-// S100 resource identifiers; see the file comment for where these come from.
-constexpr uint32_t kIspHwId = 0;
-constexpr uint32_t kPymHwId = 0;
+// S100 resource identifiers. On the offline VIN->ISP->PYM path the ISP/PYM hardware
+// instance is 1, matching the platform's get_isp_channel_config_for_single_pipeline()
+// (both RX0 and RX1 map to ISP hw_id 1); hw_id 0 opens and streams but its downstream
+// output is never delivered to userspace.
+constexpr uint32_t kIspHwId = 1;
+constexpr uint32_t kPymHwId = 1;
 
 // First ISP/PYM slot id. S100 hands these out from isp0_next_slot_id, which starts at 4,
 // and the platform's sensor table for this sensor carries slot_id 4 too. Starting at 0
