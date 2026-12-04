@@ -127,6 +127,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
 {
     if(!impl_->probed)return Status::NotFound;
     if(impl_->inited)return Status::ParamError;
+    if(cfg.dual_stream)return Status::Unsupported;   // native second stream: RDKS600 only
 
     hb_mem_module_open();   // hold the hb_mem module for the pipeline's whole lifetime
 
@@ -429,6 +430,15 @@ Status Pipeline::get_frame(CamIndex idx,
 
     hbn_vnode_releaseframe(c.output_node, c.output_chn, &img);
     return Status::Ok;
+}
+
+Status Pipeline::get_native_frame(CamIndex,
+                                  uint8_t *, uint8_t *,
+                                  uint32_t, uint32_t,
+                                  uint32_t, uint32_t,
+                                  uint64_t *, uint32_t)
+{
+    return Status::Unsupported;   // the native second stream is an RDKS600 feature
 }
 
 } // namespace pipeline

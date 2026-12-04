@@ -82,6 +82,13 @@ struct PipelineConfig {
     uint32_t output_width;
     uint32_t output_height;
 
+    /**
+     * Rect only: read the ISP output a second time, alongside the terminal GDC,
+     * and hand it out as a native (sensor-size) second stream. Backends that do
+     * not support the dual read must reject this with Status::Unsupported.
+     */
+    bool dual_stream;
+
     /** Sensor line and frame timing values passed directly to the platform driver. */
     uint32_t line_length;
     uint32_t frame_length;
