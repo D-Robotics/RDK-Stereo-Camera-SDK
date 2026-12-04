@@ -434,7 +434,8 @@
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
 }
 
-/* A1P on RDKS600: SC132GS stereo pair with the ICM-42607 IMU on bus 5. */
+/* A1P on RDKS600: SC132GS stereo pair with the ICM-42607 IMU on bus 4
+ * (verified by i2cdetect on the S600 board: 0x30 on bus 5, 0x32/0x50/0x68 on bus 4). */
 #define DSC_CONFIG_RDKS600_A1P(mode_, width_, height_, fps_, odr_) {      \
     .camera_config = {                                                      \
         .bus = {4, 5}, .bus_num = 2,                                        \
@@ -450,11 +451,11 @@
         .fsync_camera = DSC_CAMERA_RIGHT_IDX,                             \
     },                                                                      \
     .imu_config = {                                                         \
-        .bus = {5}, .bus_num = 1, .addr = 0x68,                             \
+        .bus = {4}, .bus_num = 1, .addr = 0x68,                             \
         .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
         .accel_bw_sel = 0, .gyro_bw_sel = 0,                                \
     },                                                                      \
-    .eeprom_config = { .bus = {5}, .bus_num = 1, .addr = 0x50 },            \
+    .eeprom_config = { .bus = {4}, .bus_num = 1, .addr = 0x50 },            \
     .camera_fifo = { .depth = 4,    .mode = DSC_FIFO_DROP_OLD },          \
     .imu_fifo    = { .depth = 1024, .mode = DSC_FIFO_DROP_OLD },          \
 }
