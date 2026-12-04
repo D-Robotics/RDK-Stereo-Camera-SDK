@@ -45,8 +45,12 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
     const uint32_t high_us = 1000U;
     const uint32_t remainder_us = 1000000U - pulse_period_us * fps;
     const uint32_t phase_us = remainder_us + (pulse_period_us - high_us) / 2U;
-    const uint32_t period_us = pulse_period_us - 1U;
-    const uint32_t offset_us = phase_us + 1U;
+    uint32_t period_us = pulse_period_us - 1U;
+    uint32_t offset_us = phase_us + 1U;
+    uint32_t duty_us = high_us;
+    /* At 56+ fps the centred 1 ms pulse goes silent (no frames at all), while the
+       S100-validated shape (10 us offset, 100 us pulse) still triggers cleanly. */
+    if(fps >= 56){ period_us = pulse_period_us; offset_us = 10U; duty_us = 100U; }
 
     /* Packed RAW10 line, then rounded up to the plane alignment the ISP checks against. */
     const uint32_t ochn_wstride =
@@ -87,7 +91,7 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
         attr.vin_node_attr.lpwm_attr.lpwm_chn_attr[ch].trigger_mode   = 0;
         attr.vin_node_attr.lpwm_attr.lpwm_chn_attr[ch].period         = period_us;
         attr.vin_node_attr.lpwm_attr.lpwm_chn_attr[ch].offset         = offset_us;
-        attr.vin_node_attr.lpwm_attr.lpwm_chn_attr[ch].duty_time      = 999;
+        attr.vin_node_attr.lpwm_attr.lpwm_chn_attr[ch].duty_time      = duty_us;
         attr.vin_node_attr.lpwm_attr.lpwm_chn_attr[ch].threshold      = 0;
         attr.vin_node_attr.lpwm_attr.lpwm_chn_attr[ch].adjust_step    = 0;
     }
