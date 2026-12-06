@@ -118,7 +118,10 @@ public:
      * @param[in]  height       Expected frame height in pixels; must match the device frame.
      * @param[in]  y_stride     Bytes per row of @p y; must be at least @p width.
      * @param[in]  uv_stride    Bytes per row of @p uv; must be at least @p width.
-     * @param[out] timestamp_ns Receives the frame timestamp in nanoseconds.
+     * @param[out] timestamp_ns Receives the frame timestamp in nanoseconds,
+     *                          approximating the exposure midpoint.
+     * @param[out] trigger_ns   Receives the LPWM trigger edge timestamp in
+     *                          nanoseconds, used as the IMU FSYNC anchor.
      * @param[in]  timeout_ms   Maximum time to wait for a frame, in milliseconds.
      * @retval Status::Ok Frame copied.
      * @retval Status::ParamError A null buffer or timestamp, an uninitialized stream,
@@ -130,6 +133,7 @@ public:
                      uint32_t width, uint32_t height,
                      uint32_t y_stride, uint32_t uv_stride,
                      uint64_t *timestamp_ns,
+                     uint64_t *trigger_ns,
                      uint32_t timeout_ms);
 
     /**
@@ -137,7 +141,8 @@ public:
      *
      * Only valid when the pipeline was initialized with PipelineConfig::dual_stream:
      * the stream is the ISP output the rectification runs on, always at the sensor
-     * size. Mirror of get_frame() apart from the read node and channel.
+     * size. Mirror of get_frame() apart from the read node and channel, including
+     * the trigger out parameter (the same LPWM edge as the rectified stream).
      *
      * @retval Status::Ok Frame copied.
      * @retval Status::ParamError A null buffer or timestamp, an uninitialized stream,
@@ -150,6 +155,7 @@ public:
                             uint32_t width, uint32_t height,
                             uint32_t y_stride, uint32_t uv_stride,
                             uint64_t *timestamp_ns,
+                            uint64_t *trigger_ns,
                             uint32_t timeout_ms);
 
 private:

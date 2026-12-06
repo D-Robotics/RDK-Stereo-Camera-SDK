@@ -42,8 +42,7 @@ def DSC_CONFIG_RDKX5_GS130WI(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[4, 6], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
@@ -77,8 +76,7 @@ def DSC_CONFIG_RDKX5_GS130WI_20260922(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[4, 6], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
@@ -121,8 +119,7 @@ def DSC_CONFIG_RDKX5_GS130W(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[4, 6], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
@@ -163,8 +160,7 @@ def DSC_CONFIG_RDKX5_YG_U211A(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[4, 6], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
@@ -199,8 +195,7 @@ def DSC_CONFIG_RDKS100_GS130WI(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[2], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
@@ -234,8 +229,7 @@ def DSC_CONFIG_RDKS100_GS130WI_20260922(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[2], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
@@ -292,8 +286,7 @@ def DSC_CONFIG_RDKS600_GS130WI(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[5], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
@@ -327,8 +320,7 @@ def DSC_CONFIG_RDKS600_GS130WI_20260922(mode, width, height, fps, odr):
         odr_hz=odr,
         accel_fsr_g=16,
         gyro_fsr_dps=2000,
-        accel_bw_sel=0,
-        gyro_bw_sel=0,
+        bw_sel=1,
     )
     values["eeprom_config"].update(bus=[5], addr=0x50)
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)

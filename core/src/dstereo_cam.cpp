@@ -78,8 +78,13 @@ struct dsc_device_s {
     std::atomic<bool>        camera_on{false}; // set once IMU finds FSYNC; the camera waits for it to start streaming
     std::atomic<Status>      state{Status::ThreadClosed}; // Ok = running, ThreadClosed = idle, anything else = faulted (deinit() clears)
 
-    // Timestamp tracker (master = camera LPWM frame period, slave = IMU FSYNC)
+    // Timestamp tracker (master = camera LPWM frame period, slave = IMU FSYNC).
+    // The camera and IMU threads share it, guarded by tracker_mtx.
+    std::mutex                          tracker_mtx;
     std::unique_ptr<base::TimestampTracker> tracker;
+    // UI filter group delay read once at init; subtracted from published IMU
+    // packets only (never from the tracker's FSYNC timebase).
+    uint64_t imu_group_delay_ns = 0;
 
     // Cached from the config at init (used by the threads)
     uint32_t output_w = 0, output_h = 0;
@@ -138,21 +143,15 @@ static std::pair<double*, double*> frame_extrinsics(dsc_device_t *dev, dsc_refer
 
 /* ---- Background threads ---- */
 
-// IMU packet cache limit: exceeding it means the FSYNC signal is lost
-constexpr std::size_t kMaxImuCache = 1000;
-
-// IMU thread: drain the hardware FIFO, detect the FSYNC handshake, feed the
-// timestamp tracker, and pair cached packets with corrected timestamps
+// IMU thread: drain the hardware FIFO, detect the FSYNC handshake, timestamp
+// every packet on read and publish it immediately (no frame-bound batching).
 static void imu_thread_func(dsc_device_t *dev)
 {
     const double accel_scale = (double)dev->accel_fsr_g * 9.80665 / 32768.0;
     const double gyro_scale  = (double)dev->gyro_fsr_dps * 3.14159265358979323846 / 180.0 / 32768.0;
 
     ImuHwFifo16Packet raw[128]; // hardware FIFO holds up to 128 packets
-    std::vector<ImuHwFifo16Packet> cache;
-    std::vector<dsc_imu_packet_t> pending; // staging area, enqueued oldest to newest
-
-    bool available = false;
+    bool camera_released = false;
 
     while(dev->state.load() == Status::Ok) {
         if(dev->imu->full()){dev->state.store(Status::HwError);return ;}
@@ -161,56 +160,37 @@ static void imu_thread_func(dsc_device_t *dev)
         Status st = dev->imu->read(raw, 128, &n);
         if(st != Status::Ok || n == 0) { usleep(1000); continue; }
 
-        // Iterate packets
-        for(std::size_t i = 0; i < n; i++){
-            // cache too large = no FSYNC anchor for a long time, latch a fault
-            if(cache.size() > kMaxImuCache){dev->state.store(Status::HwError); return ;}
-
-            // Try the startup handshake
-            if(!available){
-                // the latest packet being an FSYNC packet means sync is established
-                if(i+1==n && raw[i].is_fsync){
-                    dev->camera_on.store(true);
-                    available = true;
-                }
+        // Startup handshake: a batch ending in FSYNC establishes the timebase;
+        // release the camera only from the batch after the anchor itself is consumed.
+        if(!camera_released){
+            if(raw[n - 1].is_fsync){
+                dev->camera_on.store(true);
+                camera_released = true;
             }
-            // Post-handshake work
-            else{
-                // feed the tracker (FSYNC packets carry the edge offset, normal packets do not)
-                const uint64_t delta_ns = static_cast<uint64_t>(raw[i].delta_time_us) * 1000;
-                dev->tracker->feed_slave_sample(raw[i].is_fsync ? &delta_ns : nullptr);
-                // cache the packet
-                cache.push_back(raw[i]);
+            continue;
+        }
 
-                // pair only after an FSYNC anchor (only FSYNC generates timestamps into ready_)
-                if(raw[i].is_fsync){
-                    // take all timestamps (newest to oldest), pair with the cache tail (newest to oldest), match as many as possible
-                    const std::vector<uint64_t> ts_list = dev->tracker->take_ready();
-                    std::size_t k = 0;
-                    while(!cache.empty() && k < ts_list.size()){
-                        const ImuHwFifo16Packet &p = cache.back();
-                        dsc_imu_packet_t pkt;
-                        pkt.accel[0] = (float)(p.accel[0] * accel_scale);
-                        pkt.accel[1] = (float)(p.accel[1] * accel_scale);
-                        pkt.accel[2] = (float)(p.accel[2] * accel_scale);
-                        pkt.gyro[0]  = (float)(p.gyro[0] * gyro_scale);
-                        pkt.gyro[1]  = (float)(p.gyro[1] * gyro_scale);
-                        pkt.gyro[2]  = (float)(p.gyro[2] * gyro_scale);
-                        pkt.temp     = (float)p.temp / 2.07f + 25.0f;
-                        pkt.is_fsync = p.is_fsync;
-                        pkt.timestamp_ns = ts_list[k];
-                        pending.push_back(pkt);
-                        cache.pop_back();
-                        k++;
-                    }
-                    // whichever side runs out first, clear both remainders
-                    cache.clear();
-                    // publish: push into imu_fifo oldest to newest
-                    for(auto it = pending.rbegin(); it != pending.rend(); ++it)
-                        dev->imu_fifo->push(*it);
-                    pending.clear();
-                }
+        // Post-handshake: timestamp each packet against the tracker and publish it.
+        for(std::size_t i = 0; i < n; ++i){
+            const auto &p = raw[i];
+            uint64_t delta_ns = static_cast<uint64_t>(p.delta_time_us) * 1000;
+            uint64_t timestamp_ns;
+            {
+                std::lock_guard<std::mutex> lock(dev->tracker_mtx);
+                timestamp_ns = dev->tracker->get_slave_timestamp(p.is_fsync, p.is_fsync ? &delta_ns : nullptr);
             }
+            if(timestamp_ns <= dev->imu_group_delay_ns)continue;
+
+            dsc_imu_packet_t pkt{};
+            for(std::size_t axis = 0; axis < 3; ++axis){
+                pkt.accel[axis] = (float)(p.accel[axis] * accel_scale);
+                pkt.gyro[axis]  = (float)(p.gyro[axis] * gyro_scale);
+            }
+            pkt.temp = (float)p.temp / 2.07f + 25.0f;
+            pkt.is_fsync = p.is_fsync;
+            // Compensate the published sample, not the tracker's FSYNC timebase.
+            pkt.timestamp_ns = timestamp_ns - dev->imu_group_delay_ns;
+            dev->imu_fifo->push(pkt);
         }
         if(dev->state.load() != Status::Ok)break;
     }
@@ -310,7 +290,8 @@ static Status capture_pair(dsc_device_t *dev, bool native, FramePair &frame, uin
     const std::size_t R = static_cast<std::size_t>(CamIndex::Right);
     const std::size_t L = static_cast<std::size_t>(CamIndex::Left);
 
-    uint64_t ts[static_cast<std::size_t>(CamIndex::Num)] = {0, 0};
+    uint64_t ts[static_cast<std::size_t>(CamIndex::Num)]   = {0, 0};
+    uint64_t trig[static_cast<std::size_t>(CamIndex::Num)] = {0, 0};
     uint8_t *y[static_cast<std::size_t>(CamIndex::Num)]  = {nullptr, nullptr};
     uint8_t *uv[static_cast<std::size_t>(CamIndex::Num)] = {nullptr, nullptr};
     uint32_t stride;
@@ -327,22 +308,25 @@ static Status capture_pair(dsc_device_t *dev, bool native, FramePair &frame, uin
 
     Status st = native
         ? dev->pipeline->get_native_frame(F, y[fi], uv[fi],
-                                          width, height, stride, stride, &ts[fi], 100)
+                                          width, height, stride, stride, &ts[fi], &trig[fi], 100)
         : dev->pipeline->get_frame(F, y[fi], uv[fi],
-                                   width, height, stride, stride, &ts[fi], 100);
+                                   width, height, stride, stride, &ts[fi], &trig[fi], 100);
     if(st == Status::HwError){          // hardware fault, e.g. a frame without LPWM trigger
         dev->state.store(Status::HwError);
         goto free_frame;
     }
     if(st != Status::Ok)goto free_frame;
-    // upload the master clock phase from the bound eye's new frame first
-    dev->tracker->update_master_timestamp_ns(ts[fi]);
+    // upload the master clock phase from the bound eye's new trigger edge first
+    {
+        std::lock_guard<std::mutex> lock(dev->tracker_mtx);
+        dev->tracker->update_master_timestamp_ns(trig[fi]);
+    }
 
     st = native
         ? dev->pipeline->get_native_frame(O, y[oi], uv[oi],
-                                          width, height, stride, stride, &ts[oi], 100)
+                                          width, height, stride, stride, &ts[oi], &trig[oi], 100)
         : dev->pipeline->get_frame(O, y[oi], uv[oi],
-                                   width, height, stride, stride, &ts[oi], 100);
+                                   width, height, stride, stride, &ts[oi], &trig[oi], 100);
     if(st == Status::HwError){          // hardware fault, e.g. a frame without LPWM trigger
         dev->state.store(Status::HwError);
         goto free_frame;
@@ -359,16 +343,18 @@ static Status capture_pair(dsc_device_t *dev, bool native, FramePair &frame, uin
         const CamIndex lag_idx = (lag == R) ? CamIndex::Right : CamIndex::Left;
         st = native
             ? dev->pipeline->get_native_frame(lag_idx, y[lag], uv[lag],
-                                              width, height, stride, stride, &ts[lag], 100)
+                                              width, height, stride, stride, &ts[lag], &trig[lag], 100)
             : dev->pipeline->get_frame(lag_idx, y[lag], uv[lag],
-                                       width, height, stride, stride, &ts[lag], 100);
+                                       width, height, stride, stride, &ts[lag], &trig[lag], 100);
         if(st == Status::HwError){          // hardware fault, e.g. a frame without LPWM trigger
             dev->state.store(Status::HwError);
             goto free_frame;
         }
         if(st != Status::Ok)goto free_frame;
-        if(lag == fi)   // refetched the bound eye; upload the phase again
-            dev->tracker->update_master_timestamp_ns(ts[fi]);
+        if(lag == fi){   // refetched the bound eye; upload the phase again
+            std::lock_guard<std::mutex> lock(dev->tracker_mtx);
+            dev->tracker->update_master_timestamp_ns(trig[fi]);
+        }
     }
 
     if(dev->stereo_layout == DSC_STEREO_LAYOUT_NONE){
@@ -521,10 +507,14 @@ dsc_err_t dsc_init(
         ic.odr_hz       = cfg->imu_config.odr_hz;
         ic.accel_fsr_g  = cfg->imu_config.accel_fsr_g;
         ic.gyro_fsr_dps = cfg->imu_config.gyro_fsr_dps;
-        ic.accel_bw_sel = cfg->imu_config.accel_bw_sel;
-        ic.gyro_bw_sel  = cfg->imu_config.gyro_bw_sel;
+        ic.bw_sel       = cfg->imu_config.bw_sel;
         Status st = dev->imu->init(ic);
         if(st != Status::Ok)return to_err(st);
+        // Read the UI filter group delay before the IMU thread takes over I2C;
+        // Unsupported means the model documents no delay, publish uncompensated.
+        dev->imu_group_delay_ns = 0;
+        st = dev->imu->group_delay_ns(&dev->imu_group_delay_ns);
+        if(st != Status::Ok && st != Status::Unsupported)return to_err(st);
     }
 
     // Cache the parameters needed by the threads
