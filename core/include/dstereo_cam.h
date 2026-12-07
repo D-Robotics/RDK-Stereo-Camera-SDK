@@ -101,9 +101,15 @@ typedef struct dsc_camera_config_s{
     dsc_camera_mode_t mode; /**< Output mode. 出图模式。 */
 
     /**
-     * NONE returns separate frames; Other produces one stitched image.
-     * NONE 返回各自独立的帧；Other 拼接出图。
+     * RECT mode only: alongside the rectified output, also read the native ISP
+     * frames (the sensor-size fisheye frames the rectification runs on) as a
+     * second stream. Hand them out with dsc_get_native_nv12_frame() /
+     * dsc_get_stereo_native_nv12_frame(); their intrinsics are available through
+     * dsc_get_native_camera_intrinsics(). Any other mode rejects this flag.
      */
+    bool native_stream_enable; /**< Turn the native read point (read point A) on. */
+
+    /** NONE returns separate frames; other values produce one prearranged frame. */
     dsc_stereo_layout_t stereo_layout;
 
     uint8_t bus_mipi_rx[32]; /**< MIPI RX number for the I2C bus of the same MIPI port; 0xFF means unconfigured. 同一 MIPI 端口 I2C 总线对应的 MIPI RX 号；0xFF 表示未配置。 */
@@ -384,7 +390,63 @@ dsc_err_t dsc_get_stereo_nv12_frame(
     dsc_device_t *dev,
     dsc_image_nv12_t *image);
 
-/* ==================== IMU Data IMU 数据 ==================== */
+/* ==================== Native Stream (read point A, RECT only) ==================== */
+
+/**
+ * @brief Query how many native frame pairs the native stream queue currently holds.
+ *
+ * The native stream only exists when native_stream_enable was set; it carries the
+ * sensor-size ISP frames the rectification runs on.
+ *
+ * @param[in] dev Running device handle.
+ * @return Number of native frame pairs currently queued, or 0 for an invalid,
+ *         idle, faulted, or single-stream device.
+ */
+size_t dsc_available_native_camera(
+    dsc_device_t *dev);
+
+/**
+ * @brief Fetch the left and right native NV12 frames separately.
+ *
+ * This function is non-blocking and mirrors dsc_get_nv12_frame() for the native
+ * stream (read point A): sensor-size frames as captured before rectification.
+ *
+ * @param[in]  dev Running device handle.
+ * @param[out] image_left Left-camera native frame.
+ * @param[out] image_right Right-camera native frame.
+ * @retval DSC_OK A synchronized native frame pair was returned.
+ * @retval DSC_PARAM_ERROR An argument is NULL or the camera FIFO is unavailable.
+ * @retval DSC_UNSUPPORTED A stitched layout is configured or the native stream is off.
+ * @retval DSC_TIMEOUT The FIFO is currently empty.
+ * @retval DSC_THREAD_CLOSED Capture is not running.
+ * @retval DSC_HW_ERROR A capture thread terminated after a hardware failure.
+ */
+dsc_err_t dsc_get_native_nv12_frame(
+    dsc_device_t *dev,
+    dsc_image_nv12_t *image_left,
+    dsc_image_nv12_t *image_right);
+
+/**
+ * @brief Fetch a stitched left+right native NV12 frame.
+ *
+ * Mirrors dsc_get_stereo_nv12_frame() for the native stream. The layout is fixed
+ * by dsc_camera_config_t.stereo_layout during dsc_init().
+ *
+ * @param[in]  dev Running device handle.
+ * @param[out] image Stitched native NV12 frame; horizontal layouts double the
+ *                   width, vertical layouts double the height.
+ * @retval DSC_OK A stitched native frame was returned.
+ * @retval DSC_PARAM_ERROR An argument is NULL or the camera FIFO is unavailable.
+ * @retval DSC_UNSUPPORTED DSC_STEREO_LAYOUT_NONE is configured or the native stream is off.
+ * @retval DSC_TIMEOUT The FIFO is currently empty.
+ * @retval DSC_THREAD_CLOSED Capture is not running.
+ * @retval DSC_HW_ERROR A capture thread terminated after a hardware failure.
+ */
+dsc_err_t dsc_get_stereo_native_nv12_frame(
+    dsc_device_t *dev,
+    dsc_image_nv12_t *image);
+
+/* ==================== IMU Data ==================== */
 
 /**
  * IMU data packet with a hardware timestamp.
@@ -570,6 +632,30 @@ typedef enum dsc_reference_frame_e{
  * @retval DSC_HW_ERROR 设备存在已锁存的硬件故障。
  */
 dsc_err_t dsc_get_camera_intrinsics(
+    dsc_device_t *dev,
+    dsc_camera_index_t cam_idx,
+    dsc_camera_intrinsics_t *intrinsics);
+
+/**
+ * @brief Get the camera intrinsics of the native stream (read point A).
+ *
+ * These are the sensor-frame intrinsics as loaded from the calibration EEPROM,
+ * before the selected pipeline mode rewrote them to the output geometry. They
+ * describe the frames handed out by dsc_get_native_nv12_frame() /
+ * dsc_get_stereo_native_nv12_frame().
+ *
+ * This query is valid after initialization, whether capture is running or idle.
+ *
+ * @param[in]  dev        Initialized device handle.
+ * @param[in]  cam_idx    DSC_CAMERA_RIGHT_IDX or DSC_CAMERA_LEFT_IDX.
+ * @param[out] intrinsics Destination for the native camera intrinsics.
+ * @retval DSC_OK Intrinsics were returned.
+ * @retval DSC_PARAM_ERROR An argument or camera index is invalid.
+ * @retval DSC_UNSUPPORTED The native stream was not enabled.
+ * @retval DSC_NOT_FOUND No calibration EEPROM was detected.
+ * @retval DSC_HW_ERROR The device has a latched hardware failure.
+ */
+dsc_err_t dsc_get_native_camera_intrinsics(
     dsc_device_t *dev,
     dsc_camera_index_t cam_idx,
     dsc_camera_intrinsics_t *intrinsics);

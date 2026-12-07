@@ -213,6 +213,43 @@ double find_best_fov_scale(DistModel model,
     return best;
 }
 
+// Fixed-output fov_scale search for a terminal GDC (rectify+scale in one step). Mirrors
+// the platform's hobot_mipi_cam: search fov_scale from 1.0 down, rectifying straight to
+// dst_size, and accept the first scale whose maps stay inside the source. Searching from
+// 1.0 down avoids the extreme small fov_scale values for which fisheye stereoRectify
+// throws "Wrong coordinate ... must bigger than 0" when newImageSize is much smaller than
+// the source; a scale that throws is simply skipped. Returns -1.0 when no scale fits, so
+// the caller can reject the size.
+double find_fixed_fov_scale(DistModel model,
+                            const cv::Mat &lK, const cv::Mat &lD,
+                            const cv::Mat &rK, const cv::Mat &rD,
+                            const cv::Mat &R_r2l, const cv::Mat &t_r2l,
+                            cv::Size src_size, cv::Size dst_size)
+{
+    constexpr double kFloor = 0.05;
+    constexpr double kStep  = 0.02;
+
+    for(double fov = 1.0; fov >= kFloor - 1e-9; fov -= kStep){
+        cv::Mat rect_lR, rect_rR, proj_lP, proj_rP;
+        try{
+            stereo_rectify_impl(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                                src_size, dst_size, dst_size, fov,
+                                rect_lR, rect_rR, proj_lP, proj_rP);
+        }catch(const cv::Exception &){
+            continue;   // this fov_scale is not expressible at dst_size
+        }
+
+        cv::Mat lmx, lmy, rmx, rmy;
+        undistort_rectify_map(model, lK, lD, rect_lR, proj_lP, dst_size, lmx, lmy);
+        undistort_rectify_map(model, rK, rD, rect_rR, proj_rP, dst_size, rmx, rmy);
+
+        if(border_in_source(lmx, lmy, src_size.width, src_size.height) &&
+           border_in_source(rmx, rmy, src_size.width, src_size.height))
+            return fov;
+    }
+    return -1.0;
+}
+
 // Point transform from the left camera frame to the right camera frame, as expected by
 // OpenCV stereoRectify(camera1=left, camera2=right): p_right = R_r2l*p_left + t_r2l.
 // 从左相机坐标系到右相机坐标系的点变换，与
@@ -414,6 +451,66 @@ Status stereo_rectify(StereoImuModel *cal,
     // Both cameras keep their translation, so the stereo baseline survives rectification.
     // 就地回写虚拟内参/外参（零畸变、共享焦距、主点居中；T 不变）
     // 两个相机都保留各自的平移，因此立体基线在校正后依然存在。
+    write_virtual(&cal->cam_left,  cal->cam_left_R,  cal->cam_left_R,  proj_lP, rect_lR);
+    write_virtual(&cal->cam_right, cal->cam_right_R, cal->cam_right_R, proj_rP, rect_rR);
+    return Status::Ok;
+}
+
+// Fixed-size rectification: same as stereo_rectify() but with the caller's dst size as the
+// output grid and no frame-expansion search. The fov_scale (fisheye) is found for the dst
+// size, so the map fills the requested frame instead of the auto-grown grid.
+Status stereo_rectify_to(StereoImuModel *cal,
+                         uint32_t src_w, uint32_t src_h,
+                         uint32_t dst_w, uint32_t dst_h,
+                         std::vector<RemapPoint> *left_map,
+                         std::vector<RemapPoint> *right_map)
+{
+    if(cal == nullptr || left_map == nullptr || right_map == nullptr)
+        return Status::ParamError;
+    if(src_w < 32 || src_h < 32 || dst_w < 1 || dst_h < 1)
+        return Status::ParamError;
+    if(cal->cam_left.fx <= 0.0 || cal->cam_left.fy <= 0.0 ||
+        cal->cam_right.fx <= 0.0 || cal->cam_right.fy <= 0.0)
+        return Status::ParamError;
+
+    const DistModel model = cal->cam_left.dist_model;
+    if(cal->cam_right.dist_model != model)
+        return Status::ParamError;   // left/right distortion models differ
+
+    const cv::Mat lK = k_mat(cal->cam_left),  lD = d_mat(cal->cam_left, model);
+    const cv::Mat rK = k_mat(cal->cam_right), rD = d_mat(cal->cam_right, model);
+
+    cv::Mat R_r2l, t_r2l;
+    relative_pose(cal->cam_left_R, cal->cam_left_T,
+                  cal->cam_right_R, cal->cam_right_T, R_r2l, t_r2l);
+
+    const cv::Size src_size(static_cast<int>(src_w), static_cast<int>(src_h));
+    const cv::Size dst_size(static_cast<int>(dst_w), static_cast<int>(dst_h));
+
+    double fov_scale = 1.0;
+    if(model == DistModel::Fisheye){
+        fov_scale = find_fixed_fov_scale(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                                         src_size, dst_size);
+        if(fov_scale < 0.0)
+            return Status::Unsupported;   // no fov_scale fits this dst size
+    }
+
+    cv::Mat rect_lR, rect_rR, proj_lP, proj_rP;
+    stereo_rectify_impl(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                        src_size, dst_size, dst_size, fov_scale,
+                        rect_lR, rect_rR, proj_lP, proj_rP);
+
+    align_focal_and_center(proj_lP, proj_rP, dst_size.width, dst_size.height);
+
+    cv::Mat lmx, lmy, rmx, rmy;
+    undistort_rectify_map(model, lK, lD, rect_lR, proj_lP, dst_size, lmx, lmy);
+    undistort_rectify_map(model, rK, rD, rect_rR, proj_rP, dst_size, rmx, rmy);
+
+    fill_map(left_map,  lmx, lmy, dst_size.width, dst_size.height);
+    fill_map(right_map, rmx, rmy, dst_size.width, dst_size.height);
+
+    // Virtual intrinsics at the dst resolution: zero distortion, shared focal, centered
+    // principal point. Same write-back contract as stereo_rectify().
     write_virtual(&cal->cam_left,  cal->cam_left_R,  cal->cam_left_R,  proj_lP, rect_lR);
     write_virtual(&cal->cam_right, cal->cam_right_R, cal->cam_right_R, proj_rP, rect_rR);
     return Status::Ok;

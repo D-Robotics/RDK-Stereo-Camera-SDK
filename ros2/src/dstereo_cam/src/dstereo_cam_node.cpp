@@ -212,6 +212,7 @@ private:
   /** Fetch at most one pending item per stream and publish the older SDK timestamp. */
   void timer_callback();
   void publish_camera();
+  void publish_rect();
   void publish_imu();
   void publish_transforms();
   void release_frames();
@@ -255,6 +256,10 @@ private:
   bool stamp_offset_valid_ = false;
   bool gray_ = false;
   bool stitched_ = false;
+  // Native second stream (read point A) + rectified depth stream (read point B).
+  // rect_enable_ pins the camera mode to Rect; the main topics then carry the
+  // native frames and the rectified ones move to the _rect topic set.
+  bool rect_enable_ = false;
 
   // SDK device state and calibration cached after initialization.
   dsc_device_t * device_ = nullptr;
@@ -272,12 +277,19 @@ private:
   bool frame_ready_ = false;
   dsc_image_nv12_t frame_left_ = {};
   dsc_image_nv12_t frame_right_ = {};          // Remains empty for stitched output.
+  // Pending rectified frame pair (read point B); only used with rect_enable_.
+  bool rect_ready_ = false;
+  dsc_image_nv12_t rect_frame_left_ = {};
+  dsc_image_nv12_t rect_frame_right_ = {};
   bool packet_ready_ = false;
   dsc_imu_packet_t packet_ = {};
 
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr left_image_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr right_image_publisher_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr rect_image_publisher_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr rect_left_image_publisher_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr rect_right_image_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr gray_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr left_gray_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr right_gray_publisher_;
@@ -299,9 +311,10 @@ DstereoCamNode::DstereoCamNode()
 
   RCLCPP_INFO(
     get_logger(),
-    "DSC ready: %s %s %s %ux%u fps=%u odr=%u stitch=%s gray=%s imu=%s calibration=%s (sdk %s)",
+    "DSC ready: %s %s %s %ux%u fps=%u odr=%u stitch=%s gray=%s rect=%s imu=%s calibration=%s (sdk %s)",
     dsc_platform(), device_model_.c_str(), camera_mode_.c_str(),
     eye_width_, eye_height_, fps_, odr_, stitch_.c_str(), gray_ ? "on" : "off",
+    rect_enable_ ? "on" : "off",
     imu_present_ ? "yes" : "no", calibrated_ ? "yes" : "no", dsc_version());
 }
 
@@ -328,6 +341,7 @@ void DstereoCamNode::declare_parameters()
   const int64_t odr = declare_parameter<int64_t>("odr", 200);
   timer_period_ms_ = declare_parameter<int64_t>("timer_period_ms", 1);
   gray_ = declare_parameter<bool>("publish_gray", false);
+  rect_enable_ = declare_parameter<bool>("rect_enable", false);
 
   frame_id_ = declare_parameter<std::string>("frame_id", "camera_link");
   right_frame_id_ = declare_parameter<std::string>("right_frame_id", "camera_right_link");
@@ -349,6 +363,14 @@ void DstereoCamNode::declare_parameters()
   fps_ = static_cast<uint32_t>(fps);
   odr_ = static_cast<uint32_t>(odr);
   stitched_ = stitch_of(stitch_) != DSC_STEREO_LAYOUT_NONE;
+
+  // The native + rect dual stream is a RECT pipeline feature: enabling it pins the
+  // mode (and with it the output dimensions, which size the rect stream).
+  if (rect_enable_ && camera_mode_ != "rect") {
+    RCLCPP_WARN(
+      get_logger(), "rect_enable forces camera_mode=rect (was '%s')", camera_mode_.c_str());
+    camera_mode_ = "rect";
+  }
 }
 
 dsc_config_t DstereoCamNode::build_config() const
@@ -364,6 +386,9 @@ dsc_config_t DstereoCamNode::build_config() const
   if (!tuning_file_.empty()) {
     config.camera_config.tuning_file = tuning_file_.c_str();
   }
+
+  // Read point A (native) + read point B (rectified) dual stream.
+  config.camera_config.native_stream_enable = rect_enable_;
   return config;
 }
 
@@ -431,12 +456,31 @@ void DstereoCamNode::create_publishers()
     }
   }
 
+  // Rectified depth stream (read point B): its own _rect topic set, which is also
+  // where the CameraInfo topics live when it is on.
+  if (rect_enable_) {
+    if (stitched_) {
+      rect_image_publisher_ =
+        create_publisher<sensor_msgs::msg::Image>(image_topic_ + "_rect", image_qos);
+    } else {
+      rect_left_image_publisher_ =
+        create_publisher<sensor_msgs::msg::Image>(left_image_topic_ + "_rect", image_qos);
+      rect_right_image_publisher_ =
+        create_publisher<sensor_msgs::msg::Image>(right_image_topic_ + "_rect", image_qos);
+    }
+  }
+
   // CameraInfo and sensor-frame transforms are published only when calibration exists.
+  // With the native second stream on, the main topics carry the native frames, so the
+  // CameraInfo topics move to the rectified (_rect) topics: native consumers bring their
+  // own calibration and the depth side reads the rect intrinsics off the rect topics.
   if (calibrated_) {
-    const std::string left_info_topic =
-      stitched_ ? image_topic_ + "/left/camera_info" : left_image_topic_ + "/camera_info";
-    const std::string right_info_topic =
-      stitched_ ? image_topic_ + "/right/camera_info" : right_image_topic_ + "/camera_info";
+    const std::string left_info_topic = stitched_
+      ? (rect_enable_ ? image_topic_ + "_rect/left/camera_info" : image_topic_ + "/left/camera_info")
+      : (rect_enable_ ? left_image_topic_ + "_rect/camera_info" : left_image_topic_ + "/camera_info");
+    const std::string right_info_topic = stitched_
+      ? (rect_enable_ ? image_topic_ + "_rect/right/camera_info" : image_topic_ + "/right/camera_info")
+      : (rect_enable_ ? right_image_topic_ + "_rect/camera_info" : right_image_topic_ + "/camera_info");
     left_info_publisher_ =
       create_publisher<sensor_msgs::msg::CameraInfo>(left_info_topic, image_qos);
     right_info_publisher_ =
@@ -524,6 +568,10 @@ void DstereoCamNode::release_frames()
   free(frame_right_.data);
   frame_left_ = dsc_image_nv12_t{};
   frame_right_ = dsc_image_nv12_t{};
+  free(rect_frame_left_.data);
+  free(rect_frame_right_.data);
+  rect_frame_left_ = dsc_image_nv12_t{};
+  rect_frame_right_ = dsc_image_nv12_t{};
 }
 
 void DstereoCamNode::publish_camera()
@@ -532,7 +580,10 @@ void DstereoCamNode::publish_camera()
   // stream and would carry no relation to when the frame was captured.
   const rclcpp::Time stamp = device_stamp(frame_left_.timestamp_ns);
 
-  if (calibrated_) {
+  // With the native second stream on, the main topics carry the native frames and the
+  // CameraInfo topics (rect intrinsics, moved to the _rect topics) are published by
+  // publish_rect() alongside the rectified frames.
+  if (calibrated_ && !rect_enable_) {
     left_info_publisher_->publish(camera_info_for(true, stamp));
     right_info_publisher_->publish(camera_info_for(false, stamp));
   }
@@ -552,6 +603,29 @@ void DstereoCamNode::publish_camera()
   }
 
   release_frames();
+}
+
+void DstereoCamNode::publish_rect()
+{
+  // Read point B: the rectified stereo frames and the calibration that goes with them.
+  const rclcpp::Time stamp = device_stamp(rect_frame_left_.timestamp_ns);
+
+  if (calibrated_) {
+    left_info_publisher_->publish(camera_info_for(true, stamp));
+    right_info_publisher_->publish(camera_info_for(false, stamp));
+  }
+
+  if (stitched_) {
+    rect_image_publisher_->publish(make_nv12(rect_frame_left_, frame_id_, stamp));
+  } else {
+    rect_left_image_publisher_->publish(make_nv12(rect_frame_left_, frame_id_, stamp));
+    rect_right_image_publisher_->publish(make_nv12(rect_frame_right_, right_frame_id_, stamp));
+  }
+
+  free(rect_frame_left_.data);
+  free(rect_frame_right_.data);
+  rect_frame_left_ = dsc_image_nv12_t{};
+  rect_frame_right_ = dsc_image_nv12_t{};
 }
 
 rclcpp::Time DstereoCamNode::device_stamp(uint64_t device_ns)
@@ -597,15 +671,39 @@ void DstereoCamNode::timer_callback()
   // publishing the whole batch back to back makes a subscriber with a shallow
   // queue drop its tail.  At one message per period the timer is still fast
   // enough to carry both streams.
-  if (!frame_ready_ && dsc_available_camera(device_) > 0) {
+  if (!frame_ready_) {
+    if (rect_enable_) {
+      // Main topics carry the native stream (read point A) in dual mode.
+      if (dsc_available_native_camera(device_) > 0) {
+        const dsc_err_t error = stitched_ ?
+          dsc_get_stereo_native_nv12_frame(device_, &frame_left_) :
+          dsc_get_native_nv12_frame(device_, &frame_left_, &frame_right_);
+        frame_ready_ = error == DSC_OK;
+      }
+    } else if (dsc_available_camera(device_) > 0) {
+      const dsc_err_t error = stitched_ ?
+        dsc_get_stereo_nv12_frame(device_, &frame_left_) :
+        dsc_get_nv12_frame(device_, &frame_left_, &frame_right_);
+      frame_ready_ = error == DSC_OK;
+    }
+  }
+
+  // The rectified depth stream (read point B) is not gated on the IMU ordering:
+  // it publishes as soon as a rect frame is ready, stamped by its own device clock.
+  if (rect_enable_ && !rect_ready_ && dsc_available_camera(device_) > 0) {
     const dsc_err_t error = stitched_ ?
-      dsc_get_stereo_nv12_frame(device_, &frame_left_) :
-      dsc_get_nv12_frame(device_, &frame_left_, &frame_right_);
-    frame_ready_ = error == DSC_OK;
+      dsc_get_stereo_nv12_frame(device_, &rect_frame_left_) :
+      dsc_get_nv12_frame(device_, &rect_frame_left_, &rect_frame_right_);
+    rect_ready_ = error == DSC_OK;
   }
 
   if (!packet_ready_ && imu_present_ && dsc_available_imu(device_) > 0) {
     packet_ready_ = dsc_get_imu_packet(device_, &packet_) == DSC_OK;
+  }
+
+  if (rect_enable_ && rect_ready_) {
+    publish_rect();
+    rect_ready_ = false;
   }
 
   if (!frame_ready_) {

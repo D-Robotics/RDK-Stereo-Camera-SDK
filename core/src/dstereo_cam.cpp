@@ -45,6 +45,12 @@ static dsc_err_t to_err(Status st)
     return DSC_HW_ERROR;
 }
 
+/* Internal device state */
+
+// One synchronized frame pair slot of the camera FIFOs, [CamIndex::Right]=0,
+// [CamIndex::Left]=1, or one assembled frame in [0] for stitched layouts.
+using FramePair = std::array<dsc_image_nv12_t, static_cast<std::size_t>(CamIndex::Num)>;
+
 struct dsc_device_s {
     std::mutex              mtx;   // Serializes public API operations; worker threads do not acquire it. 串行化公共 API 操作；工作线程不获取该锁。
 
@@ -52,14 +58,18 @@ struct dsc_device_s {
     std::unique_ptr<imu::Imu>           imu;
     std::unique_ptr<pipeline::Pipeline> pipeline;
 
-    std::unique_ptr<
-        base::Fifo<
-            std::array<
-                dsc_image_nv12_t, static_cast<std::size_t>(CamIndex::Num)
-            >>> camera_fifo;
+    // Data queues: background threads enqueue frames/packets; the user dequeues them
+    std::unique_ptr<base::Fifo<FramePair>> camera_fifo;
+    // Native second stream (Rect + native_stream_enable): sensor-size ISP frames,
+    // the read point A the rectification runs on.
+    std::unique_ptr<base::Fifo<FramePair>> native_camera_fifo;
     std::unique_ptr<base::Fifo<dsc_imu_packet_t>> imu_fifo;
 
     StereoImuModel       cal_internal;
+    // Native intrinsics snapshotted at init, before the pipeline mode rewrote the
+    // calibration to the output geometry (valid only with the native stream on).
+    CameraIntrinsics     native_left{}, native_right{};
+    bool                 native_intr_valid = false;
 
     std::thread              camera_thread;
     std::thread              imu_thread;
@@ -74,9 +84,11 @@ struct dsc_device_s {
     // 相机和 IMU 线程共用时间戳跟踪器。
     std::mutex tracker_mtx;
     std::unique_ptr<base::TimestampTracker> tracker;
-
+    // UI filter group delay read once at init; subtracted from published IMU
+    // packets only (never from the tracker's FSYNC timebase).
     uint64_t imu_group_delay_ns = 0;
     uint32_t output_w = 0, output_h = 0;
+    uint32_t native_w = 0, native_h = 0;   // sensor size of the native second stream
     dsc_stereo_layout_t stereo_layout = DSC_STEREO_LAYOUT_NONE;
     uint32_t fps = 0;
     uint16_t accel_fsr_g = 0, gyro_fsr_dps = 0;
@@ -130,6 +142,8 @@ static std::pair<double*, double*> frame_extrinsics(dsc_device_t *dev, dsc_refer
 
 /* ---- Background threads 后台线程 ---- */
 
+// IMU thread: drain the hardware FIFO, detect the FSYNC handshake, timestamp
+// every packet on read and publish it immediately (no frame-bound batching).
 static void imu_thread_func(dsc_device_t *dev)
 {
     const double accel_scale = (double)dev->accel_fsr_g * 9.80665 / 32768.0;
@@ -145,6 +159,8 @@ static void imu_thread_func(dsc_device_t *dev)
         Status st = dev->imu->read(raw, 128, &n);
         if(st != Status::Ok || n == 0) { usleep(1000); continue; }
 
+        // Startup handshake: a batch ending in FSYNC establishes the timebase;
+        // release the camera only from the batch after the anchor itself is consumed.
         if(!camera_released){
             if(raw[n - 1].is_fsync){
                 dev->camera_on.store(true);
@@ -153,6 +169,7 @@ static void imu_thread_func(dsc_device_t *dev)
             continue;
         }
 
+        // Post-handshake: timestamp each packet against the tracker and publish it.
         for(std::size_t i = 0; i < n; ++i){
             const auto &p = raw[i];
             uint64_t delta_ns = static_cast<uint64_t>(p.delta_time_us) * 1000;
@@ -179,7 +196,8 @@ static void imu_thread_func(dsc_device_t *dev)
     }
 }
 
-static void free_frame_pair(std::array<dsc_image_nv12_t, static_cast<std::size_t>(CamIndex::Num)> &pair)
+// Release all pixel buffers in a frame pair; used as the camera FIFO disposer.
+static void free_frame_pair(FramePair &pair)
 {
     for(auto &image : pair) {
         free(image.data);
@@ -187,6 +205,174 @@ static void free_frame_pair(std::array<dsc_image_nv12_t, static_cast<std::size_t
     }
 }
 
+// Allocate and lay out the pixel buffer(s) for one captured pair of @p width x
+// @p height frames in the configured stereo layout. Fills @p y, @p uv, @p stride and
+// the owning @p frame; returns false and frees everything when an allocation failed.
+static bool alloc_pair(
+    dsc_device_t *dev, uint32_t width, uint32_t height,
+    FramePair &frame,
+    uint8_t *y[static_cast<std::size_t>(CamIndex::Num)],
+    uint8_t *uv[static_cast<std::size_t>(CamIndex::Num)],
+    uint32_t &stride)
+{
+    const std::size_t R = static_cast<std::size_t>(CamIndex::Right);
+    const std::size_t L = static_cast<std::size_t>(CamIndex::Left);
+
+    switch(dev->stereo_layout){
+        case DSC_STEREO_LAYOUT_NONE:
+            stride = width;
+            y[R] = (uint8_t *)malloc((std::size_t)width * height * 3 / 2);
+            y[L] = (uint8_t *)malloc((std::size_t)width * height * 3 / 2);
+            frame[R].data = y[R];
+            frame[L].data = y[L];
+            if(!y[R] || !y[L])goto free_frame;
+            uv[R] = y[R] + (std::size_t)width * height;
+            uv[L] = y[L] + (std::size_t)width * height;
+            frame[R].width = width; frame[R].height = height;
+            frame[L].width = width; frame[L].height = height;
+            break;
+        case DSC_STEREO_LAYOUT_LEFT_RIGHT:
+            stride = width * 2;
+            y[L] = (uint8_t *)malloc((std::size_t)width * height * 3);
+            frame[0].data = y[L];
+            if(!y[L])goto free_frame;
+            y[R]  = y[L] + width;
+            uv[L] = y[L] + (std::size_t)width * height * 2;
+            uv[R] = uv[L] + width;
+            frame[0].width = width * 2; frame[0].height = height;
+            break;
+        case DSC_STEREO_LAYOUT_RIGHT_LEFT:
+            stride = width * 2;
+            y[R] = (uint8_t *)malloc((std::size_t)width * height * 3);
+            frame[0].data = y[R];
+            if(!y[R])goto free_frame;
+            y[L]  = y[R] + width;
+            uv[R] = y[R] + (std::size_t)width * height * 2;
+            uv[L] = uv[R] + width;
+            frame[0].width = width * 2; frame[0].height = height;
+            break;
+        case DSC_STEREO_LAYOUT_TOP_BOTTOM:
+            stride = width;
+            y[L] = (uint8_t *)malloc((std::size_t)width * height * 3);
+            frame[0].data = y[L];
+            if(!y[L])goto free_frame;
+            y[R]  = y[L] + (std::size_t)width * height;
+            uv[L] = y[L] + (std::size_t)width * height * 2;
+            uv[R] = uv[L] + (std::size_t)width * height / 2;
+            frame[0].width = width; frame[0].height = height * 2;
+            break;
+        case DSC_STEREO_LAYOUT_BOTTOM_TOP:
+            stride = width;
+            y[R] = (uint8_t *)malloc((std::size_t)width * height * 3);
+            frame[0].data = y[R];
+            if(!y[R])goto free_frame;
+            y[L]  = y[R] + (std::size_t)width * height;
+            uv[R] = y[R] + (std::size_t)width * height * 2;
+            uv[L] = uv[R] + (std::size_t)width * height / 2;
+            frame[0].width = width; frame[0].height = height * 2;
+            break;
+        default:
+            return false;   // invalid layout (validated at init, unreachable)
+    }
+    return true;
+
+free_frame:
+    free_frame_pair(frame);
+    return false;
+}
+
+// Fetch one aligned stereo pair from one read point of the pipeline: the rectified
+// output (@p native false) or the native ISP stream (@p native true). On failure the
+// buffers are freed and @p frame is empty; on success @p frame owns the pixels.
+// A hardware fault (a frame without LPWM trigger) is latched into dev->state.
+static Status capture_pair(dsc_device_t *dev, bool native, FramePair &frame, uint64_t cycle_ns)
+{
+    const std::size_t R = static_cast<std::size_t>(CamIndex::Right);
+    const std::size_t L = static_cast<std::size_t>(CamIndex::Left);
+
+    uint64_t ts[static_cast<std::size_t>(CamIndex::Num)]   = {0, 0};
+    uint64_t trig[static_cast<std::size_t>(CamIndex::Num)] = {0, 0};
+    uint8_t *y[static_cast<std::size_t>(CamIndex::Num)]  = {nullptr, nullptr};
+    uint8_t *uv[static_cast<std::size_t>(CamIndex::Num)] = {nullptr, nullptr};
+    uint32_t stride;
+    const uint32_t width  = native ? dev->native_w : dev->output_w;
+    const uint32_t height = native ? dev->native_h : dev->output_h;
+
+    if(!alloc_pair(dev, width, height, frame, y, uv, stride))return Status::ParamError;
+
+    // fetch the FSYNC-bound eye (master clock) first, then the other eye
+    const CamIndex F = dev->fsync_camera;
+    const CamIndex O = (F == CamIndex::Right) ? CamIndex::Left : CamIndex::Right;
+    const size_t fi = static_cast<std::size_t>(F);
+    const size_t oi = static_cast<std::size_t>(O);
+
+    Status st = native
+        ? dev->pipeline->get_native_frame(F, y[fi], uv[fi],
+                                          width, height, stride, stride, &ts[fi], &trig[fi], 100)
+        : dev->pipeline->get_frame(F, y[fi], uv[fi],
+                                   width, height, stride, stride, &ts[fi], &trig[fi], 100);
+    if(st == Status::HwError){          // hardware fault, e.g. a frame without LPWM trigger
+        dev->state.store(Status::HwError);
+        goto free_frame;
+    }
+    if(st != Status::Ok)goto free_frame;
+    // upload the master clock phase from the bound eye's new trigger edge first
+    {
+        std::lock_guard<std::mutex> lock(dev->tracker_mtx);
+        dev->tracker->update_master_timestamp_ns(trig[fi]);
+    }
+
+    st = native
+        ? dev->pipeline->get_native_frame(O, y[oi], uv[oi],
+                                          width, height, stride, stride, &ts[oi], &trig[oi], 100)
+        : dev->pipeline->get_frame(O, y[oi], uv[oi],
+                                   width, height, stride, stride, &ts[oi], &trig[oi], 100);
+    if(st == Status::HwError){          // hardware fault, e.g. a frame without LPWM trigger
+        dev->state.store(Status::HwError);
+        goto free_frame;
+    }
+    if(st != Status::Ok)goto free_frame;
+
+    // half-frame alignment: drop the eye with the smaller (older) timestamp and refetch until aligned
+    for(;;) {
+        uint64_t d = (ts[R] > ts[L]) ? (ts[R] - ts[L]) : (ts[L] - ts[R]);
+        if(d <= cycle_ns)break;
+        if(dev->state.load() != Status::Ok)goto free_frame;
+
+        const size_t lag = (ts[R] < ts[L]) ? R : L;   // smaller timestamp = older frame
+        const CamIndex lag_idx = (lag == R) ? CamIndex::Right : CamIndex::Left;
+        st = native
+            ? dev->pipeline->get_native_frame(lag_idx, y[lag], uv[lag],
+                                              width, height, stride, stride, &ts[lag], &trig[lag], 100)
+            : dev->pipeline->get_frame(lag_idx, y[lag], uv[lag],
+                                       width, height, stride, stride, &ts[lag], &trig[lag], 100);
+        if(st == Status::HwError){          // hardware fault, e.g. a frame without LPWM trigger
+            dev->state.store(Status::HwError);
+            goto free_frame;
+        }
+        if(st != Status::Ok)goto free_frame;
+        if(lag == fi){   // refetched the bound eye; upload the phase again
+            std::lock_guard<std::mutex> lock(dev->tracker_mtx);
+            dev->tracker->update_master_timestamp_ns(trig[fi]);
+        }
+    }
+
+    if(dev->stereo_layout == DSC_STEREO_LAYOUT_NONE){
+        frame[R].timestamp_ns = ts[R];
+        frame[L].timestamp_ns = ts[L];
+    } else {
+        frame[0].timestamp_ns = ts[fi];   // combined frame keeps the FSYNC-bound eye's timestamp
+    }
+    return Status::Ok;
+
+free_frame:
+    free_frame_pair(frame);
+    return st;
+}
+
+// Wait for the FSYNC handshake, start streaming, align stereo frames within half
+// a frame period, and enqueue completed frame pairs. With the native second stream
+// on, both read points are drained every cycle, so the two streams stay in step.
 static void camera_thread_func(dsc_device_t *dev)
 {
     while(dev->state.load() == Status::Ok && !dev->camera_on.load())usleep(1000);
@@ -195,139 +381,21 @@ static void camera_thread_func(dsc_device_t *dev)
     const Status st_start = dev->pipeline->start(dev->fsync_camera);
     if(st_start != Status::Ok){dev->state.store(st_start);return ;}
 
-    const uint64_t cycle_ns = 1000000000ULL / dev->fps / 2;
-    const size_t R = static_cast<std::size_t>(CamIndex::Right);
-    const size_t L = static_cast<std::size_t>(CamIndex::Left);
+    const uint64_t cycle_ns = 1000000000ULL / dev->fps / 2; // Maximum stereo skew: half a frame period.
 
     while(dev->state.load() == Status::Ok){
-        std::array<dsc_image_nv12_t, static_cast<std::size_t>(CamIndex::Num)> frame{};
-        Status st;
-        uint64_t ts[static_cast<std::size_t>(CamIndex::Num)] = {0, 0};
-        uint64_t trig[static_cast<std::size_t>(CamIndex::Num)] = {0, 0};
-        uint8_t *y[static_cast<std::size_t>(CamIndex::Num)]  = {nullptr, nullptr};
-        uint8_t *uv[static_cast<std::size_t>(CamIndex::Num)] = {nullptr, nullptr};
-        uint32_t stride;
-        const uint32_t width  = dev->output_w;
-        const uint32_t height = dev->output_h;
+        FramePair frame{};
+        Status st = capture_pair(dev, /*native*/ false, frame, cycle_ns);
+        if(dev->state.load() != Status::Ok){free_frame_pair(frame);return ;}
+        if(st != Status::Ok){free_frame_pair(frame);continue;}
+        if(!dev->camera_fifo->push(frame))free_frame_pair(frame);
 
-        // Timestamp frames at the estimated exposure midpoint; anchor the tracker on the FSYNC trigger.
-        // 帧时间戳取估算的曝光中点，跟踪器仍以 FSYNC 触发沿为锚。
-        const CamIndex F = dev->fsync_camera;
-        const CamIndex O = (F == CamIndex::Right) ? CamIndex::Left : CamIndex::Right;
-        const size_t fi = static_cast<std::size_t>(F);
-        const size_t oi = static_cast<std::size_t>(O);
-
-        switch(dev->stereo_layout){
-            case DSC_STEREO_LAYOUT_NONE:
-                stride = width;
-                y[R] = (uint8_t *)malloc((std::size_t)width * height * 3 / 2);
-                y[L] = (uint8_t *)malloc((std::size_t)width * height * 3 / 2);
-                frame[R].data = y[R];
-                frame[L].data = y[L];
-                if(!y[R] || !y[L])goto free_frame;
-                uv[R] = y[R] + (std::size_t)width * height;
-                uv[L] = y[L] + (std::size_t)width * height;
-                frame[R].width = width; frame[R].height = height;
-                frame[L].width = width; frame[L].height = height;
-                break;
-            case DSC_STEREO_LAYOUT_LEFT_RIGHT:
-                stride = width * 2;
-                y[L] = (uint8_t *)malloc((std::size_t)width * height * 3);
-                frame[0].data = y[L];
-                if(!y[L])goto free_frame;
-                y[R]  = y[L] + width;
-                uv[L] = y[L] + (std::size_t)width * height * 2;
-                uv[R] = uv[L] + width;
-                frame[0].width = width * 2; frame[0].height = height;
-                break;
-            case DSC_STEREO_LAYOUT_RIGHT_LEFT:
-                stride = width * 2;
-                y[R] = (uint8_t *)malloc((std::size_t)width * height * 3);
-                frame[0].data = y[R];
-                if(!y[R])goto free_frame;
-                y[L]  = y[R] + width;
-                uv[R] = y[R] + (std::size_t)width * height * 2;
-                uv[L] = uv[R] + width;
-                frame[0].width = width * 2; frame[0].height = height;
-                break;
-            case DSC_STEREO_LAYOUT_TOP_BOTTOM:
-                stride = width;
-                y[L] = (uint8_t *)malloc((std::size_t)width * height * 3);
-                frame[0].data = y[L];
-                if(!y[L])goto free_frame;
-                y[R]  = y[L] + (std::size_t)width * height;
-                uv[L] = y[L] + (std::size_t)width * height * 2;
-                uv[R] = uv[L] + (std::size_t)width * height / 2;
-                frame[0].width = width; frame[0].height = height * 2;
-                break;
-            case DSC_STEREO_LAYOUT_BOTTOM_TOP:
-                stride = width;
-                y[R] = (uint8_t *)malloc((std::size_t)width * height * 3);
-                frame[0].data = y[R];
-                if(!y[R])goto free_frame;
-                y[L]  = y[R] + (std::size_t)width * height;
-                uv[R] = y[R] + (std::size_t)width * height * 2;
-                uv[L] = uv[R] + (std::size_t)width * height / 2;
-                frame[0].width = width; frame[0].height = height * 2;
-                break;
-            default:
-                goto free_frame;
-        }
-
-        st = dev->pipeline->get_frame(F, y[fi], uv[fi],
-                                      width, height, stride, stride, &ts[fi], &trig[fi], 100);
-        if(st == Status::HwError){
-            dev->state.store(Status::HwError);
-            goto free_frame;
-        }
-        if(st != Status::Ok)goto free_frame;
-        if(dev->tracker){
-            std::lock_guard<std::mutex> lock(dev->tracker_mtx);
-            dev->tracker->update_master_timestamp_ns(trig[fi]);
-        }
-
-        st = dev->pipeline->get_frame(O, y[oi], uv[oi],
-                                      width, height, stride, stride, &ts[oi], &trig[oi], 100);
-        if(st == Status::HwError){
-            dev->state.store(Status::HwError);
-            goto free_frame;
-        }
-        if(st != Status::Ok)goto free_frame;
-
-        // Refetch the older eye until the pair is within half a frame period.
-        // 重取较旧的一目，直到两帧时间差不超过半个帧周期。
-        for(;;) {
-            uint64_t d = (ts[R] > ts[L]) ? (ts[R] - ts[L]) : (ts[L] - ts[R]);
-            if(d <= cycle_ns)break;
-            if(dev->state.load() != Status::Ok)goto free_frame;
-
-            const size_t lag = (ts[R] < ts[L]) ? R : L;
-            const CamIndex lag_idx = (lag == R) ? CamIndex::Right : CamIndex::Left;
-            st = dev->pipeline->get_frame(lag_idx, y[lag], uv[lag],
-                                          width, height, stride, stride, &ts[lag], &trig[lag], 100);
-            if(st == Status::HwError){
-            dev->state.store(Status::HwError);
-            goto free_frame;
-        }
-        if(st != Status::Ok)goto free_frame;
-            if(dev->tracker && lag == fi){
-                std::lock_guard<std::mutex> lock(dev->tracker_mtx);
-                dev->tracker->update_master_timestamp_ns(trig[fi]);
-            }
-        }
-
-        if(dev->stereo_layout == DSC_STEREO_LAYOUT_NONE){
-            frame[R].timestamp_ns = ts[R];
-            frame[L].timestamp_ns = ts[L];
-        } else {
-            frame[0].timestamp_ns = ts[fi];   // combined frame keeps the FSYNC-bound eye's timestamp 合并帧沿用与 FSYNC 绑定那一目的时间戳
-        }
-
-        if(!dev->camera_fifo->push(frame))goto free_frame;
-        continue;
-
-free_frame:
-        free_frame_pair(frame);
+        if(!dev->native_camera_fifo)continue;
+        FramePair nframe{};
+        st = capture_pair(dev, /*native*/ true, nframe, cycle_ns);
+        if(dev->state.load() != Status::Ok){free_frame_pair(nframe);return ;}
+        if(st != Status::Ok){free_frame_pair(nframe);continue;}
+        if(!dev->native_camera_fifo->push(nframe))free_frame_pair(nframe);
     }
 }
 
@@ -386,6 +454,11 @@ dsc_err_t dsc_init(
     std::lock_guard<std::mutex> lock(dev->mtx);
     if(dev->eeprom || dev->pipeline || dev->imu)return DSC_PARAM_ERROR;
     if(cfg->camera_config.stereo_layout > DSC_STEREO_LAYOUT_BOTTOM_TOP)return DSC_PARAM_ERROR;
+    // The native second stream reads the Rect chain's ISP, so only Rect offers it
+    if(cfg->camera_config.native_stream_enable && cfg->camera_config.mode != DSC_CAMERA_MODE_RECT)
+        return DSC_UNSUPPORTED;
+    // A queue shallower than 2 is invalid and would never hand out data; the IMU
+    // queue is only required when the config asks for an IMU
     if(cfg->camera_fifo.depth < 2)return DSC_PARAM_ERROR;
     if(cfg->imu_config.bus_num > 0 && cfg->imu_fifo.depth < 2)return DSC_PARAM_ERROR;
 
@@ -409,10 +482,14 @@ dsc_err_t dsc_init(
             cfg->camera_config.bus, cfg->camera_config.bus_num));
     if(!*dev->pipeline)return DSC_NOT_FOUND;
 
-    // The FIFO frees frames it evicts or still owns when destroyed.
-    // FIFO 负责释放它淘汰的帧，以及销毁时仍持有的帧。
-    dev->camera_fifo.reset(new base::Fifo<std::array<dsc_image_nv12_t, 2>>(
+    // Create the FIFOs (the Fifo constructor leaves itself invalid when depth < 2)
+    // Camera frames are malloc()'d by the camera thread, so the FIFO hands the
+    // frame it drops (or still holds when it dies) back to free_frame_pair()
+    dev->camera_fifo.reset(new base::Fifo<FramePair>(
         cfg->camera_fifo.depth, static_cast<FifoMode>(cfg->camera_fifo.mode), free_frame_pair));
+    if(cfg->camera_config.native_stream_enable)
+        dev->native_camera_fifo.reset(new base::Fifo<FramePair>(
+            cfg->camera_fifo.depth, static_cast<FifoMode>(cfg->camera_fifo.mode), free_frame_pair));
     dev->imu_fifo.reset(new base::Fifo<dsc_imu_packet_t>(
         cfg->imu_fifo.depth, static_cast<FifoMode>(cfg->imu_fifo.mode)));
 
@@ -438,6 +515,9 @@ dsc_err_t dsc_init(
 
     dev->output_w = cfg->camera_config.output_width;
     dev->output_h = cfg->camera_config.output_height;
+    dev->native_w = cfg->camera_config.sensor_width;
+    dev->native_h = cfg->camera_config.sensor_height;
+    dev->native_intr_valid = false;
     dev->stereo_layout = cfg->camera_config.stereo_layout;
     dev->fps      = cfg->camera_config.fps;
     dev->accel_fsr_g  = cfg->imu_config.accel_fsr_g;
@@ -459,11 +539,19 @@ dsc_err_t dsc_init(
         pc.mode           = static_cast<OutputMode>(cc.mode);
         pc.output_width   = cc.output_width;
         pc.output_height  = cc.output_height;
+        pc.dual_stream    = cc.native_stream_enable;
 
         StereoImuModel *cal = dev->eeprom ? &dev->cal_internal : nullptr;
         // RESIZE and RECT update output intrinsics, so both require calibration.
         // RESIZE 和 RECT 会更新输出内参，因此两者都需要标定数据。
         if(cal == nullptr && cc.mode != DSC_CAMERA_MODE_RAW)return DSC_PARAM_ERROR;
+        if(cc.native_stream_enable){
+            // RECT rewrites the intrinsics in place to the output geometry; keep a
+            // snapshot of the native ones for the second stream's consumers.
+            dev->native_left  = cal->cam_left;
+            dev->native_right = cal->cam_right;
+            dev->native_intr_valid = true;
+        }
         Status st = dev->pipeline->init(pc, cal);
         if(st != Status::Ok)return to_err(st);
     }
@@ -484,6 +572,8 @@ dsc_err_t dsc_deinit(
     dev->imu.reset();
     dev->eeprom.reset();
     dev->camera_fifo.reset();
+    dev->native_camera_fifo.reset();
+    dev->native_intr_valid = false;
     dev->imu_fifo.reset();
     dev->tracker.reset();
     return DSC_OK;
@@ -578,7 +668,55 @@ dsc_err_t dsc_get_stereo_nv12_frame(
     return DSC_OK;
 }
 
-/* ---- IMU data IMU 数据 ---- */
+/* ---- Native stream (read point A) ---- */
+
+size_t dsc_available_native_camera(
+    dsc_device_t *dev)
+{
+    if(dev == nullptr || !dev->native_camera_fifo)return 0;
+    std::lock_guard<std::mutex> lock(dev->mtx);
+    if(dev->state.load() != Status::Ok)return 0;
+    return dev->native_camera_fifo->size();
+}
+
+dsc_err_t dsc_get_native_nv12_frame(
+    dsc_device_t *dev,
+    dsc_image_nv12_t *image_left,
+    dsc_image_nv12_t *image_right)
+{
+    if(dev == nullptr || image_left == nullptr || image_right == nullptr)
+        return DSC_PARAM_ERROR;
+    std::lock_guard<std::mutex> lock(dev->mtx);
+    if(const Status st = dev->state.load(); st != Status::Ok)return to_err(st);   // idle/never started = ThreadClosed, a fault reports itself
+    if(!dev->native_camera_fifo)return DSC_UNSUPPORTED;   // native stream not enabled
+    if(dev->stereo_layout != DSC_STEREO_LAYOUT_NONE)return DSC_UNSUPPORTED;
+
+    FramePair f;
+    if(!dev->native_camera_fifo->pop(f))return DSC_TIMEOUT;
+
+    *image_left  = f[static_cast<std::size_t>(CamIndex::Left)];
+    *image_right = f[static_cast<std::size_t>(CamIndex::Right)];
+    return DSC_OK;
+}
+
+dsc_err_t dsc_get_stereo_native_nv12_frame(
+    dsc_device_t *dev,
+    dsc_image_nv12_t *image)
+{
+    if(dev == nullptr || image == nullptr)return DSC_PARAM_ERROR;
+    std::lock_guard<std::mutex> lock(dev->mtx);
+    if(const Status st = dev->state.load(); st != Status::Ok)return to_err(st);   // idle/never started = ThreadClosed, a fault reports itself
+    if(!dev->native_camera_fifo)return DSC_UNSUPPORTED;   // native stream not enabled
+    if(dev->stereo_layout == DSC_STEREO_LAYOUT_NONE)return DSC_UNSUPPORTED;
+
+    FramePair f;
+    if(!dev->native_camera_fifo->pop(f))return DSC_TIMEOUT;
+
+    *image = f[0];   // Transfer the assembled buffer without another pixel copy.
+    return DSC_OK;
+}
+
+/* ---- IMU data ---- */
 
 size_t dsc_available_imu(
     dsc_device_t *dev)
@@ -633,6 +771,29 @@ dsc_err_t dsc_get_camera_intrinsics(
 
     const CameraIntrinsics &src = (cam_idx == DSC_CAMERA_LEFT_IDX) ? dev->cal_internal.cam_left
                                                                      : dev->cal_internal.cam_right;
+    intrinsics->fx = src.fx; intrinsics->fy = src.fy;
+    intrinsics->cx = src.cx; intrinsics->cy = src.cy;
+    memcpy(intrinsics->K, src.K, sizeof(src.K));
+    memcpy(intrinsics->dist_coeffs, src.dist_coeffs, sizeof(src.dist_coeffs));
+    intrinsics->dist_model = (src.dist_model == DistModel::Fisheye) ? DSC_DIST_FISHEYE
+                                                                    : DSC_DIST_PINHOLE;
+    return DSC_OK;
+}
+
+dsc_err_t dsc_get_native_camera_intrinsics(
+    dsc_device_t *dev,
+    dsc_camera_index_t cam_idx,
+    dsc_camera_intrinsics_t *intrinsics)
+{
+    if(dev == nullptr || intrinsics == nullptr)return DSC_PARAM_ERROR;
+    std::lock_guard<std::mutex> lock(dev->mtx);
+    if(cam_idx != DSC_CAMERA_LEFT_IDX && cam_idx != DSC_CAMERA_RIGHT_IDX)return DSC_PARAM_ERROR;
+    const Status st = dev->state.load();
+    if(st != Status::Ok && st != Status::ThreadClosed)return to_err(st);   // idle is fine here, a fault reports itself
+    if(!dev->native_intr_valid)return DSC_UNSUPPORTED;   // native stream not enabled
+
+    const CameraIntrinsics &src = (cam_idx == DSC_CAMERA_LEFT_IDX) ? dev->native_left
+                                                                     : dev->native_right;
     intrinsics->fx = src.fx; intrinsics->fy = src.fy;
     intrinsics->cx = src.cx; intrinsics->cy = src.cy;
     memcpy(intrinsics->K, src.K, sizeof(src.K));
