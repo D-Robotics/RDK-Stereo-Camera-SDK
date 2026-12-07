@@ -163,6 +163,7 @@ struct Pipeline::Impl {
     dsc_rect_t output_roi{};
     int install_angle = 0;   // degrees, normalized to [0, 360)
     bool dual_stream = false;   // Rect: also read the native ISP frames (read point A)
+    uint32_t native_downscale = 1;   // Rect + dual: hardware factor of the native stream
 };
 
 Pipeline::Pipeline(
@@ -239,6 +240,11 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         return Status::Unsupported;
     }
     impl_->dual_stream = cfg.dual_stream;
+    impl_->native_downscale = cfg.native_downscale > 1 ? cfg.native_downscale : 1;
+    if(impl_->native_downscale != 1 && !impl_->dual_stream){
+        deinit();
+        return Status::ParamError;
+    }
 
     // Determine mipi_rx and reset_gpio; both are keyed by the bus the eye was found on.
     // The same pass fixes each eye's node slot, so the two eyes cannot share one.
@@ -299,6 +305,16 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
     impl_->pym_in_w = impl_->input_w;
     impl_->pym_in_h = impl_->input_h;
 
+    // Rect + dual stream with a hardware factor: a PYM stage runs before the terminal
+    // GDC, so the GDC rectifies the half-size ISP frame and the native read point is
+    // the PYM output rather than the ISP.
+    const bool hw_native =
+        cfg.mode == OutputMode::Rect && impl_->dual_stream && impl_->native_downscale > 1;
+    if(hw_native && (impl_->input_w % 2 != 0 || impl_->input_h % 2 != 0)){
+        deinit();
+        return Status::Unsupported;
+    }
+
     if(cfg.mode == OutputMode::Raw){
         impl_->mid_w = impl_->input_w;
         impl_->mid_h = impl_->input_h;
@@ -314,16 +330,31 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         const bool swap = (impl_->install_angle == 90 || impl_->install_angle == 270);
 
         if(cfg.mode == OutputMode::Rect){
-            const uint32_t src_w = swap ? impl_->input_h : impl_->input_w;
-            const uint32_t src_h = swap ? impl_->input_w : impl_->input_h;
-
             // The GDC is the terminal node: it rectifies and scales straight to the
-            // requested output size, so the map and the grid are that size (no intermediate
-            // rectification grid and no PYM stage). stereo_rectify_to() writes the virtual
-            // intrinsics at the output resolution, so the calibration needs no further
-            // crop/scale correction below.
+            // requested output size. Without a hardware native stream it samples the ISP
+            // frame at sensor size; with one, the PYM stage has already halved it and the
+            // GDC samples that.
             const uint32_t rect_w = impl_->output_w;
             const uint32_t rect_h = impl_->output_h;
+            const uint32_t gdc_in_w = hw_native ? impl_->input_w / 2 : impl_->input_w;
+            const uint32_t gdc_in_h = hw_native ? impl_->input_h / 2 : impl_->input_h;
+
+            const uint32_t src_w = swap ? gdc_in_h : gdc_in_w;
+            const uint32_t src_h = swap ? gdc_in_w : gdc_in_h;
+
+            // stereo_rectify_to() reads the calibration at the source resolution. The
+            // snapshot handed here is at sensor size, so bring it down to the frame the
+            // GDC actually samples before generating the map. It writes the virtual
+            // intrinsics back at the output resolution either way.
+            if(hw_native){
+                const double scale = 1.0 / static_cast<double>(impl_->native_downscale);
+                for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
+                    k->fx *= scale; k->fy *= scale;
+                    k->cx *= scale; k->cy *= scale;
+                    k->K[0] = k->fx; k->K[2] = k->cx;
+                    k->K[4] = k->fy; k->K[5] = k->cy;
+                }
+            }
 
             std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
             Status st = base::stereo_rectify_to(
@@ -338,7 +369,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
             for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
                 int ret = gdc_open(
                     &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
-                    map[i].data(), impl_->input_w, impl_->input_h,
+                    map[i].data(), gdc_in_w, gdc_in_h,
                     rect_w, rect_h, impl_->install_angle);
                 if(ret){
                     deinit();
@@ -348,16 +379,17 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
 
             // Terminal GDC: the rectified frame already has the requested size, the whole
             // frame is handed to the caller, and the calibration is already at that size.
-            impl_->pym_in_w = rect_w;
-            impl_->pym_in_h = rect_h;
-            impl_->mid_w    = rect_w;
-            impl_->mid_h    = rect_h;
+            impl_->pym_in_w = impl_->input_w;
+            impl_->pym_in_h = impl_->input_h;
+            impl_->mid_w    = gdc_in_w;
+            impl_->mid_h    = gdc_in_h;
             impl_->output_roi = dsc_rect_t{0, 0, rect_w, rect_h};
 
-            // Dual read: the native stream re-reads the ISP frames the GDC consumes.
-            // No extra binding is needed for an intermediate-node read (board-verified
-            // with the same topology, prototype probe 3).
-            if(impl_->dual_stream)
+            // Dual read: without a hardware factor the native stream re-reads the ISP
+            // frames the GDC consumes (board-verified intermediate read, prototype probe 3).
+            // With one, it reads the PYM stage that feeds the GDC; that handle is only
+            // valid after pym_open() below, so it is recorded there.
+            if(impl_->dual_stream && !hw_native)
                 for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++)
                     impl_->cam[i].native_node = impl_->cam[i].isp;
         }
@@ -403,7 +435,9 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
     // PYM node: reads pym_in_w x pym_in_h and writes mid_w x mid_h. Rect has no PYM stage:
     // the GDC is the terminal node and already rectified+scaled to the output, with the
     // calibration written at that resolution by stereo_rectify_to().
-    if(cfg.mode == OutputMode::Resize){
+    // PYM node: Resize scales the sensor frame to the requested output; Rect with a
+    // hardware native factor only halves it, since the GDC does the rectified resize.
+    if(cfg.mode == OutputMode::Resize || hw_native){
         // pym_open per camera. The caller chooses the output size; there is no supported-
         // size table here. aspect_roi() may round the crop by up to one pixel for an
         // arbitrary output size, which only makes the horizontal and vertical scale differ
@@ -418,24 +452,34 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                 deinit();
                 return Status::HwError;
             }
+            // Hardware native stream: the PYM output is the read point, and only now is
+            // the handle valid.
+            if(hw_native && impl_->dual_stream)
+                impl_->cam[i].native_node = impl_->cam[i].pym;
         }
 
-        const dsc_rect_t roi = impl_->output_roi;
-        const double sfx = static_cast<double>(impl_->output_w) / roi.w;
-        const double sfy = static_cast<double>(impl_->output_h) / roi.h;
-        for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
-            k->fx = k->fx * sfx;
-            k->fy = k->fy * sfy;
-            k->cx = (k->cx - roi.x) * sfx;
-            k->cy = (k->cy - roi.y) * sfy;
-            k->K[0] = k->fx; k->K[2] = k->cx;
-            k->K[4] = k->fy; k->K[5] = k->cy;
+        // Rect's PYM is an exact power-of-two step: the GDC intrinsics and map were
+        // built for mid_* already, so only Resize needs the ROI-based write-back here.
+        if(cfg.mode == OutputMode::Resize){
+            const dsc_rect_t roi = impl_->output_roi;
+            const double sfx = static_cast<double>(impl_->output_w) / roi.w;
+            const double sfy = static_cast<double>(impl_->output_h) / roi.h;
+            for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
+                k->fx = k->fx * sfx;
+                k->fy = k->fy * sfy;
+                k->cx = (k->cx - roi.x) * sfx;
+                k->cy = (k->cy - roi.y) * sfy;
+                k->K[0] = k->fx; k->K[2] = k->cx;
+                k->K[4] = k->fy; k->K[5] = k->cy;
+            }
         }
     }
 
     // Bind each eye's nodes into its own flow and remember the node/channel to fetch frames
     // from (Raw: ISP, Resize: PYM, Rect: GDC, which rectifies+scales to the output)
-    const int gdc_before_pym = (cfg.mode == OutputMode::Rect) ? 1 : 0;
+    // Rect normally rectifies straight from the ISP (GDC first). With a hardware native
+    // stream the PYM must feed the GDC (PYM first); Resize never has a GDC before PYM.
+    const int gdc_before_pym = (cfg.mode == OutputMode::Rect && !hw_native) ? 1 : 0;
     for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
         int ret = vflow_build(
             &impl_->cam[i].vflow, impl_->cam[i].cam_fd,
@@ -550,16 +594,17 @@ Status Pipeline::get_native_frame(CamIndex idx,
                                   uint64_t *timestamp_ns, uint64_t *trigger_ns,
                                   uint32_t timeout_ms)
 {
+    auto &c = impl_->cam[static_cast<std::size_t>(idx)];
     if(y == nullptr || uv == nullptr || timestamp_ns == nullptr ||
        trigger_ns == nullptr || !impl_->inited)
         return Status::ParamError;
 
-    auto &c = impl_->cam[static_cast<std::size_t>(idx)];
     if(c.native_node == 0)return Status::ParamError;   // no dual-read point: init() was not asked
 
-    /* Read point A: the ISP intermediate the terminal GDC consumes. The ISP
-     * publishes frame groups, so the grouped getter is mandatory here too. */
-    return fetch_image(c.native_node, 0, /*isp*/ true,
+    /* Read point A: without a hardware factor this is the ISP intermediate the GDC
+     * consumes; with one it is the PYM output feeding the GDC. Both publish frame
+     * groups, so the grouped getter is mandatory here too. */
+    return fetch_image(c.native_node, 0, /*grouped*/ true,
                        y, uv, width, height, y_stride, uv_stride,
                        timestamp_ns, trigger_ns, timeout_ms);
 }

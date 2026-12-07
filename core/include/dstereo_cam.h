@@ -109,6 +109,14 @@ typedef struct dsc_camera_config_s{
      */
     bool native_stream_enable; /**< Turn the native read point (read point A) on. */
 
+    /**
+     * RECT mode with native_stream_enable only: hard downscale factor of the
+     * native stream (1 = full sensor size, 2 = half). The platform's hardware
+     * scaler produces the reduced frames and the native intrinsics are scaled
+     * to match. Zero is treated as 1; other modes ignore it.
+     */
+    uint32_t native_downscale;
+
     /** NONE returns separate frames; other values produce one prearranged frame. */
     dsc_stereo_layout_t stereo_layout;
 

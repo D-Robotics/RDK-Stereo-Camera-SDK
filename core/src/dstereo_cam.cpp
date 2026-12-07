@@ -298,7 +298,8 @@ static Status capture_pair(dsc_device_t *dev, bool native, FramePair &frame, uin
     const uint32_t width  = native ? dev->native_w : dev->output_w;
     const uint32_t height = native ? dev->native_h : dev->output_h;
 
-    if(!alloc_pair(dev, width, height, frame, y, uv, stride))return Status::ParamError;
+    if(!alloc_pair(dev, width, height, frame, y, uv, stride))
+        return Status::ParamError;
 
     // fetch the FSYNC-bound eye (master clock) first, then the other eye
     const CamIndex F = dev->fsync_camera;
@@ -457,6 +458,14 @@ dsc_err_t dsc_init(
     // The native second stream reads the Rect chain's ISP, so only Rect offers it
     if(cfg->camera_config.native_stream_enable && cfg->camera_config.mode != DSC_CAMERA_MODE_RECT)
         return DSC_UNSUPPORTED;
+    // Native downscale is a Rect-only hardware knob; outside the dual stream it is moot.
+    const uint32_t native_downscale =
+        cfg->camera_config.native_stream_enable ? cfg->camera_config.native_downscale : 0;
+    if(native_downscale > 2)return DSC_PARAM_ERROR;
+    const uint32_t native_div = native_downscale == 2 ? 2 : 1;
+    if(native_div == 2 &&
+       (cfg->camera_config.sensor_width % 2 != 0 || cfg->camera_config.sensor_height % 2 != 0))
+        return DSC_UNSUPPORTED;
     // A queue shallower than 2 is invalid and would never hand out data; the IMU
     // queue is only required when the config asks for an IMU
     if(cfg->camera_fifo.depth < 2)return DSC_PARAM_ERROR;
@@ -515,8 +524,9 @@ dsc_err_t dsc_init(
 
     dev->output_w = cfg->camera_config.output_width;
     dev->output_h = cfg->camera_config.output_height;
-    dev->native_w = cfg->camera_config.sensor_width;
-    dev->native_h = cfg->camera_config.sensor_height;
+    // The hardware-scaled native stream hands out sensor / native_div pixels per eye.
+    dev->native_w = cfg->camera_config.sensor_width / native_div;
+    dev->native_h = cfg->camera_config.sensor_height / native_div;
     dev->native_intr_valid = false;
     dev->stereo_layout = cfg->camera_config.stereo_layout;
     dev->fps      = cfg->camera_config.fps;
@@ -540,6 +550,7 @@ dsc_err_t dsc_init(
         pc.output_width   = cc.output_width;
         pc.output_height  = cc.output_height;
         pc.dual_stream    = cc.native_stream_enable;
+        pc.native_downscale = native_div;
 
         StereoImuModel *cal = dev->eeprom ? &dev->cal_internal : nullptr;
         // RESIZE and RECT update output intrinsics, so both require calibration.
@@ -547,9 +558,20 @@ dsc_err_t dsc_init(
         if(cal == nullptr && cc.mode != DSC_CAMERA_MODE_RAW)return DSC_PARAM_ERROR;
         if(cc.native_stream_enable){
             // RECT rewrites the intrinsics in place to the output geometry; keep a
-            // snapshot of the native ones for the second stream's consumers.
+            // snapshot of the native ones for the second stream's consumers. With a
+            // hardware-scaled native stream the snapshot is rescaled to the same
+            // geometry the pipeline hands out.
             dev->native_left  = cal->cam_left;
             dev->native_right = cal->cam_right;
+            if(native_div != 1){
+                const double scale = 1.0 / static_cast<double>(native_div);
+                for(CameraIntrinsics *k : {&dev->native_left, &dev->native_right}){
+                    k->fx *= scale; k->fy *= scale;
+                    k->cx *= scale; k->cy *= scale;
+                    k->K[0] = k->fx; k->K[2] = k->cx;
+                    k->K[4] = k->fy; k->K[5] = k->cy;
+                }
+            }
             dev->native_intr_valid = true;
         }
         Status st = dev->pipeline->init(pc, cal);

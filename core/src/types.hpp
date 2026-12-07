@@ -71,6 +71,16 @@ struct PipelineConfig {
      */
     bool dual_stream;
 
+    /**
+     * Rect + dual_stream only: hard downscale factor for the native stream
+     * (1 = full sensor size, 2 = half). A backend that scales in hardware runs
+     * the native stream through its scaler; ones that cannot must reject 2 with
+     * Status::Unsupported rather than emulate it on the CPU.
+     * 仅 Rect + dual_stream：native 流的硬件降采样倍数（1 为传感器全尺寸，2 为一半）。
+     * 支持硬件缩放的平台用缩放器出流；不支持的平台应拒绝 2，而不是用 CPU 模拟。
+     */
+    uint32_t native_downscale;
+
     /** Sensor line and frame timing values passed directly to the platform driver. */
     uint32_t line_length;
     uint32_t frame_length;

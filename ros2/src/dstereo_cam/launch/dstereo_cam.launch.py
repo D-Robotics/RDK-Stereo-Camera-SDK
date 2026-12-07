@@ -49,6 +49,20 @@ ARGUMENTS = (
         "also caps the combined stream rate and has to stay well under it",
     ),
     ("publish_gray", "false", bool, "Also publish each image as mono8"),
+    (
+        "rect_enable",
+        "false",
+        bool,
+        "Force rect mode and also publish the original (read point A) stream on "
+        "<image_topic>_native with its own CameraInfo for VIO",
+    ),
+    (
+        "native_downscale",
+        "1",
+        int,
+        "Hardware downscale factor (1 or 2) of the _native stream; the platform "
+        "scaler produces the frames and their CameraInfo intrinsics match",
+    ),
     ("frame_id", "camera_link", str, "Frame of the left eye and of the stitched frame"),
     ("right_frame_id", "camera_right_link", str, "Frame of the right eye"),
     ("imu_frame_id", "imu_link", str, "Frame the IMU samples are stamped with"),
