@@ -103,14 +103,18 @@ ros2 launch dstereo_cam dstereo_cam.launch.py
 
 上面的图像话题名都是参数；`camera_info` 的话题名由它描述的图像话题派生，不是参数。
 
+开启 `rect_enable` 后，节点在上述矫正流之外再发布一路未矫正的原始流：拼接时为 `<image_topic>_native`，不拼接时为 `<left_image_topic>_native` / `<right_image_topic>_native`。它的 `camera_info` 子话题携带原始内参。
+
 两种情况下节点还会发布：
 
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
 | `/imu_data` | `sensor_msgs/Imu` | 角速度与线加速度；无 IMU 的设备不发布 |
-| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_right_link`，有 IMU 时再加 `imu_link` |
+| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_right_link`，有 IMU 时再加 `imu_link`；双流且读到物理外参时，还有 `camera_link` → `camera_link_rect` → `camera_right_link_rect` |
 
 `/tf_static` 是 ROS 保留话题，需要移动时请重映射。
+
+双流时，物理坐标系与矫正坐标系是分开的。`frame_id`、`right_frame_id`、`imu_frame_id` 承带矫正前读到的传感器几何，`_native` 流打在这几个坐标系上；矫正流打在 `rect_frame_id` / `rect_right_frame_id` 上，它们是物理坐标系的子坐标系，因此使用矫正 `CameraInfo` 的消费者不会混用两套位姿。读不到物理外参时，两路流共用矫正标定，不发布 `rect_*` 坐标系。
 
 ## 参数
 
@@ -124,6 +128,8 @@ ros2 launch dstereo_cam dstereo_cam.launch.py
 | `fps` | `30` | 相机帧率 |
 | `odr` | `200` | IMU 采样率，单位 Hz |
 | `publish_gray` | `false` | 额外发布每帧的 `mono8` 图像 |
+| `rect_enable` | `false` | 强制 `rect` 模式，并在 `_native` 话题上额外发布未矫正的原始流；主话题仍是矫正流 |
+| `native_downscale` | `1` | `_native` 流的硬件降采样倍数，`1` 或 `2`；其 `CameraInfo` 内参与缩放后的图像一致 |
 | `image_topic` | `image_combine` | 合成帧话题（`stitch` 不为 `none` 时使用） |
 | `left_image_topic` | `image_left` | 左目话题（`stitch` 为 `none` 时使用） |
 | `right_image_topic` | `image_right` | 右目话题（`stitch` 为 `none` 时使用） |
@@ -132,6 +138,9 @@ ros2 launch dstereo_cam dstereo_cam.launch.py
 | `frame_id` | `camera_link` | 左目与合成帧的坐标系 |
 | `right_frame_id` | `camera_right_link` | 右目的坐标系 |
 | `imu_frame_id` | `imu_link` | IMU 采样的坐标系 |
+| `rect_frame_id` | `camera_link_rect` | 矫正后左目的坐标系，双流发布时使用 |
+| `rect_right_frame_id` | `camera_right_link_rect` | 矫正后右目的坐标系，双流发布时使用 |
+| `raw_extrinsics_prepass` | `true` | 在 RECT 初始化之前用一次性的 RAW 初始化读取物理外参，使 `_native` 流与 `imu_link` 使用传感器几何 |
 | `tuning_file` | 空 | ISP 效果库；**空表示沿用平台预设**（S100 上为 `lib_sc132gs_linear.so`），`disable` 表示**不加载**调优，其它值按名字在 `/usr/hobot/lib/sensor/` 下加载，无需完整路径 |
 
 `output_width`、`output_height`、`fps`、`odr` 必须是正整数，`timer_period_ms` 必须为正。`camera_mode` 与 `stitch` 必须是上面列出的取值之一，否则节点启动即失败。

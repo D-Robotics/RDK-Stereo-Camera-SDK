@@ -67,6 +67,25 @@ ARGUMENTS = (
     ("right_frame_id", "camera_right_link", str, "Frame of the right eye"),
     ("imu_frame_id", "imu_link", str, "Frame the IMU samples are stamped with"),
     (
+        "rect_frame_id",
+        "camera_link_rect",
+        str,
+        "Virtual frame of the rectified left stream when rect_enable publishes both streams",
+    ),
+    (
+        "rect_right_frame_id",
+        "camera_right_link_rect",
+        str,
+        "Virtual frame of the rectified right stream when rect_enable publishes both streams",
+    ),
+    (
+        "raw_extrinsics_prepass",
+        "true",
+        bool,
+        "Read the pre-RECT physical extrinsics with a throwaway RAW init so the native "
+        "stream and imu_link use the sensor geometry instead of the virtual rect poses",
+    ),
+    (
         "tuning_file",
         "",
         str,

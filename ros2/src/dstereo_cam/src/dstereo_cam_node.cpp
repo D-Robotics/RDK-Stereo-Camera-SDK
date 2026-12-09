@@ -176,6 +176,25 @@ dsc_stereo_layout_t stitch_of(const std::string & stitch)
     "stitch must be none, left_right, right_left, top_bottom, or bottom_top");
 }
 
+/** out = A^T * B for row-major 3x3 rotations. */
+void rot_transpose_mul(const double A[9], const double B[9], double out[9])
+{
+  for (int row = 0; row < 3; ++row) {
+    for (int col = 0; col < 3; ++col) {
+      out[row * 3 + col] =
+        A[row] * B[col] + A[3 + row] * B[3 + col] + A[6 + row] * B[6 + col];
+    }
+  }
+}
+
+/** out = A^T * v for a row-major 3x3 rotation. */
+void rot_transpose_mul_vec(const double A[9], const double v[3], double out[3])
+{
+  for (int row = 0; row < 3; ++row) {
+    out[row] = A[row] * v[0] + A[3 + row] * v[1] + A[6 + row] * v[2];
+  }
+}
+
 /** Reduce a (possibly stitched) frame's full pixel size to one eye's region.
  * The SDK packs both eyes into one frame for the stitched layouts, so CameraInfo
  * width/height must name the single-eye extent that K/D describe. */
@@ -226,6 +245,16 @@ private:
   void declare_parameters();
   dsc_config_t build_config() const;
   void open_device();
+  /**
+   * @brief Read the EEPROM's physical (raw) extrinsics before the RECT pipeline rewrites them.
+   *
+   * RECT initialization replaces each camera pose with a virtual parallel-stereo pose in
+   * place, and the SDK exposes no raw-extrinsic query afterwards. The native side stream
+   * carries unrectified pixels, so its TF must come from the physical poses. This opens a
+   * throwaway RAW device, reads the calibration, and destroys it; failure leaves
+   * raw_calibrated_ false and the node falls back to the rectified extrinsics.
+   */
+  void read_raw_calibration_prepass();
   void load_calibration();
   void create_publishers();
 
@@ -237,10 +266,13 @@ private:
   void publish_transforms();
   void release_frames();
 
-  /** Build a CameraInfo at a given output geometry, scaling K by @p scale (1.0 keeps it). */
+  /** Build a CameraInfo at a given output geometry, scaling K by @p scale (1.0 keeps it).
+   * @p frame_id and @p stereo_translation belong to the stream that produced the intrinsics,
+   * so the rectified and native streams never share a pose. */
   sensor_msgs::msg::CameraInfo camera_info_for(
     const dsc_camera_intrinsics_t & intrinsics, bool left_eye, const rclcpp::Time & stamp,
-    uint32_t width, uint32_t height, double scale) const;
+    uint32_t width, uint32_t height, double scale, const std::string & frame_id,
+    const double stereo_translation[3]) const;
 
   /**
    * @brief ROS time for a device timestamp.
@@ -269,6 +301,10 @@ private:
   std::string frame_id_;
   std::string right_frame_id_;
   std::string imu_frame_id_;
+  // Frames of the rectified (virtual) stereo pair. They are children of the physical
+  // camera frames and are used only when the raw/native split is active.
+  std::string rect_frame_id_;
+  std::string rect_right_frame_id_;
   uint32_t eye_width_ = 0;
   uint32_t eye_height_ = 0;
   uint32_t fps_ = 30;
@@ -303,6 +339,22 @@ private:
   double right_T_[3] = {0.0, 0.0, 0.0};          // Right sensor pose expressed in the left-camera frame.
   double imu_R_[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   double imu_T_[3] = {0.0, 0.0, 0.0};            // IMU pose expressed in the left-camera frame.
+  // Rectified left camera pose in the EEPROM reference frame, for the virtual-frame TF.
+  double rect_left_R_[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  double rect_left_T_[3] = {0.0, 0.0, 0.0};
+
+  // Physical (pre-RECT) calibration read by read_raw_calibration_prepass(). When
+  // raw_calibrated_ is true the camera_link pair and imu_link use these physical poses,
+  // and the rectified stream moves onto the rect_* frames.
+  bool raw_extrinsics_prepass_ = true;
+  bool raw_calibrated_ = false;
+  double raw_left_R_[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};  // Absolute left pose.
+  double raw_left_T_[3] = {0.0, 0.0, 0.0};
+  double raw_right_in_left_R_[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  double raw_right_in_left_T_[3] = {0.0, 0.0, 0.0};  // TF camera_link -> camera_right_link.
+  double raw_imu_R_[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  double raw_imu_T_[3] = {0.0, 0.0, 0.0};            // TF camera_link -> imu_link.
+  double raw_stereo_T_[3] = {0.0, 0.0, 0.0};         // P[3] translation of the native stream.
 
   /** One caller-owned pending item per stream, retained until timestamp ordering selects it. */
   bool frame_ready_ = false;
@@ -344,10 +396,12 @@ DstereoCamNode::DstereoCamNode()
 
   RCLCPP_INFO(
     get_logger(),
-    "DSC ready: %s %s %s %ux%u fps=%u odr=%u stitch=%s gray=%s rect=%s native_scale=%u imu=%s calibration=%s (sdk %s)",
+    "DSC ready: %s %s %s %ux%u fps=%u odr=%u stitch=%s gray=%s rect=%s native_scale=%u "
+    "raw_extrinsics=%s imu=%s calibration=%s (sdk %s)",
     dsc_platform(), device_model_.c_str(), camera_mode_.c_str(),
     eye_width_, eye_height_, fps_, odr_, stitch_.c_str(), gray_ ? "on" : "off",
     rect_enable_ ? "on" : "off", native_downscale_,
+    raw_calibrated_ ? "on" : (rect_enable_ ? "fallback" : "n/a"),
     imu_present_ ? "yes" : "no", calibrated_ ? "yes" : "no", dsc_version());
 }
 
@@ -380,6 +434,10 @@ void DstereoCamNode::declare_parameters()
   frame_id_ = declare_parameter<std::string>("frame_id", "camera_link");
   right_frame_id_ = declare_parameter<std::string>("right_frame_id", "camera_right_link");
   imu_frame_id_ = declare_parameter<std::string>("imu_frame_id", "imu_link");
+  rect_frame_id_ = declare_parameter<std::string>("rect_frame_id", "camera_link_rect");
+  rect_right_frame_id_ = declare_parameter<std::string>(
+    "rect_right_frame_id", "camera_right_link_rect");
+  raw_extrinsics_prepass_ = declare_parameter<bool>("raw_extrinsics_prepass", true);
 
   if (output_width <= 0 || output_width > std::numeric_limits<uint32_t>::max() ||
     output_height <= 0 || output_height > std::numeric_limits<uint32_t>::max() ||
@@ -432,8 +490,89 @@ dsc_config_t DstereoCamNode::build_config() const
   return config;
 }
 
+void DstereoCamNode::read_raw_calibration_prepass()
+{
+  // Only the rect + native dual stream needs physical extrinsics: there the main
+  // stream is a virtual pair while the side stream keeps the sensor geometry.
+  if (!rect_enable_) {
+    return;
+  }
+  if (!raw_extrinsics_prepass_) {
+    RCLCPP_WARN(
+      get_logger(), "raw_extrinsics_prepass disabled; the native stream will use the "
+      "rectified extrinsics and the rect frames will not be published");
+    return;
+  }
+
+  const dsc_config_t rect_config = build_config();
+  const uint32_t sensor_width = rect_config.camera_config.sensor_width;
+  const uint32_t sensor_height = rect_config.camera_config.sensor_height;
+  dsc_config_t raw_config = dstereo_cam_config_from_define(
+    device_model_.c_str(), DSC_CAMERA_MODE_RAW, sensor_width, sensor_height,
+    fps_, odr_, DSC_STEREO_LAYOUT_NONE);
+  raw_config.camera_config.native_stream_enable = false;
+  raw_config.camera_config.native_downscale = 1;
+  if (!tuning_file_.empty()) {
+    raw_config.camera_config.tuning_file = tuning_file_.c_str();
+  }
+
+  dsc_device_t * raw_device = dsc_create();
+  if (raw_device == nullptr) {
+    RCLCPP_ERROR(
+      get_logger(), "raw calibration prepass: dsc_create failed; the native stream will "
+      "use the rectified extrinsics");
+    return;
+  }
+  const dsc_err_t init_error = dsc_init(raw_device, &raw_config);
+  if (init_error != DSC_OK) {
+    RCLCPP_ERROR(
+      get_logger(), "raw calibration prepass: dsc_init failed (rc=%d); the native stream "
+      "will use the rectified extrinsics", static_cast<int>(init_error));
+    dsc_destroy(raw_device);
+    return;
+  }
+
+  const char * imu_name = dsc_get_imu_name(raw_device);
+  const bool has_imu = imu_name != nullptr && imu_name[0] != '\0';
+
+  dsc_calibration_t raw_cal = {};
+  bool ok = dsc_get_calibration(raw_device, &raw_cal) == DSC_OK;
+  ok = ok && dsc_get_relative_R(
+    raw_device, DSC_REF_CAMERA_RIGHT, DSC_REF_CAMERA_LEFT, raw_right_in_left_R_) == DSC_OK;
+  ok = ok && dsc_get_relative_T(
+    raw_device, DSC_REF_CAMERA_RIGHT, DSC_REF_CAMERA_LEFT, raw_right_in_left_T_) == DSC_OK;
+  ok = ok && dsc_get_relative_T(
+    raw_device, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, raw_stereo_T_) == DSC_OK;
+  if (has_imu) {
+    ok = ok && dsc_get_relative_R(
+      raw_device, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, raw_imu_R_) == DSC_OK;
+    ok = ok && dsc_get_relative_T(
+      raw_device, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, raw_imu_T_) == DSC_OK;
+  }
+  if (ok) {
+    std::memcpy(raw_left_R_, raw_cal.camera_left_R, sizeof(raw_left_R_));
+    std::memcpy(raw_left_T_, raw_cal.camera_left_T, sizeof(raw_left_T_));
+  }
+  dsc_destroy(raw_device);
+
+  raw_calibrated_ = ok;
+  if (ok) {
+    RCLCPP_INFO(
+      get_logger(),
+      "raw calibration prepass: left_T=(%.9f, %.9f, %.9f) stereo_T=(%.9f, %.9f, %.9f) imu=%s",
+      raw_left_T_[0], raw_left_T_[1], raw_left_T_[2],
+      raw_stereo_T_[0], raw_stereo_T_[1], raw_stereo_T_[2], has_imu ? "yes" : "no");
+  } else {
+    RCLCPP_ERROR(
+      get_logger(), "raw calibration prepass failed; the native stream will use the "
+      "rectified extrinsics and the rect frames will not be published");
+  }
+}
+
 void DstereoCamNode::open_device()
 {
+  read_raw_calibration_prepass();
+
   const dsc_config_t config = build_config();
 
   device_ = dsc_create();
@@ -485,6 +624,21 @@ void DstereoCamNode::load_calibration()
   if (imu_present_) {
     dsc_get_relative_R(device_, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, imu_R_);
     dsc_get_relative_T(device_, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, imu_T_);
+  }
+
+  if (rect_enable_) {
+    // Absolute pose of the virtual rectified left camera, used to chain the rect_
+    // frames under the physical camera_link frame.
+    dsc_calibration_t rect_cal = {};
+    if (dsc_get_calibration(device_, &rect_cal) == DSC_OK) {
+      std::memcpy(rect_left_R_, rect_cal.camera_left_R, sizeof(rect_left_R_));
+      std::memcpy(rect_left_T_, rect_cal.camera_left_T, sizeof(rect_left_T_));
+    }
+    if (!raw_calibrated_) {
+      RCLCPP_WARN(
+        get_logger(), "raw extrinsics unavailable; rect and native streams share the "
+        "rectified calibration");
+    }
   }
 }
 
@@ -566,28 +720,58 @@ void DstereoCamNode::publish_transforms()
 
   std::vector<geometry_msgs::msg::TransformStamped> transforms;
   const rclcpp::Time stamp = now();
+  auto push_transform = [&](
+    const std::string & parent, const std::string & child, const double R[9], const double T[3]) {
+      geometry_msgs::msg::TransformStamped tf;
+      tf.header.stamp = stamp;
+      tf.header.frame_id = parent;
+      tf.child_frame_id = child;
+      tf.transform.translation.x = T[0];
+      tf.transform.translation.y = T[1];
+      tf.transform.translation.z = T[2];
+      tf.transform.rotation = quaternion_from_R(R);
+      transforms.push_back(tf);
+    };
 
-  geometry_msgs::msg::TransformStamped right;
-  right.header.stamp = stamp;
-  right.header.frame_id = frame_id_;
-  right.child_frame_id = right_frame_id_;
-  right.transform.translation.x = right_T_[0];
-  right.transform.translation.y = right_T_[1];
-  right.transform.translation.z = right_T_[2];
-  right.transform.rotation = quaternion_from_R(right_R_);
-  transforms.push_back(right);
+  // camera_link is the physical left camera. Its pair and the IMU use the pre-RECT
+  // poses when the raw prepass succeeded; otherwise keep the historical behavior.
+  if (raw_calibrated_) {
+    push_transform(frame_id_, right_frame_id_, raw_right_in_left_R_, raw_right_in_left_T_);
+  } else {
+    push_transform(frame_id_, right_frame_id_, right_R_, right_T_);
+  }
 
   // Do not advertise an IMU child frame when no IMU was detected.
   if (imu_present_) {
-    geometry_msgs::msg::TransformStamped imu;
-    imu.header.stamp = stamp;
-    imu.header.frame_id = frame_id_;
-    imu.child_frame_id = imu_frame_id_;
-    imu.transform.translation.x = imu_T_[0];
-    imu.transform.translation.y = imu_T_[1];
-    imu.transform.translation.z = imu_T_[2];
-    imu.transform.rotation = quaternion_from_R(imu_R_);
-    transforms.push_back(imu);
+    if (raw_calibrated_) {
+      push_transform(frame_id_, imu_frame_id_, raw_imu_R_, raw_imu_T_);
+    } else {
+      push_transform(frame_id_, imu_frame_id_, imu_R_, imu_T_);
+    }
+  }
+
+  if (raw_calibrated_) {
+    // Physical left camera -> virtual rectified left camera: p_raw = R * p_rect + t,
+    // with R = R_raw^T * R_rect and t = R_raw^T * (T_rect - T_raw). Rectification keeps
+    // the optical center, so t only absorbs any reference-frame drift.
+    double rect_in_raw_R[9];
+    double rect_in_raw_T[3];
+    double delta_T[3] = {
+      rect_left_T_[0] - raw_left_T_[0],
+      rect_left_T_[1] - raw_left_T_[1],
+      rect_left_T_[2] - raw_left_T_[2]};
+    rot_transpose_mul(raw_left_R_, rect_left_R_, rect_in_raw_R);
+    rot_transpose_mul_vec(raw_left_R_, delta_T, rect_in_raw_T);
+    const double translation_norm = std::sqrt(
+      rect_in_raw_T[0] * rect_in_raw_T[0] + rect_in_raw_T[1] * rect_in_raw_T[1] +
+      rect_in_raw_T[2] * rect_in_raw_T[2]);
+    if (translation_norm > 1e-6) {
+      RCLCPP_WARN(
+        get_logger(), "rect virtual camera is %.9f m from the physical optical center; "
+        "check the rect pipeline", translation_norm);
+    }
+    push_transform(frame_id_, rect_frame_id_, rect_in_raw_R, rect_in_raw_T);
+    push_transform(rect_frame_id_, rect_right_frame_id_, right_R_, right_T_);
   }
 
   tf_broadcaster_->sendTransform(transforms);
@@ -595,11 +779,12 @@ void DstereoCamNode::publish_transforms()
 
 sensor_msgs::msg::CameraInfo DstereoCamNode::camera_info_for(
   const dsc_camera_intrinsics_t & intrinsics, bool left_eye, const rclcpp::Time & stamp,
-  uint32_t width, uint32_t height, double scale) const
+  uint32_t width, uint32_t height, double scale, const std::string & frame_id,
+  const double stereo_translation[3]) const
 {
   sensor_msgs::msg::CameraInfo info;
   info.header.stamp = stamp;
-  info.header.frame_id = left_eye ? frame_id_ : right_frame_id_;
+  info.header.frame_id = frame_id;
   info.width = width;
   info.height = height;
   info.distortion_model =
@@ -618,9 +803,10 @@ sensor_msgs::msg::CameraInfo DstereoCamNode::camera_info_for(
   info.d.assign(intrinsics.dist_coeffs, intrinsics.dist_coeffs + 8);
 
   // No additional ROS-side rectification rotation is applied. P carries the
-  // calibrated stereo translation; K and D retain the SDK mode's intrinsics.
+  // translation of the stream that produced these intrinsics; K and D retain the
+  // SDK mode's intrinsics.
   info.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-  const double baseline_x = left_eye ? 0.0 : fx * stereo_T_[0] + cx * stereo_T_[2];
+  const double baseline_x = left_eye ? 0.0 : fx * stereo_translation[0] + cx * stereo_translation[2];
   info.p = {
     fx, 0.0, cx, baseline_x,
     0.0, fy, cy, 0.0,
@@ -648,9 +834,12 @@ void DstereoCamNode::publish_camera()
   const rclcpp::Time stamp = device_stamp(frame_left_.timestamp_ns);
 
   // Main topics carry the configured (rectified) stream and its intrinsics, with or
-  // without the native side stream. Name the single-eye extent of the frame that is
-  // actually published: the configured output size for rect/resize, but the sensor
-  // size for raw (which the pipeline does not rescale).
+  // without the native side stream. When the raw/native split is active the rectified
+  // stream lives on its own virtual frames so its pose never leaks onto the physical
+  // camera frames that the native stream and the IMU transform use.
+  const bool split = rect_enable_ && raw_calibrated_;
+  const std::string & left_frame = split ? rect_frame_id_ : frame_id_;
+  const std::string & right_frame = split ? rect_right_frame_id_ : right_frame_id_;
   const dsc_stereo_layout_t layout = stitch_of(stitch_);
   if (calibrated_) {
     uint32_t left_w = frame_left_.width, left_h = frame_left_.height;
@@ -662,22 +851,22 @@ void DstereoCamNode::publish_camera()
       eye_extent(right_w, right_h, layout);
     }
     left_info_publisher_->publish(
-      camera_info_for(intrinsics_left_, true, stamp, left_w, left_h, 1.0));
+      camera_info_for(intrinsics_left_, true, stamp, left_w, left_h, 1.0, left_frame, stereo_T_));
     right_info_publisher_->publish(
-      camera_info_for(intrinsics_right_, false, stamp, right_w, right_h, 1.0));
+      camera_info_for(intrinsics_right_, false, stamp, right_w, right_h, 1.0, right_frame, stereo_T_));
   }
 
   if (stitched_) {
-    image_publisher_->publish(make_nv12(frame_left_, frame_id_, stamp));
+    image_publisher_->publish(make_nv12(frame_left_, left_frame, stamp));
     if (gray_) {
-      gray_publisher_->publish(make_gray(frame_left_, frame_id_, stamp));
+      gray_publisher_->publish(make_gray(frame_left_, left_frame, stamp));
     }
   } else {
-    left_image_publisher_->publish(make_nv12(frame_left_, frame_id_, stamp));
-    right_image_publisher_->publish(make_nv12(frame_right_, right_frame_id_, stamp));
+    left_image_publisher_->publish(make_nv12(frame_left_, left_frame, stamp));
+    right_image_publisher_->publish(make_nv12(frame_right_, right_frame, stamp));
     if (gray_) {
-      left_gray_publisher_->publish(make_gray(frame_left_, frame_id_, stamp));
-      right_gray_publisher_->publish(make_gray(frame_right_, right_frame_id_, stamp));
+      left_gray_publisher_->publish(make_gray(frame_left_, left_frame, stamp));
+      right_gray_publisher_->publish(make_gray(frame_right_, right_frame, stamp));
     }
   }
 
@@ -704,10 +893,13 @@ void DstereoCamNode::publish_native()
       right_h = native_frame_right_.height;
       eye_extent(right_w, right_h, layout);
     }
+    // The native stream keeps the physical sensor geometry: raw intrinsics, raw
+    // baseline in P[3], and the physical camera frames.
+    const double * native_stereo_T = raw_calibrated_ ? raw_stereo_T_ : stereo_T_;
     native_left_info_publisher_->publish(
-      camera_info_for(native_intrinsics_left_, true, stamp, left_w, left_h, 1.0));
+      camera_info_for(native_intrinsics_left_, true, stamp, left_w, left_h, 1.0, frame_id_, native_stereo_T));
     native_right_info_publisher_->publish(
-      camera_info_for(native_intrinsics_right_, false, stamp, right_w, right_h, 1.0));
+      camera_info_for(native_intrinsics_right_, false, stamp, right_w, right_h, 1.0, right_frame_id_, native_stereo_T));
   }
 
   if (stitched_) {
