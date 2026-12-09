@@ -146,7 +146,7 @@ Either way the node also publishes:
 - **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/Imu` convention (first covariance element `-1`).
 - **Ordered publishing**: a single timer emits one message per period, interleaving images and IMU samples by their SDK timestamps, which preserves sampling order and keeps a shallow subscriber queue from dropping the tail.
 - **Timestamps**: message stamps come from the SDK device clock. The first message anchors that clock to ROS time and later messages reuse the same offset, so the camera and IMU stamps keep their relative timing.
-- **QoS**: image queue depth 5 and IMU queue depth 10, matching the `hobot_mipi_cam` convention.
+- **QoS**: RELIABLE with a history of 10 images and 400 IMU samples. The history is also the retransmit window, about ten image periods and one second of IMU samples.
 
 Not implemented: zero-copy (`hbm_img_msgs` over shared memory), custom messages, IMU filtering, dynamic parameters, and multi-device synchronisation.
 

@@ -39,9 +39,10 @@ namespace dstereo_cam
 namespace
 {
 
-// Keep image QoS compatible with the existing mipi_cam topic convention.
-constexpr int kImageQosDepth = 5;
-constexpr int kImuQosDepth = 10;
+// RELIABLE writer history depth doubles as the retransmit window: images need
+// ~200 ms (10 frames at 50 Hz), IMU ~1 s (400 samples at 400 Hz).
+constexpr int kImageQosDepth = 10;
+constexpr int kImuQosDepth = 400;
 
 /** @return Size in bytes of a tightly packed NV12 frame. */
 size_t nv12_bytes(const dsc_image_nv12_t & frame)
