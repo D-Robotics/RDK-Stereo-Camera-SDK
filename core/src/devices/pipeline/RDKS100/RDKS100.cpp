@@ -26,8 +26,12 @@ namespace {
 constexpr uint16_t kChipIdReg = 0x3107;
 constexpr uint16_t kChipId    = 0x0132;
 
-constexpr uint32_t kIspHwId = 0;
-constexpr uint32_t kPymHwId = 0;
+// S100 resource identifiers. On the offline VIN->ISP->PYM path the ISP/PYM hardware
+// instance is 1, matching the platform's get_isp_channel_config_for_single_pipeline()
+// (both RX0 and RX1 map to ISP hw_id 1); hw_id 0 opens and streams but its downstream
+// output is never delivered to userspace.
+constexpr uint32_t kIspHwId = 1;
+constexpr uint32_t kPymHwId = 1;
 
 // Start at slot 4 (BSP isp0_next_slot_id); starting at 0 left the nodes unbound.
 // 从槽位 4（BSP 的 isp0_next_slot_id 起始值）分配；从 0 开始会导致节点绑定不上。
@@ -123,6 +127,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
 {
     if(!impl_->probed)return Status::NotFound;
     if(impl_->inited)return Status::ParamError;
+    if(cfg.dual_stream)return Status::Unsupported;   // native second stream: RDKS600 only
 
     hb_mem_module_open();
     impl_->hb_mem_opened = true;
@@ -198,6 +203,10 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         }
     }
 
+    // PYM reads pym_in_* and writes mid_*; output_roi is the crop the intrinsics
+    // correction below assumes. For Rect the GDC runs first and resamples straight onto
+    // the requested output (terminal GDC), so PYM is not opened and pym_in/mid/output_roi
+    // are only filled for coherence there.
     impl_->pym_in_w = impl_->input_w;
     impl_->pym_in_h = impl_->input_h;
 
@@ -218,20 +227,25 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         if(cfg.mode == OutputMode::Rect){
             const uint32_t src_w = swap ? impl_->input_h : impl_->input_w;
             const uint32_t src_h = swap ? impl_->input_w : impl_->input_h;
-            uint32_t rect_w = 0, rect_h = 0;
+
+            // The GDC is the terminal node: it rectifies and scales straight to the
+            // requested output size, so the map and the grid are that size (no intermediate
+            // rectification grid and no PYM stage). stereo_rectify_to() writes the virtual
+            // intrinsics at the output resolution, so the calibration needs no further
+            // crop/scale correction below.
+            const uint32_t rect_w = impl_->output_w;
+            const uint32_t rect_h = impl_->output_h;
 
             std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
-            Status st = base::stereo_rectify(cal, src_w, src_h, &rect_w, &rect_h,
-                                             &map[static_cast<std::size_t>(CamIndex::Left)],
-                                             &map[static_cast<std::size_t>(CamIndex::Right)]);
+            Status st = base::stereo_rectify_to(
+                cal, src_w, src_h, rect_w, rect_h,
+                &map[static_cast<std::size_t>(CamIndex::Left)],
+                &map[static_cast<std::size_t>(CamIndex::Right)]);
             if(st != Status::Ok){
                 deinit();
                 return Status::Unsupported;
             }
 
-            // Rect feeds PYM from the full rectification grid, which can exceed the
-            // sensor size (e.g. 1088x1280 -> 1088x1536).
-            // Rect 将完整校正网格交给 PYM，网格可能大于传感器画幅（如 1088x1280 -> 1088x1536）。
             for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
                 int ret = gdc_open(
                     &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
@@ -243,12 +257,13 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                 }
             }
 
+            // Terminal GDC: the rectified frame already has the requested size, the whole
+            // frame is handed to the caller, and the calibration is already at that size.
             impl_->pym_in_w = rect_w;
             impl_->pym_in_h = rect_h;
-            impl_->mid_w    = impl_->output_w;
-            impl_->mid_h    = impl_->output_h;
-            impl_->output_roi = aspect_roi(rect_w, rect_h,
-                                           impl_->output_w, impl_->output_h);
+            impl_->mid_w    = rect_w;
+            impl_->mid_h    = rect_h;
+            impl_->output_roi = dsc_rect_t{0, 0, rect_w, rect_h};
         }
         else if(impl_->install_angle != 0){
             impl_->mid_w = swap ? impl_->output_h : impl_->output_w;
@@ -287,15 +302,15 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                                            impl_->mid_w, impl_->mid_h);
     }
 
-    if(cfg.mode != OutputMode::Raw){
-        // Check the crop ratio here; the PYM driver validates the requested size.
-        // 这里只检查裁剪比例，输出尺寸是否支持由 PYM 驱动校验。
-        if(roi_ratio_exact(impl_->pym_in_w, impl_->pym_in_h,
-                           impl_->mid_w, impl_->mid_h) != 0){
-            deinit();
-            return Status::Unsupported;
-        }
-
+    // PYM node: reads pym_in_w x pym_in_h and writes mid_w x mid_h. Rect has no PYM stage:
+    // the GDC is the terminal node and already rectified+scaled to the output, with the
+    // calibration written at that resolution by stereo_rectify_to().
+    if(cfg.mode == OutputMode::Resize){
+        // pym_open per camera. The caller chooses the output size; there is no supported-
+        // size table here. aspect_roi() may round the crop by up to one pixel for an
+        // arbitrary output size, which only makes the horizontal and vertical scale differ
+        // by that same sub-pixel amount and is recorded by the intrinsics write-back below.
+        // Any size the hardware truly cannot serve fails in pym_open(), which fails init.
         for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
             int ret = pym_open(
                 &impl_->cam[i].pym, impl_->pym_in_w, impl_->pym_in_h,
@@ -320,10 +335,8 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         }
     }
 
-    // After VIN -> ISP: Raw reads ISP; Resize reads PYM (GDC if rotated);
-    // Rect reads PYM after GDC.
-    // VIN -> ISP 之后：Raw 从 ISP 取帧；Resize 从 PYM 取帧，旋转时改从 GDC 取帧；
-    // Rect 先经 GDC，再从 PYM 取帧。
+    // Bind each eye's nodes into its own flow and remember the node/channel to fetch frames
+    // from (Raw: ISP, Resize: PYM, Rect: GDC, which rectifies+scales to the output)
     const int gdc_before_pym = (cfg.mode == OutputMode::Rect) ? 1 : 0;
     for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
         int ret = vflow_build(
@@ -483,6 +496,15 @@ Status Pipeline::get_frame(CamIndex idx,
     if(grouped)hbn_vnode_releaseframe_group(c.output_node, c.output_chn, &grp);
     else       hbn_vnode_releaseframe(c.output_node, c.output_chn, &img);
     return Status::Ok;
+}
+
+Status Pipeline::get_native_frame(CamIndex,
+                                  uint8_t *, uint8_t *,
+                                  uint32_t, uint32_t,
+                                  uint32_t, uint32_t,
+                                  uint64_t *, uint64_t *, uint32_t)
+{
+    return Status::Unsupported;   // the native second stream is an RDKS600 feature
 }
 
 } // namespace pipeline

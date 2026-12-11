@@ -64,7 +64,37 @@ struct PipelineConfig {
     uint32_t output_width;
     uint32_t output_height;
 
-    // Sensor timings passed unchanged to the driver. 传感器时序值原样传给驱动。
+    /**
+     * Rect only: read the ISP output a second time, alongside the terminal GDC,
+     * and hand it out as a native (sensor-size) second stream. Backends that do
+     * not support the dual read must reject this with Status::Unsupported.
+     */
+    bool dual_stream;
+
+    /**
+     * Rect + dual_stream only: hard downscale factor for the native stream
+     * (1 = full sensor size, 2 = half). A backend that scales in hardware runs
+     * the native stream through its scaler; ones that cannot must reject 2 with
+     * Status::Unsupported rather than emulate it on the CPU.
+     * 仅 Rect + dual_stream：native 流的硬件降采样倍数（1 为传感器全尺寸，2 为一半）。
+     * 支持硬件缩放的平台用缩放器出流；不支持的平台应拒绝 2，而不是用 CPU 模拟。
+     */
+    uint32_t native_downscale;
+
+    /**
+     * Insert the YNR (2D/3D noise reduction) node between the ISP online stream
+     * (ch1) and PYM/GDC. ynr_2d_en / ynr_3d_en select the reduction blocks and are
+     * ignored when ynr_enable is false. Raw (which reads the ISP ch0 offline YUV420
+     * directly and has no PYM) cannot take YNR and must reject it.
+     * 在 ISP 在线流（ch1）与 PYM/GDC 之间插入 YNR（2D/3D 降噪）节点。ynr_2d_en /
+     * ynr_3d_en 选择降噪模块，ynr_enable 为 false 时忽略。Raw 直接读 ISP ch0 离线
+     * YUV420 且无 PYM，无法接 YNR，应拒绝。
+     */
+    bool ynr_enable;
+    bool ynr_2d_en;
+    bool ynr_3d_en;
+
+    /** Sensor line and frame timing values passed directly to the platform driver. */
     uint32_t line_length;
     uint32_t frame_length;
 
