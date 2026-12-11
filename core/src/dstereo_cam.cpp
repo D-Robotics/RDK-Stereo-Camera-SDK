@@ -551,6 +551,9 @@ dsc_err_t dsc_init(
         pc.output_height  = cc.output_height;
         pc.dual_stream    = cc.native_stream_enable;
         pc.native_downscale = native_div;
+        pc.ynr_enable     = cc.ynr_enable;
+        pc.ynr_2d_en      = cc.ynr_2d_en;
+        pc.ynr_3d_en      = cc.ynr_3d_en;
 
         StereoImuModel *cal = dev->eeprom ? &dev->cal_internal : nullptr;
         // RESIZE and RECT update output intrinsics, so both require calibration.

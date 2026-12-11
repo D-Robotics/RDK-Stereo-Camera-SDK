@@ -323,6 +323,12 @@ private:
   // scaled to match so auto_gen-style calibration resolves to the stream geometry.
   bool rect_enable_ = false;
   uint32_t native_downscale_ = 1;
+  // YNR (2D/3D noise reduction) master switch and per-block enables; the node is
+  // inserted on the ISP online stream and fed into PYM/GDC. Off by default.
+  // YNR（2D/3D 降噪）总开关与各模块开关；节点插在 ISP 在线流上，喂给 PYM/GDC。默认关。
+  bool ynr_enable_ = false;
+  bool ynr_2d_en_ = false;
+  bool ynr_3d_en_ = false;
 
   // SDK device state and calibration cached after initialization.
   dsc_device_t * device_ = nullptr;
@@ -430,6 +436,9 @@ void DstereoCamNode::declare_parameters()
   gray_ = declare_parameter<bool>("publish_gray", false);
   rect_enable_ = declare_parameter<bool>("rect_enable", false);
   const int64_t native_downscale = declare_parameter<int64_t>("native_downscale", 1);
+  ynr_enable_ = declare_parameter<bool>("ynr_enable", false);
+  ynr_2d_en_ = declare_parameter<bool>("ynr_2d_en", false);
+  ynr_3d_en_ = declare_parameter<bool>("ynr_3d_en", false);
 
   frame_id_ = declare_parameter<std::string>("frame_id", "camera_link");
   right_frame_id_ = declare_parameter<std::string>("right_frame_id", "camera_right_link");
@@ -487,6 +496,9 @@ dsc_config_t DstereoCamNode::build_config() const
   // stream's downscale is done by the platform's hardware scaler.
   config.camera_config.native_stream_enable = rect_enable_;
   config.camera_config.native_downscale = native_downscale_;
+  config.camera_config.ynr_enable = ynr_enable_;
+  config.camera_config.ynr_2d_en = ynr_2d_en_;
+  config.camera_config.ynr_3d_en = ynr_3d_en_;
   return config;
 }
 

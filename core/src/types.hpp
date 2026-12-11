@@ -81,6 +81,19 @@ struct PipelineConfig {
      */
     uint32_t native_downscale;
 
+    /**
+     * Insert the YNR (2D/3D noise reduction) node between the ISP online stream
+     * (ch1) and PYM/GDC. ynr_2d_en / ynr_3d_en select the reduction blocks and are
+     * ignored when ynr_enable is false. Raw (which reads the ISP ch0 offline YUV420
+     * directly and has no PYM) cannot take YNR and must reject it.
+     * 在 ISP 在线流（ch1）与 PYM/GDC 之间插入 YNR（2D/3D 降噪）节点。ynr_2d_en /
+     * ynr_3d_en 选择降噪模块，ynr_enable 为 false 时忽略。Raw 直接读 ISP ch0 离线
+     * YUV420 且无 PYM，无法接 YNR，应拒绝。
+     */
+    bool ynr_enable;
+    bool ynr_2d_en;
+    bool ynr_3d_en;
+
     /** Sensor line and frame timing values passed directly to the platform driver. */
     uint32_t line_length;
     uint32_t frame_length;

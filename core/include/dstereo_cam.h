@@ -117,6 +117,17 @@ typedef struct dsc_camera_config_s{
      */
     uint32_t native_downscale;
 
+    /**
+     * Insert the YNR (2D/3D noise reduction) node between the ISP online stream
+     * and PYM/GDC. ynr_2d_en / ynr_3d_en select the reduction blocks and are
+     * ignored when ynr_enable is false. Raw mode cannot take YNR.
+     * 在 ISP 在线流与 PYM/GDC 之间插入 YNR（2D/3D 降噪）节点。ynr_2d_en / ynr_3d_en
+     * 选择降噪模块，ynr_enable 为 false 时忽略。Raw 模式无法接 YNR。
+     */
+    bool ynr_enable; /**< Master switch: insert the YNR node into the pipeline. 总开关。 */
+    bool ynr_2d_en;  /**< 2D spatial noise reduction block. 2D 空域降噪。 */
+    bool ynr_3d_en;  /**< 3D temporal noise reduction block. 3D 时域降噪。 */
+
     /** NONE returns separate frames; other values produce one prearranged frame. */
     dsc_stereo_layout_t stereo_layout;
 
