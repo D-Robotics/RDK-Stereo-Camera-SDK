@@ -67,16 +67,18 @@ The script builds with `pip wheel --no-deps --no-build-isolation`, so it uses th
 ```python
 import dstereo_cam
 
-config = dstereo_cam.preset(
-    "GS130WI", dstereo_cam.CameraMode.RECT, 544, 448, 30, 200
+config = dstereo_cam.preset("GS130WI", 30, 200)
+config["camera_config"].update(
+    native_output_width=544, native_output_height=448,
+    rectify_output_width=544, rectify_output_height=448,
 )
 
 with dstereo_cam.Device(config) as device:
     device.start()
 
-    while device.available_camera() == 0:
+    while device.available_frames(dstereo_cam.VflowType.NATIVE) == 0:
         pass
-    images = device.read_image()
+    images = device.read_image(dstereo_cam.VflowType.NATIVE)
     print(images["left"].shape, images["left"].timestamp_ns)
 
     packet = device.read_imu()
@@ -87,9 +89,11 @@ with dstereo_cam.Device(config) as device:
 `preset()` fills every field for known hardware; `config()` returns the same dict with everything unset if you would rather set the fields yourself. Either way it is an ordinary nested dict you may edit before handing it to `Device`:
 
 ```python
-config["camera_config"]["stereo_layout"] = dstereo_cam.StereoLayout.TOP_BOTTOM
-# read_image() then returns {"stitched": Image} instead of {"left": ..., "right": ...}
+config["camera_config"]["native_stereo_layout"] = dstereo_cam.StereoLayout.TOP_BOTTOM
+# read_image(VflowType.NATIVE) then returns {"stitched": Image} instead of {"left": ..., "right": ...}
 ```
+
+Each flow has its own size and stitch layout: `native_*` and `rectify_*`. `read_image(VflowType.RECTIFY)` returns the rectified frames, and `calibration(VflowType.RECTIFY)` the matching virtual intrinsics and extrinsics.
 
 Reading calibration and converting a frame with OpenCV:
 
@@ -111,7 +115,7 @@ The model name is not a platform argument: `preset()` reads the platform from th
 
 | Name | Description |
 | --- | --- |
-| `preset(device, mode, width, height, fps, odr)` | Filled configuration for known hardware |
+| `preset(device, fps=30, odr=200)` | Filled configuration for known hardware |
 | `config()` | Empty configuration, every field unset |
 | `library_version()` / `library_platform()` | Version and platform of the loaded `libdstereocam` |
 | `package_version()` / `__version__` | Version recorded when the wheel was built, or `None` |
@@ -123,17 +127,17 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `Device(config)` | Validate the configuration, initialize the hardware, detect the IMU |
 | `start()` / `stop()` | Begin and end capture; `start()` returns `self` |
 | `close()` | Stop capture and release every resource; safe to call twice |
-| `closed`, `stitched` | Whether the device is released, and whether frames are stitched |
+| `closed`, `layout(vflow_type)` | Whether the device is released, and the stitch layout of one flow |
 | `imu_name`, `imu_info`, `eeprom_name`, `eeprom_info` | Identity strings, or `None` when absent |
-| `available_camera()`, `available_imu()` | Queue depths; `0` while capture is not running |
-| `read_image()` | `{"stitched": Image}` or `{"left": Image, "right": Image}`, else `None` |
+| `available_frames(vflow_type)`, `available_stereo_frames(vflow_type)`, `available_imu()` | Queue depths; `0` while capture is not running |
+| `read_image(vflow_type)` | `{"stitched": Image}` or `{"left": Image, "right": Image}`, else `None` |
 | `read_imu()` | One `ImuPacket`, else `None` |
-| `calibration()` | Full stereo and IMU calibration from the EEPROM |
-| `camera_intrinsics(camera)`, `imu_intrinsics()` | One eye's intrinsics, or the IMU's |
-| `relative_R(from, to)`, `relative_T(from, to)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
-| `convert_calibration(ref_frame, R, T)` | Move the reference frame, keeping every device pose fixed |
+| `calibration(vflow_type)` | Full stereo and IMU calibration of one flow |
+| `camera_intrinsics(camera, vflow_type)`, `imu_intrinsics()` | One eye's intrinsics of one flow, or the IMU's |
+| `relative_R(from, to, vflow_type)`, `relative_T(from, to, vflow_type)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
+| `convert_calibration(ref_frame, R, T, vflow_type)` | Move the reference frame, keeping every device pose fixed |
 
-`relative_R`/`relative_T`/`convert_calibration` take a `ReferenceFrame`; `R` must hold 9 values and `T` three, and a wrong length raises `ValueError` before the C call.
+`relative_R`/`relative_T`/`convert_calibration` take a `ReferenceFrame`; `R` must hold 9 values and `T` three, and a wrong length raises `ValueError` before the C call. `vflow_type` defaults to `VflowType.NATIVE` everywhere it is optional.
 
 ### Values
 
@@ -145,7 +149,7 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `ImuIntrinsics` | Misalignment, scale, bias, noise and random walk for accelerometer and gyroscope |
 | `Calibration` | The two camera intrinsics, the `R` / `T` poses, and `install_angle` |
 | `DSCError` | A failed call: `.code`, `.reason`, `.func`; a `RuntimeError` subclass |
-| Enums | `ErrorCode`, `CameraMode`, `CameraIndex`, `StereoLayout`, `FifoMode`, `DistModel`, `ReferenceFrame` |
+| Enums | `ErrorCode`, `VflowType`, `CameraIndex`, `StereoLayout`, `FifoMode`, `DistModel`, `ReferenceFrame` |
 
 ## Configuration
 
@@ -153,14 +157,14 @@ The configuration is a plain nested dict with five sections, mirroring `dsc_conf
 
 | Section | Fields |
 | --- | --- |
-| `camera_config` | `bus`, `left_addr`, `right_addr`, `sensor_width`, `sensor_height`, `fps`, `line_length`, `frame_length`, `tuning_file`, `output_width`, `output_height`, `mode`, `stereo_layout`, `bus_mipi_rx`, `bus_reset_gpio`, `fsync_camera` |
+| `camera_config` | `bus`, `left_addr`, `right_addr`, `sensor_width`, `sensor_height`, `fps`, `line_length`, `frame_length`, `tuning_file`, `native_vflow_enable`, `native_output_width`, `native_output_height`, `rectify_vflow_enable`, `rectify_output_width`, `rectify_output_height`, `native_stereo_layout`, `rectify_stereo_layout`, `bus_mipi_rx`, `bus_reset_gpio`, `fsync_camera` |
 | `imu_config` | `bus`, `addr`, `odr_hz`, `accel_fsr_g`, `gyro_fsr_dps`, `bw_sel` |
-| `eeprom_config` | `bus`, `addr` |
+| `eeprom_config` | `bus`, `addr`, `from_file` |
 | `camera_fifo` | `depth`, `mode` |
 | `imu_fifo` | `depth`, `mode` |
 
 - `bus_mipi_rx` and `bus_reset_gpio` are `{bus: slot}` dicts, since the C arrays behind them are sparse lookup tables. `bus_num` is not a field; it is `len(bus)`.
-- `tuning_file` is a `str` path or `None`; `None` means load no tuning file, which is meaningful to the SDK rather than "unset".
+- `tuning_file` and `from_file` are `str` paths or `None`; `None` means load no tuning file / read the hardware EEPROM, which is meaningful to the SDK rather than "unset". `from_file` must name a raw `.bin` EEPROM image.
 - Every other `None` is rejected when the `Device` is constructed, so nothing silently stays at zero.
 
 ## Features
@@ -182,7 +186,8 @@ Not implemented: image processing, stereo matching, IMU filtering, recording, or
 ```bash
 cd python
 python3 -m pip install '.[test]'                     # the test needs OpenCV
-python3 test/test_dstereo_cam.py GS130WI rect 544 448 30 200
+python3 test/test_dstereo_cam.py GS130WI 30 200
+python3 test/test_dstereo_cam.py GS130WI 30 200 --native 544x448 --rectify 544x448 --stitch top_bottom
 ```
 
-The positional arguments are `device`, `mode` (`raw`, `resize` or `rect`), `width`, `height`, `fps` and `odr`. It runs straight from the checkout whether or not the package was installed, and skips the sections whose hardware this unit does not carry instead of failing the run. Frames go to `dsc_images/` by default; use `--output-dir` to choose another directory, and `--overwrite` to write into a non-empty one.
+The positional arguments are `device`, `fps` and `odr`. `--native`, `--rectify` and `--stitch` change the preset defaults; both flows are exercised. It runs straight from the checkout whether or not the package was installed, and skips the sections whose hardware this unit does not carry instead of failing the run. Frames go to `dsc_images/` by default; use `--output-dir` to choose another directory, and `--overwrite` to write into a non-empty one.
