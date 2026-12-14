@@ -64,10 +64,28 @@ int vin_open(
     int mipi_rx,
     uint32_t width, uint32_t height, uint32_t fps);
 
+/**
+ * online selects the online output to YNR (ISP channel 1); ddr enables the
+ * ISP DDR output (channel 0) fetched by the native stream. Starting the YNR
+ * chain needs online; the native stream needs ddr.
+ * online 选择送往 YNR 的在线输出（ISP 通道 1）；ddr 启用原生流取帧的 ISP DDR
+ * 输出（通道 0）。YNR 通路需要 online，原生流需要 ddr。
+ */
 int isp_open(
     hbn_vnode_handle_t *isp,
     uint32_t width, uint32_t height,
-    uint32_t hw_id, uint32_t slot_id, uint32_t fps);
+    uint32_t hw_id, uint32_t slot_id, uint32_t fps,
+    int online, int ddr);
+
+/**
+ * YNR node between ISP and PYM; 2D and 3D noise reduction are enabled and the
+ * input streams on from the ISP online channel.
+ * ISP 与 PYM 之间的 YNR 节点；启用 2D/3D 去噪，输入来自 ISP 在线通道。
+ */
+int ynr_open(
+    hbn_vnode_handle_t *ynr,
+    uint32_t width, uint32_t height,
+    uint32_t hw_id, uint32_t slot_id);
 
 /**
  * Return 0 if the aspect-ratio crop divides exactly, -1 if it would truncate.
@@ -94,6 +112,13 @@ typedef struct {
 dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
                         uint32_t out_w, uint32_t out_h);
 
+/**
+ * One PYM node with a single output channel. The output is a scaled centered
+ * crop of one pyramid layer; the region-to-output ratio must stay within
+ * (1/2, 1] and the width must be 16-byte aligned.
+ * 一个 PYM 节点只有一路输出，输出为某一金字塔层的居中裁剪缩放结果；
+ * 区域与输出的比例须在 (1/2, 1] 内，宽度须按 16 字节对齐。
+ */
 int pym_open(
     hbn_vnode_handle_t *pym,
     uint32_t in_w, uint32_t in_h,
@@ -103,36 +128,37 @@ int pym_open(
 /**
  * map must have grid_w * grid_h points with the driver point_t layout (double x, y).
  * RemapPoint is cast to point_t without a compile-time layout check.
+ * The map points into the GDC input, before its half-pixel offset and upper clamp.
  * map 必须包含 grid_w * grid_h 个点，布局须与驱动的 point_t（double x, y）一致。
- * RemapPoint 直接转为 point_t，编译时不检查布局。
+ * RemapPoint 直接转为 point_t，编译时不检查布局。点坐标对应 GDC 实际输入，
+ * 不含半像素补偿和上界钳位。
  */
 int gdc_open(
     hbn_vnode_handle_t *gdc,
     hb_mem_common_buf_t *gdc_bin,
     const void *map, uint32_t in_w, uint32_t in_h,
-    uint32_t grid_w, uint32_t grid_h, int install_angle);
+    uint32_t grid_w, uint32_t grid_h);
 
 /**
- * VIN is required. Zero skips an optional node; out_node and out_chn identify the output.
- * VIN 必须提供。可选节点的句柄为 0 时跳过；out_node 和 out_chn 指明取帧位置。
+ * Build one eye. Native frames are read from the ISP DDR output (channel 0).
+ * With a nonzero gdc, the rectify chain is VIN -> ISP (online) -> YNR (online)
+ * -> PYM -> GDC, and GDC is the rectify output; with gdc == 0 that chain is
+ * skipped.
+ * 构建单目链路。原生帧从 ISP 的 DDR 输出（通道 0）读取。gdc 非零时，矫正链路为
+ * VIN -> ISP（在线）-> YNR（在线）-> PYM -> GDC，GDC 即矫正输出；gdc 为零时
+ * 不创建该链路。
  */
 int vflow_build(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
                 hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
-                hbn_vnode_handle_t gdc, hbn_vnode_handle_t pym,
-                uint32_t pym_chn, int gdc_before_pym,
-                hbn_vnode_handle_t *out_node, uint32_t *out_chn);
+                hbn_vnode_handle_t ynr, hbn_vnode_handle_t pym,
+                hbn_vnode_handle_t gdc);
 
 /**
- * The flow owns registered vnodes. Keep gdc_bin alive until the flow is destroyed.
- * 已注册的 vnode 归 flow 所有；gdc_bin 须保留到 flow 销毁后。
+ * Destroying the flow releases its added nodes; the camera handle is destroyed after.
+ * The caller frees GDC buffers and resets GPIO.
+ * 销毁 flow 时释放已加入的节点，随后销毁相机句柄；GDC 缓冲区和 GPIO 复位由调用方处理。
  */
-void teardown_cam(
-    hbn_vflow_handle_t vflow,
-    camera_handle_t cam_fd,
-    hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
-    hbn_vnode_handle_t pym,
-    hbn_vnode_handle_t gdc,
-    hb_mem_common_buf_t *gdc_bin, int reset_gpio);
+void teardown_cam(hbn_vflow_handle_t vflow, camera_handle_t cam_fd);
 
 #ifdef __cplusplus
 } /* extern "C" */

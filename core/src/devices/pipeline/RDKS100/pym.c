@@ -102,15 +102,16 @@ dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
 }
 
 int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
-             uint32_t out_w, uint32_t out_h, uint32_t hw_id, uint32_t slot_id)
+             uint32_t out_w, uint32_t out_h,
+             uint32_t hw_id, uint32_t slot_id)
 {
     pym_cfg_t cfg = { 0 };
 
-    /* M2M accepts ISP or GDC DDR output through a direct bind, without a CPU bridge.
-     * M2M 可以直接绑定 ISP 或 GDC 的 DDR 输出，无需 CPU 搬运。 */
+    /* Online input from YNR, matching the BSP ISP-YNR-PYM manual flow.
+     * 输入来自 YNR 在线通路，与 BSP 的 ISP-YNR-PYM 手动通路一致。 */
     cfg.hw_id    = hw_id;
     cfg.slot_id  = slot_id;
-    cfg.pym_mode = PYM_M2M_MODE;
+    cfg.pym_mode = PYM_MANUAL_MODE;
 
     cfg.pingpong_ring        = 0;
     cfg.output_buf_num       = DSC_PYM_OUTPUT_BUF_NUM;
@@ -124,6 +125,7 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
     cfg.in_buf_noclean       = 1;
     cfg.in_buf_noncached     = 0;
 
+    cfg.chn_ctrl.pixel_num_before_sol = 16;
     cfg.chn_ctrl.invalid_head_lines  = 0;
     cfg.chn_ctrl.src_in_width        = in_w;
     cfg.chn_ctrl.src_in_height       = in_h;
@@ -140,7 +142,7 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
     pym_plan(in_w, in_h, out_w, out_h, &plan);
     cfg.chn_ctrl.ds_roi_sel[0]   = (uint8_t)plan.sel;
     cfg.chn_ctrl.ds_roi_layer[0] = (uint8_t)plan.layer;
-    cfg.chn_ctrl.ds_roi_en       = (uint8_t)(1u << 0);
+    cfg.chn_ctrl.ds_roi_en       = 1;
 
     roi_box_t *box = &cfg.chn_ctrl.ds_roi_info[0];
     /* ROI offsets and sizes are in layer coordinates. The driver checks
@@ -172,8 +174,7 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
         return -1;
     }
     if (hbn_vnode_set_attr(*pym, &cfg) != 0 ||
-        hbn_vnode_set_ichn_attr(*pym, 0, &cfg) != 0 ||
-        hbn_vnode_set_ochn_attr(*pym, 0, &cfg) != 0)
+        hbn_vnode_set_ichn_attr(*pym, 0, &cfg) != 0)
         return -1;
 
     hbn_buf_alloc_attr_t alloc = {
@@ -184,7 +185,8 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
                  HB_MEM_USAGE_CACHED |
                  HB_MEM_USAGE_GRAPHIC_CONTIGUOUS_BUF,
     };
-    if (hbn_vnode_set_ochn_buf_attr(*pym, 0, &alloc) != 0)
+    if (hbn_vnode_set_ochn_attr(*pym, 0, &cfg) != 0 ||
+        hbn_vnode_set_ochn_buf_attr(*pym, 0, &alloc) != 0)
         return -1;
     return 0;
 }

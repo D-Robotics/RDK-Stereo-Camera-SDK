@@ -18,38 +18,28 @@
 
 int gdc_open(hbn_vnode_handle_t *gdc, hb_mem_common_buf_t *gdc_bin,
              const void *map, uint32_t in_w, uint32_t in_h,
-             uint32_t grid_w, uint32_t grid_h, int install_angle)
+             uint32_t grid_w, uint32_t grid_h)
 {
     const uint32_t npts = grid_w * grid_h;
     const point_t *m = (const point_t *)map;
 
     const double xmax = (double)in_w - 1.0;
     const double ymax = (double)in_h - 1.0;
-    /* Clamp in map coordinates: 90° and 270° swap the source bounds.
-     * 按映射坐标限幅；安装角为 90° 或 270° 时交换源图的宽高边界。 */
-    const int    swap     = (install_angle == 90 || install_angle == 270);
-    const double src_xmax = swap ? ymax : xmax;
-    const double src_ymax = swap ? xmax : ymax;
 
     point_t *pts = (point_t *)malloc((size_t)npts * sizeof(point_t));
     if (!pts)
         return -1;
 
     for (uint32_t i = 0; i < npts; ++i) {
-        /* Compensate for GDC bilinear sampling by +0.5 px; cap at the upper bounds to avoid black edges.
-         * 为 GDC 双线性采样补偿 +0.5 像素，并限制上界以避免黑边。 */
+        /* The grid already includes the install rotation. Compensate for GDC
+         * bilinear sampling by +0.5 px and cap the upper bound to avoid black edges.
+         * 网格已包含安装旋转。为 GDC 双线性采样补偿 +0.5 像素，并限制上界以避免黑边。 */
         double x = m[i].x + 0.5;
         double y = m[i].y + 0.5;
-        if (x > src_xmax) x = src_xmax;
-        if (y > src_ymax) y = src_ymax;
-        /* Map the rotated sampling coordinates back into the GDC input frame.
-         * 把旋转后的采样坐标转回 GDC 输入帧的坐标系。 */
-        switch (install_angle) {
-        case 90:  pts[i].x = y;        pts[i].y = ymax - x; break;
-        case 180: pts[i].x = xmax - x; pts[i].y = ymax - y; break;
-        case 270: pts[i].x = xmax - y; pts[i].y = x;        break;
-        default:  pts[i].x = x;        pts[i].y = y;        break;
-        }
+        if (x > xmax) x = xmax;
+        if (y > ymax) y = ymax;
+        pts[i].x = x;
+        pts[i].y = y;
     }
 
     param_t param = {
