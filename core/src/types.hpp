@@ -36,10 +36,11 @@ enum class CamIndex {
     Num   = 2,
 };
 
-enum class OutputMode {
-    Raw,      // NV12 at sensor dimensions. 传感器原生尺寸的 NV12。
-    Resize,
-    Rect,
+// Output stream selector. 出图流选择。
+enum class VflowType {
+    Native  = 0,
+    Rectify = 1,
+    Num     = 2,
 };
 
 // The caller resolves the configuration for the target board.
@@ -57,12 +58,12 @@ struct PipelineConfig {
 
     // Frames per second; must match sensor timing. 单位为帧/秒，须与传感器时序一致。
     uint32_t fps;
-    OutputMode mode;
 
-    // Pixels; required for Resize/Rect, equal to sensor size in Raw.
-    // 单位为像素；Resize/Rect 模式必填，Raw 模式下等于传感器尺寸。
-    uint32_t output_width;
-    uint32_t output_height;
+    bool     native_enable;
+    uint32_t native_output_width, native_output_height;
+
+    bool     rectify_enable;
+    uint32_t rectify_output_width, rectify_output_height;
 
     // Sensor timings passed unchanged to the driver. 传感器时序值原样传给驱动。
     uint32_t line_length;
