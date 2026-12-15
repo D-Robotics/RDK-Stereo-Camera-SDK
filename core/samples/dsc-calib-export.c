@@ -85,11 +85,16 @@ int main(int argc, char **argv)
             "T_cam_imu and imu.yaml are omitted\n", argv[2]);
     }
 
+    dsc_imu_intrinsics_t imu_intrinsics;
+    const bool has_imu_cal = has_imu && dsc_get_imu_intrinsics(dev, &imu_intrinsics) == DSC_OK;
+    if(has_imu && !has_imu_cal)
+        fprintf(stderr, "warning: no IMU calibration in EEPROM -- T_cam_imu and imu.yaml are omitted\n");
+
     char *camchain = camchain_yaml(
-        dev, &cal, 
+        dev, &cal,
         cfg.camera_config.output_width,
         cfg.camera_config.output_height,
-        has_imu, imu_missing);
+        has_imu_cal, imu_missing);
     if(camchain == NULL){
         fprintf(stderr, "out of memory building camchain.yaml\n");
         ret = 1; goto out;
@@ -99,7 +104,7 @@ int main(int argc, char **argv)
 
     /* Get IMU intrinsics and save */
     /* 获取 IMU 内参并保存 */
-    if(has_imu){
+    if(has_imu_cal){
         char *imu = imu_yaml(&cal, atoi(argv[7]));
         if(imu == NULL){
             fprintf(stderr, "out of memory building imu.yaml\n");

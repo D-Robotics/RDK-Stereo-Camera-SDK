@@ -130,12 +130,23 @@ static void mat33_t_mul_vec(const double *A, const double *v, double *out)   // 
         out[i] = A[0*3+i]*v[0] + A[1*3+i]*v[1] + A[2*3+i]*v[2];
 }
 
+// Camera-only EEPROM layouts leave the IMU rotation zeroed.
+// 仅含相机标定的 EEPROM 布局将 IMU 旋转矩阵留为全零。
+static bool has_imu_calibration(const dsc_device_t *dev)
+{
+    for(double value : dev->cal_internal.imu_R)
+        if(value != 0.0)return true;
+    return false;
+}
+
 static std::pair<double*, double*> frame_extrinsics(dsc_device_t *dev, dsc_reference_frame_t frame)
 {
     switch(frame){
         case DSC_REF_CAMERA_RIGHT: return {dev->cal_internal.cam_right_R, dev->cal_internal.cam_right_T};
         case DSC_REF_CAMERA_LEFT:  return {dev->cal_internal.cam_left_R,  dev->cal_internal.cam_left_T};
-        case DSC_REF_IMU:          return {dev->cal_internal.imu_R,       dev->cal_internal.imu_T};
+        case DSC_REF_IMU:
+            if(!has_imu_calibration(dev))return {nullptr, nullptr};
+            return {dev->cal_internal.imu_R, dev->cal_internal.imu_T};
         default:                     return {nullptr, nullptr};
     }
 }
@@ -318,7 +329,7 @@ static Status capture_pair(dsc_device_t *dev, bool native, FramePair &frame, uin
     }
     if(st != Status::Ok)goto free_frame;
     // upload the master clock phase from the bound eye's new trigger edge first
-    {
+    if(dev->tracker){
         std::lock_guard<std::mutex> lock(dev->tracker_mtx);
         dev->tracker->update_master_timestamp_ns(trig[fi]);
     }
@@ -353,8 +364,10 @@ static Status capture_pair(dsc_device_t *dev, bool native, FramePair &frame, uin
         }
         if(st != Status::Ok)goto free_frame;
         if(lag == fi){   // refetched the bound eye; upload the phase again
-            std::lock_guard<std::mutex> lock(dev->tracker_mtx);
-            dev->tracker->update_master_timestamp_ns(trig[fi]);
+            if(dev->tracker){
+                std::lock_guard<std::mutex> lock(dev->tracker_mtx);
+                dev->tracker->update_master_timestamp_ns(trig[fi]);
+            }
         }
     }
 
@@ -836,7 +849,7 @@ dsc_err_t dsc_get_imu_intrinsics(
     std::lock_guard<std::mutex> lock(dev->mtx);
     const Status st = dev->state.load();
     if(st != Status::Ok && st != Status::ThreadClosed)return to_err(st);
-    if(!dev->eeprom)return DSC_NOT_FOUND;
+    if(!dev->eeprom || !has_imu_calibration(dev))return DSC_NOT_FOUND;
 
     const ImuIntrinsics &src = dev->cal_internal.imu;
     memcpy(intrinsics->accel_misalign, src.accel_misalign, sizeof(src.accel_misalign));
@@ -939,7 +952,8 @@ dsc_err_t dsc_convert_calibration(
 
     double *all_R[3] = {dev->cal_internal.cam_right_R, dev->cal_internal.cam_left_R, dev->cal_internal.imu_R};
     double *all_T[3] = {dev->cal_internal.cam_right_T, dev->cal_internal.cam_left_T, dev->cal_internal.imu_T};
-    for(int k = 0; k < 3; k++){
+    const int sensor_count = has_imu_calibration(dev) ? 3 : 2;
+    for(int k = 0; k < sensor_count; k++){
         double R2[9], T2[3];
         mat33_mul(GR, all_R[k], R2);
         mat33_mul_vec(GR, all_T[k], T2);
