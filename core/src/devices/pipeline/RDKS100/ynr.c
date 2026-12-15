@@ -23,10 +23,18 @@ int ynr_open(hbn_vnode_handle_t *ynr, uint32_t width, uint32_t height,
     attr.slot_id    = slot_id;
     attr.width      = width;
     attr.height     = height;
+    /* BSP sensor presets set nr_static_switch = (nr3d_en << 1) | nr2d_en,
+     * dma_output_en = 1 and in_stride = {width, height}; without these the
+     * node passes frames through without real 2D/3D denoising.
+     * BSP 传感器配置设 nr_static_switch = (nr3d_en << 1) | nr2d_en、
+     * dma_output_en = 1、in_stride = {width, height}；不设这几项节点只是通帧，
+     * 没有真正做 2D/3D 降噪。 */
+    attr.nr_static_switch = 0b11;
     attr.in_stride[0] = width;
-    attr.in_stride[1] = width;
+    attr.in_stride[1] = height;
     attr.nr2d_en    = 1;
     attr.nr3d_en    = 1;
+    attr.dma_output_en = 1;
     attr.debug_en   = 0;
 
     if (hbn_vnode_open(HB_YNR, hw_id, AUTO_ALLOC_ID, ynr) != 0) {
