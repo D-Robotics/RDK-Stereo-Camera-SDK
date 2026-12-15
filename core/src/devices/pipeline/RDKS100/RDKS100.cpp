@@ -54,67 +54,6 @@ uint64_t frame_ts_ns(const hbn_frame_info_t &info)
     return static_cast<uint64_t>(trigger_ns + (frame_start_ns - trigger_ns) / 2);
 }
 
-// Grow the target until it covers the sensor aspect at the 16-aligned PYM
-// lattice; PYM only scales uniformly, so this lattice is the GDC input.
-// 把目标撑到刚好覆盖源图比例的 16 对齐 PYM 格点；PYM 只能等比缩放，
-// 该格点即 GDC 输入尺寸。
-uint32_t pym_need(uint32_t src_w, uint32_t src_h,
-                  uint32_t dst_w, uint32_t dst_h, int angle)
-{
-    uint32_t target_w = dst_w;
-    uint32_t target_h = dst_h;
-    if(angle == 90 || angle == 270){
-        const uint32_t tmp = target_w;
-        target_w = target_h;
-        target_h = tmp;
-    }
-
-    uint32_t a = src_w, b = src_h;
-    while(b){
-        const uint32_t r = a % b;
-        a = b;
-        b = r;
-    }
-    const uint32_t ratio_w = src_w / a;
-    const uint32_t ratio_h = src_h / a;
-    const uint32_t kw = (target_w + ratio_w - 1) / ratio_w;
-    const uint32_t kh = (target_h + ratio_h - 1) / ratio_h;
-    uint32_t k = std::max(kw, kh);
-    k = (k + 15u) / 16u * 16u;
-    if(k > a)k = a;   // the sensor itself is ratio_w*a x ratio_h*a
-    return k;
-}
-
-void pym_size(uint32_t src_w, uint32_t src_h, uint32_t k,
-              uint32_t &out_w, uint32_t &out_h)
-{
-    uint32_t a = src_w, b = src_h;
-    while(b){
-        const uint32_t r = a % b;
-        a = b;
-        b = r;
-    }
-    out_w = (src_w / a) * k;
-    out_h = (src_h / a) * k;
-}
-
-// Scale intrinsics from the sensor size to the PYM output size. PYM keeps the
-// sensor aspect, so one factor applies to both axes.
-// 把内参从 sensor 尺寸换算到 PYM 输出尺寸；PYM 保持源图比例，两轴用同一系数。
-void scale_calibration(StereoImuModel &cal, double ratio)
-{
-    for(CameraIntrinsics *camera : {&cal.cam_left, &cal.cam_right}){
-        camera->fx *= ratio;
-        camera->fy *= ratio;
-        camera->cx = (camera->cx + 0.5) * ratio - 0.5;
-        camera->cy = (camera->cy + 0.5) * ratio - 0.5;
-        camera->K[0] = camera->fx;
-        camera->K[2] = camera->cx;
-        camera->K[4] = camera->fy;
-        camera->K[5] = camera->cy;
-    }
-}
-
 } // namespace
 
 struct Pipeline::Impl {
@@ -190,28 +129,43 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
     if(!cfg.sensor_width || !cfg.sensor_height)return Status::ParamError;
     if(!cfg.native_enable && !cfg.rectify_enable)return Status::ParamError;
 
-    // The native stream is the raw ISP output at sensor size, so it needs no
-    // resize, rotation or noise reduction. It is read from the ISP DDR output.
-    // 原生流是 ISP 原始输出，尺寸即传感器尺寸，不做缩放、旋转或去噪，
-    // 直接从 ISP 的 DDR 输出取帧。
     if(cfg.native_enable){
         if(!cfg.native_output_width || !cfg.native_output_height)return Status::ParamError;
         if(native_cal == nullptr)return Status::ParamError;
-        if(cfg.native_output_width != cfg.sensor_width ||
-           cfg.native_output_height != cfg.sensor_height)
-            return Status::Unsupported;
     }
-
     if(cfg.rectify_enable){
         if(!cfg.rectify_output_width || !cfg.rectify_output_height)return Status::ParamError;
         if(rectify_cal == nullptr)return Status::ParamError;
+        if(((rectify_cal->install_angle % 360) + 360) % 360 % 90 != 0)
+            return Status::ParamError;
     }
 
-    int install_angle = 0;
+    // PYM output groups. With GDC enabled, group0 is the source-resolution feed
+    // for GDC and group1 carries the native stream; without GDC, group0 itself
+    // is the native stream. PYM can only downscale inside one layer window.
+    // PYM 输出组：启用 GDC 时 group0 以源分辨率喂 GDC，group1 输出原生流；
+    // 不启用 GDC 时 group0 本身就是原生流。PYM 只能在同一层窗口内降采样。
+    uint32_t chn0_w = 0, chn0_h = 0, chn1_w = 0, chn1_h = 0;
     if(cfg.rectify_enable){
-        install_angle =
-            ((rectify_cal->install_angle % 360) + 360) % 360;
-        if(install_angle % 90 != 0)return Status::ParamError;
+        chn0_w = cfg.sensor_width;
+        chn0_h = cfg.sensor_height;
+        if(cfg.native_enable){
+            uint32_t sel = 0, layer = 0, rw = 0, rh = 0;
+            if(pym_frame_plan(cfg.sensor_width, cfg.sensor_height,
+                              cfg.native_output_width, cfg.native_output_height,
+                              &sel, &layer, &rw, &rh) != 0)
+                return Status::Unsupported;
+            chn1_w = cfg.native_output_width;
+            chn1_h = cfg.native_output_height;
+        }
+    } else {
+        uint32_t sel = 0, layer = 0, rw = 0, rh = 0;
+        if(pym_frame_plan(cfg.sensor_width, cfg.sensor_height,
+                          cfg.native_output_width, cfg.native_output_height,
+                          &sel, &layer, &rw, &rh) != 0)
+            return Status::Unsupported;
+        chn0_w = cfg.native_output_width;
+        chn0_h = cfg.native_output_height;
     }
 
     constexpr std::size_t eyes = static_cast<std::size_t>(CamIndex::Num);
@@ -278,52 +232,69 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
         int ret = isp_open(
             &impl_->cam[i].isp,
             impl_->input_w, impl_->input_h,
-            kIspHwId, impl_->cam[i].isp_slot, cfg.fps,
-            cfg.rectify_enable ? 1 : 0, cfg.native_enable ? 1 : 0);
+            kIspHwId, impl_->cam[i].isp_slot, cfg.fps);
         if(ret){
             deinit();
             return Status::HwError;
         }
     }
 
+    // YNR (2D/3D denoise) sits between ISP and PYM, so both streams are
+    // denoised. PYM must be created before the GDC on the online chain.
+    // YNR（2D/3D 去噪）位于 ISP 与 PYM 之间，两路流都经过去噪。在线链上 PYM
+    // 必须先于 GDC 创建。
+    for(std::size_t i = 0; i < eyes; i++){
+        int ret = ynr_open(
+            &impl_->cam[i].ynr,
+            impl_->input_w, impl_->input_h,
+            kYnrHwId, impl_->cam[i].isp_slot);
+        if(ret){
+            deinit();
+            return Status::HwError;
+        }
+    }
+
+    for(std::size_t i = 0; i < eyes; i++){
+        int ret = pym_open(
+            &impl_->cam[i].pym,
+            impl_->input_w, impl_->input_h,
+            chn0_w, chn0_h, chn1_w, chn1_h,
+            kPymHwId, impl_->cam[i].isp_slot);
+        if(ret){
+            deinit();
+            return Status::HwError;
+        }
+    }
+
+    if(native_stream.enabled){
+        // Native is the PYM output scaled to the requested size; PYM maps the
+        // full frame, so both axes scale independently.
+        // 原生流是 PYM 缩放到目标尺寸的输出；PYM 映射整帧，两轴各自缩放。
+        StereoImuModel cal = *native_cal;
+        const double sx = static_cast<double>(native_stream.width) / impl_->input_w;
+        const double sy = static_cast<double>(native_stream.height) / impl_->input_h;
+        for(CameraIntrinsics *camera : {&cal.cam_left, &cal.cam_right}){
+            camera->fx *= sx;
+            camera->fy *= sy;
+            camera->cx = (camera->cx + 0.5) * sx - 0.5;
+            camera->cy = (camera->cy + 0.5) * sy - 0.5;
+            camera->K[0] = camera->fx;
+            camera->K[2] = camera->cx;
+            camera->K[4] = camera->fy;
+            camera->K[5] = camera->cy;
+        }
+        *native_cal = cal;
+    }
+
     if(rectify_stream.enabled){
-        // YNR (2D/3D denoise) sits between ISP and PYM; PYM pre-scales to the
-        // sensor-aspect lattice and GDC produces the exact rectify output size.
-        // YNR（2D/3D 去噪）位于 ISP 与 PYM 之间；PYM 等比预缩放到传感器比例的
-        // 格点，GDC 输出精确的矫正尺寸。
-        const uint32_t k = pym_need(impl_->input_w, impl_->input_h,
-                                    rectify_stream.width, rectify_stream.height,
-                                    install_angle);
-        uint32_t pym_w = 0, pym_h = 0;
-        pym_size(impl_->input_w, impl_->input_h, k, pym_w, pym_h);
-
-        for(std::size_t i = 0; i < eyes; i++){
-            int ret = ynr_open(
-                &impl_->cam[i].ynr,
-                impl_->input_w, impl_->input_h,
-                kYnrHwId, impl_->cam[i].isp_slot);
-            if(ret){
-                deinit();
-                return Status::HwError;
-            }
-        }
-
-        for(std::size_t i = 0; i < eyes; i++){
-            int ret = pym_open(
-                &impl_->cam[i].pym,
-                impl_->input_w, impl_->input_h,
-                pym_w, pym_h,
-                kPymHwId, impl_->cam[i].isp_slot);
-            if(ret){
-                deinit();
-                return Status::HwError;
-            }
-        }
-
+        // GDC reads the source-resolution PYM output directly, so the rectify
+        // grid is generated against the sensor size; install rotation is folded
+        // into the grid by stereo_rectify().
+        // GDC 直接读取 PYM 的源分辨率输出，因此矫正网格以传感器尺寸生成；
+        // 安装旋转由 stereo_rectify() 折入网格。
         StereoImuModel cal = *rectify_cal;
-        scale_calibration(cal, static_cast<double>(pym_w) / impl_->input_w);
         std::vector<RemapPoint> rectify_left, rectify_right;
-        const Status st = base::stereo_rectify(&cal, pym_w, pym_h,
+        const Status st = base::stereo_rectify(&cal, impl_->input_w, impl_->input_h,
                                                rectify_stream.width, rectify_stream.height,
                                                &rectify_left, &rectify_right);
         if(st != Status::Ok){
@@ -336,7 +307,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
             const bool left_eye = i == static_cast<std::size_t>(CamIndex::Left);
             const auto &grid = left_eye ? rectify_left : rectify_right;
             if(gdc_open(&impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
-                        grid.data(), pym_w, pym_h,
+                        grid.data(), impl_->input_w, impl_->input_h,
                         rectify_stream.width, rectify_stream.height) != 0){
                 deinit();
                 return Status::HwError;
@@ -457,16 +428,19 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
 
     auto &c = impl_->cam[i];
 
-    // Native comes from the ISP DDR output (group fetch); rectify from GDC (single).
-    // 原生流取自 ISP 的 DDR 输出（按组取帧）；矫正流取自 GDC（单帧）。
+    // Native comes from the PYM output group (group1 with GDC, group0 without);
+    // rectify comes from the GDC single-frame output.
+    // 原生流取自 PYM 输出组（有 GDC 时 group1，无 GDC 时 group0）；矫正流取自 GDC 单帧输出。
+    const bool native = (type == VflowType::Native);
     hbn_vnode_image_t img;
     hbn_vnode_image_group_t grp;
     memset(&img, 0, sizeof(img));
     memset(&grp, 0, sizeof(grp));
-    const bool grouped = (type == VflowType::Native);
 
-    if(grouped){
-        if(hbn_vnode_getframe_group(c.isp, 0, timeout_ms, &grp) != 0)
+    uint32_t group_index = 0;
+    if(native){
+        group_index = impl_->stream[static_cast<std::size_t>(VflowType::Rectify)].enabled ? 1u : 0u;
+        if(hbn_vnode_getframe_group(c.pym, 0, timeout_ms, &grp) != 0)
             return Status::Timeout;
     }
     else if(c.gdc == 0 || hbn_vnode_getframe(c.gdc, 0, timeout_ms, &img) != 0){
@@ -474,7 +448,7 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
     }
 
     const hb_mem_graphic_buf_t &buf =
-        grouped ? grp.buf_group.graph_group[0] : img.buffer;
+        native ? grp.buf_group.graph_group[group_index] : img.buffer;
 
     // Invalidate CPU cache lines before reading buffers written by hardware.
     // 读取硬件写入的缓冲区前，先使对应的 CPU 缓存行失效。
@@ -484,18 +458,18 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
         hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[1], buf.size[1]);
 
     if((uint32_t)buf.width != width || (uint32_t)buf.height != height){
-        if(grouped)hbn_vnode_releaseframe_group(c.isp, 0, &grp);
-        else       hbn_vnode_releaseframe(c.gdc, 0, &img);
+        if(native)hbn_vnode_releaseframe_group(c.pym, 0, &grp);
+        else      hbn_vnode_releaseframe(c.gdc, 0, &img);
         return Status::ParamError;
     }
 
     // Without an LPWM edge, the frame cannot be paired with IMU samples. Do not substitute another clock.
     // 缺少 LPWM 触发沿就无法与 IMU 采样对齐，不能用其他时钟补时间戳。
-    const int64_t trigger_value_ns = trigger_ts_ns(grouped ? grp.info : img.info);
-    const uint64_t ts_ns = frame_ts_ns(grouped ? grp.info : img.info);
+    const int64_t trigger_value_ns = trigger_ts_ns(native ? grp.info : img.info);
+    const uint64_t ts_ns = frame_ts_ns(native ? grp.info : img.info);
     if(ts_ns == 0){
-        if(grouped)hbn_vnode_releaseframe_group(c.isp, 0, &grp);
-        else       hbn_vnode_releaseframe(c.gdc, 0, &img);
+        if(native)hbn_vnode_releaseframe_group(c.pym, 0, &grp);
+        else      hbn_vnode_releaseframe(c.gdc, 0, &img);
         return Status::HwError;
     }
 
@@ -510,8 +484,8 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
     *timestamp_ns = ts_ns;
     *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
 
-    if(grouped)hbn_vnode_releaseframe_group(c.isp, 0, &grp);
-    else       hbn_vnode_releaseframe(c.gdc, 0, &img);
+    if(native)hbn_vnode_releaseframe_group(c.pym, 0, &grp);
+    else      hbn_vnode_releaseframe(c.gdc, 0, &img);
     return Status::Ok;
 }
 

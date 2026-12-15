@@ -25,90 +25,72 @@
 #define DSC_PYM_OUTPUT_BUF_NUM 6
 #define DSC_PYM_FB_BUF_NUM     2
 #define DSC_PYM_BUF_NUM        3
+#define DSC_PYM_MIN_HEIGHT     134u
 
-/* PYM rejects a region-to-output ratio of 2x or more. Try up to four
- * halvings, rounding each layer down to even dimensions. Selector 0 reads
- * full resolution; selector 1 starts at layer 0 (half resolution).
- * 裁剪区域与输出的尺寸比达到 2 倍时，PYM 会拒绝配置。最多逐级减半四次，
- * 每层尺寸向下取偶数。选择器 0 读全分辨率，选择器 1 从第 0 层（半分辨率）起。 */
-static void pym_layer_pick(uint32_t in_w, uint32_t in_h,
-                           uint32_t out_w, uint32_t out_h,
-                           uint32_t *bl_w, uint32_t *bl_h,
-                           uint32_t *sel, uint32_t *layer)
+/* PYM scales uniformly per axis within (1/2, 1] from one pyramid layer, so the
+ * output size must fit one layer window on both axes. This mirrors
+ * hobot_mipi_cam's check_pym_config().
+ * PYM 在单个金字塔层上每轴可在 (1/2, 1] 内缩放，因此输出尺寸必须同时落在
+ * 同一层的窗口内；与 hobot_mipi_cam 的 check_pym_config() 一致。 */
+int pym_frame_plan(uint32_t in_w, uint32_t in_h,
+                   uint32_t out_w, uint32_t out_h,
+                   uint32_t *sel, uint32_t *layer,
+                   uint32_t *region_w, uint32_t *region_h)
 {
-    uint32_t depth = 0;
-    uint32_t w = in_w, h = in_h;
+    if (!in_w || !in_h || !out_w || !out_h)
+        return -1;
 
-    while (depth < 4 && (out_w <= (w >> 1) && out_h <= (h >> 1))) {
-        w >>= 1; h >>= 1;
-        w &= ~1u; h &= ~1u;
-        depth++;
-    }
+    const uint32_t bl2_w  = (in_w >> 1) & ~1u, bl2_h  = (in_h >> 1) & ~1u;
+    const uint32_t bl4_w  = (in_w >> 2) & ~1u, bl4_h  = (in_h >> 2) & ~1u;
+    const uint32_t bl8_w  = (in_w >> 3) & ~1u, bl8_h  = (in_h >> 3) & ~1u;
+    const uint32_t bl16_w = (in_w >> 4) & ~1u, bl16_h = (in_h >> 4) & ~1u;
 
-    *bl_w  = w;
-    *bl_h  = h;
-    *sel   = (depth == 0) ? 0u : 1u;
-    *layer = (depth == 0) ? 0u : depth - 1u;
-}
+    if (out_w > in_w || out_h > in_h ||
+        out_w < bl16_w || out_h < bl16_h || out_h < DSC_PYM_MIN_HEIGHT)
+        return -1;
 
-typedef struct {
-    uint32_t sel, layer;
-    uint32_t bl_w, bl_h;
-    uint32_t start_left, start_top;
-    uint32_t region_w, region_h;
-    uint32_t out_w, out_h;
-} pym_plan_t;
-
-static void pym_plan(uint32_t in_w, uint32_t in_h,
-                     uint32_t out_w, uint32_t out_h, pym_plan_t *p)
-{
-    const dsc_rect_t roi = aspect_roi(in_w, in_h, out_w, out_h);
-
-    pym_layer_pick(in_w, in_h, out_w, out_h,
-                   &p->bl_w, &p->bl_h, &p->sel, &p->layer);
-    p->out_w = out_w;
-    p->out_h = out_h;
-    p->start_left = (roi.x * p->bl_w) / in_w;
-    p->start_top  = (roi.y * p->bl_h) / in_h;
-    p->region_w = ((roi.w * p->bl_w) / in_w) & ~1u;
-    p->region_h = ((roi.h * p->bl_h) / in_h) & ~1u;
-}
-
-int roi_ratio_exact(uint32_t in_w, uint32_t in_h,
-                    uint32_t out_w, uint32_t out_h)
-{
-    if (in_w * out_h > out_w * in_h) {
-        return (in_h * out_w % out_h == 0) ? 0 : -1;
-    }
-    return (in_w * out_h % out_w == 0) ? 0 : -1;
-}
-
-dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
-                        uint32_t out_w, uint32_t out_h)
-{
-    dsc_rect_t roi;
-    if (in_w * out_h > out_w * in_h) {
-        roi.h = in_h;
-        roi.w = in_h * out_w / out_h;
-        roi.x = (in_w - roi.w) / 2;
-        roi.y = 0;
+    if (out_w <= in_w && out_h <= in_h &&
+        out_w > bl2_w && out_h > bl2_h) {
+        *sel = 0; *layer = 0; *region_w = in_w; *region_h = in_h;
+    } else if (out_w <= bl2_w && out_h <= bl2_h &&
+               out_w > bl4_w && out_h > bl4_h) {
+        *sel = 1; *layer = 0; *region_w = bl2_w; *region_h = bl2_h;
+    } else if (out_w <= bl4_w && out_h <= bl4_h &&
+               out_w > bl8_w && out_h > bl8_h) {
+        *sel = 1; *layer = 1; *region_w = bl4_w; *region_h = bl4_h;
+    } else if (out_w <= bl8_w && out_h <= bl8_h &&
+               out_w > bl16_w && out_h > bl16_h) {
+        *sel = 1; *layer = 2; *region_w = bl8_w; *region_h = bl8_h;
+    } else if (out_w <= bl16_w && out_h <= bl16_h &&
+               out_h >= DSC_PYM_MIN_HEIGHT) {
+        *sel = 1; *layer = 3; *region_w = bl16_w; *region_h = bl16_h;
+    } else if (out_w == bl2_w && out_h > bl2_h && out_h < in_h) {
+        *sel = 0; *layer = 0; *region_w = in_w - 2; *region_h = in_h;
+    } else if (out_h == bl2_h && out_w > bl2_w && out_w < in_w) {
+        *sel = 0; *layer = 0; *region_w = in_w; *region_h = in_h - 2;
+    } else if (out_w == bl4_w && out_h > bl4_h && out_h < bl2_h) {
+        *sel = 1; *layer = 0; *region_w = bl2_w - 2; *region_h = bl2_h;
+    } else if (out_h == bl4_h && out_w > bl4_w && out_w < bl2_w) {
+        *sel = 1; *layer = 0; *region_w = bl2_w; *region_h = bl2_h - 2;
+    } else if (out_w == bl8_w && out_h > bl8_h && out_h < bl4_h) {
+        *sel = 1; *layer = 1; *region_w = bl4_w - 2; *region_h = bl4_h;
+    } else if (out_h == bl8_h && out_w > bl8_w && out_w < bl4_w) {
+        *sel = 1; *layer = 1; *region_w = bl4_w; *region_h = bl4_h - 2;
     } else {
-        roi.w = in_w;
-        roi.h = in_w * out_h / out_w;
-        roi.x = 0;
-        roi.y = (in_h - roi.h) / 2;
+        return -1;
     }
-    return roi;
+    return 0;
 }
 
 int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
-             uint32_t out_w, uint32_t out_h,
+             uint32_t chn0_w, uint32_t chn0_h,
+             uint32_t chn1_w, uint32_t chn1_h,
              uint32_t hw_id, uint32_t slot_id)
 {
     pym_cfg_t cfg = { 0 };
 
-    /* Online input from YNR, matching the BSP ISP-YNR-PYM manual flow.
-     * 输入来自 YNR 在线通路，与 BSP 的 ISP-YNR-PYM 手动通路一致。 */
+    /* Online input from YNR: manual mode, same slot as ISP/YNR.
+     * 输入来自 YNR 在线通路：手动模式，与 ISP/YNR 使用同一 slot。 */
     cfg.hw_id    = hw_id;
     cfg.slot_id  = slot_id;
     cfg.pym_mode = PYM_MANUAL_MODE;
@@ -138,31 +120,38 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
     cfg.chn_ctrl.bl_max_layer_en     = DSC_PYM_BL_MAX_EN;
     cfg.chn_ctrl.ds_roi_uv_bypass    = 0;
 
-    pym_plan_t plan;
-    pym_plan(in_w, in_h, out_w, out_h, &plan);
-    cfg.chn_ctrl.ds_roi_sel[0]   = (uint8_t)plan.sel;
-    cfg.chn_ctrl.ds_roi_layer[0] = (uint8_t)plan.layer;
-    cfg.chn_ctrl.ds_roi_en       = 1;
+    const uint32_t out_w[2] = { chn0_w, chn1_w };
+    const uint32_t out_h[2] = { chn0_h, chn1_h };
+    cfg.chn_ctrl.ds_roi_en = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        if (out_w[i] == 0 || out_h[i] == 0)
+            continue;
+        uint32_t sel = 0, layer = 0, region_w = 0, region_h = 0;
+        if (pym_frame_plan(in_w, in_h, out_w[i], out_h[i],
+                           &sel, &layer, &region_w, &region_h) != 0)
+            return -1;
+        cfg.chn_ctrl.ds_roi_sel[i]   = (uint8_t)sel;
+        cfg.chn_ctrl.ds_roi_layer[i] = (uint8_t)layer;
 
-    roi_box_t *box = &cfg.chn_ctrl.ds_roi_info[0];
-    /* ROI offsets and sizes are in layer coordinates. The driver checks
-     * start + region <= layer size, so a full-layer region cannot also have an offset.
-     * ROI 的偏移和尺寸均以选中层为基准。驱动检查 start + region <= 层尺寸，
-     * 所以裁剪区域若占满整层，偏移必须为 0。 */
-    box->start_left    = (uint16_t)plan.start_left;
-    box->start_top     = (uint16_t)plan.start_top;
-    box->region_width  = (uint16_t)plan.region_w;
-    box->region_height = (uint16_t)plan.region_h;
-    box->out_width     = out_w;
-    box->out_height    = out_h;
-    box->wstride_y     = DSC_ALIGN_16(out_w);
-    box->wstride_uv    = DSC_ALIGN_16(out_w);
-    box->vstride       = out_h;
+        roi_box_t *box = &cfg.chn_ctrl.ds_roi_info[i];
+        box->start_left    = 0;
+        box->start_top     = 0;
+        box->region_width  = region_w;
+        box->region_height = region_h;
+        box->out_width     = out_w[i];
+        box->out_height    = out_h[i];
+        box->wstride_y     = DSC_ALIGN_16(out_w[i]);
+        box->wstride_uv    = DSC_ALIGN_16(out_w[i]);
+        box->vstride       = out_h[i];
+        cfg.chn_ctrl.ds_roi_en |= (uint8_t)(1u << i);
+    }
 
     /* The driver validates only enabled slots, but copies the whole config.
      * Preset the unused slots to reduced layers.
      * 驱动只校验已启用的槽位，但会复制整份配置。未用槽位预设为降采样层。 */
     for (uint32_t i = 1; i < MAX_DS_NUM; i++) {
+        if (cfg.chn_ctrl.ds_roi_en & (1u << i))
+            continue;
         cfg.chn_ctrl.ds_roi_sel[i]   = 1;
         cfg.chn_ctrl.ds_roi_layer[i] = (uint8_t)(i - 1);
     }
@@ -174,7 +163,8 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
         return -1;
     }
     if (hbn_vnode_set_attr(*pym, &cfg) != 0 ||
-        hbn_vnode_set_ichn_attr(*pym, 0, &cfg) != 0)
+        hbn_vnode_set_ichn_attr(*pym, 0, &cfg) != 0 ||
+        hbn_vnode_set_ochn_attr(*pym, 0, &cfg) != 0)
         return -1;
 
     hbn_buf_alloc_attr_t alloc = {
@@ -185,8 +175,7 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
                  HB_MEM_USAGE_CACHED |
                  HB_MEM_USAGE_GRAPHIC_CONTIGUOUS_BUF,
     };
-    if (hbn_vnode_set_ochn_attr(*pym, 0, &cfg) != 0 ||
-        hbn_vnode_set_ochn_buf_attr(*pym, 0, &alloc) != 0)
+    if (hbn_vnode_set_ochn_buf_attr(*pym, 0, &alloc) != 0)
         return -1;
     return 0;
 }

@@ -65,17 +65,13 @@ int vin_open(
     uint32_t width, uint32_t height, uint32_t fps);
 
 /**
- * online selects the online output to YNR (ISP channel 1); ddr enables the
- * ISP DDR output (channel 0) fetched by the native stream. Starting the YNR
- * chain needs online; the native stream needs ddr.
- * online 选择送往 YNR 的在线输出（ISP 通道 1）；ddr 启用原生流取帧的 ISP DDR
- * 输出（通道 0）。YNR 通路需要 online，原生流需要 ddr。
+ * ISP outputs one NV12 stream online to YNR (channel 1); nothing goes to DDR.
+ * ISP 只向 YNR 输出一路在线 NV12 流（通道 1），不向 DDR 输出。
  */
 int isp_open(
     hbn_vnode_handle_t *isp,
     uint32_t width, uint32_t height,
-    uint32_t hw_id, uint32_t slot_id, uint32_t fps,
-    int online, int ddr);
+    uint32_t hw_id, uint32_t slot_id, uint32_t fps);
 
 /**
  * YNR node between ISP and PYM; 2D and 3D noise reduction are enabled and the
@@ -88,41 +84,31 @@ int ynr_open(
     uint32_t hw_id, uint32_t slot_id);
 
 /**
- * Return 0 if the aspect-ratio crop divides exactly, -1 if it would truncate.
- * 按宽高比裁剪时，尺寸能整除则返回 0，否则返回 -1。
+ * Choose the PYM layer and region for one output size; returns -1 if the size
+ * cannot be produced (only downscales, within one layer's (1/2, 1] window).
+ * 为输出尺寸选择 PYM 层和区域；无法生成时返回 -1（只能降采样，且须落在同一层
+ * (1/2, 1] 的窗口内）。
  */
-int roi_ratio_exact(uint32_t in_w, uint32_t in_h,
-                    uint32_t out_w, uint32_t out_h);
+int pym_frame_plan(uint32_t in_w, uint32_t in_h,
+                   uint32_t out_w, uint32_t out_h,
+                   uint32_t *sel, uint32_t *layer,
+                   uint32_t *region_w, uint32_t *region_h);
 
 /**
- * Rectangle in input pixel coordinates.
- * 输入图像像素坐标系中的矩形。
- */
-typedef struct {
-    uint32_t x;
-    uint32_t y;
-    uint32_t w;
-    uint32_t h;
-} dsc_rect_t;
-
-/**
- * Centered crop with the output aspect ratio. Check roi_ratio_exact() before use.
- * 按输出宽高比居中裁剪。使用前先用 roi_ratio_exact() 检查能否整除。
- */
-dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
-                        uint32_t out_w, uint32_t out_h);
-
-/**
- * One PYM node with a single output channel. The output is a scaled centered
- * crop of one pyramid layer; the region-to-output ratio must stay within
- * (1/2, 1] and the width must be 16-byte aligned.
- * 一个 PYM 节点只有一路输出，输出为某一金字塔层的居中裁剪缩放结果；
- * 区域与输出的比例须在 (1/2, 1] 内，宽度须按 16 字节对齐。
+ * One PYM node feeding up to two output groups from the same input: group0 is
+ * the main stream (bound to GDC or fetched directly), group1 an optional second
+ * stream fetched from the PYM group. A zero size leaves that group disabled.
+ * One PYM node accepts only one output channel, but its frame group carries
+ * several buffers indexed by these groups.
+ * 一个 PYM 节点从同一输入产出最多两路输出组：group0 为主码流（绑定 GDC 或直接
+ * 取帧），group1 为可选的第二路（从 PYM 组中取帧）。尺寸为零时该组不启用。
+ * PYM 只有一个输出通道，但一帧的组内带有按这些组索引的多块缓冲。
  */
 int pym_open(
     hbn_vnode_handle_t *pym,
     uint32_t in_w, uint32_t in_h,
-    uint32_t out_w, uint32_t out_h,
+    uint32_t chn0_w, uint32_t chn0_h,
+    uint32_t chn1_w, uint32_t chn1_h,
     uint32_t hw_id, uint32_t slot_id);
 
 /**
@@ -140,13 +126,13 @@ int gdc_open(
     uint32_t grid_w, uint32_t grid_h);
 
 /**
- * Build one eye. Native frames are read from the ISP DDR output (channel 0).
- * With a nonzero gdc, the rectify chain is VIN -> ISP (online) -> YNR (online)
- * -> PYM -> GDC, and GDC is the rectify output; with gdc == 0 that chain is
- * skipped.
- * 构建单目链路。原生帧从 ISP 的 DDR 输出（通道 0）读取。gdc 非零时，矫正链路为
- * VIN -> ISP（在线）-> YNR（在线）-> PYM -> GDC，GDC 即矫正输出；gdc 为零时
- * 不创建该链路。
+ * Build one eye: VIN -> ISP (online) -> YNR (online) -> PYM, with PYM output
+ * channel 0 bound to GDC when gdc is nonzero (rectify stream). Native frames are
+ * fetched from the PYM output group; with gdc == 0 the PYM group is fetched
+ * directly for the native stream.
+ * 构建单目链路：VIN -> ISP（在线）-> YNR（在线）-> PYM；gdc 非零时 PYM 输出
+ * 通道 0 绑定到 GDC（矫正流）。原生帧从 PYM 的输出组中取；gdc 为零时直接取
+ * PYM 组作为原生流。
  */
 int vflow_build(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
                 hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
