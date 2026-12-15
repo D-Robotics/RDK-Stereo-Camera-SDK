@@ -24,11 +24,10 @@ The main camera models are listed below.
 | --- | --- | --- | --- | --- |
 | GS130W | No | Supported | Supported | Supported |
 | GS130WI | Yes | Supported | Supported | Supported |
-| A1 | No | Supported | Preset | Preset |
-| A1P | Yes, ICM-42607-C | Supported | Preset | Preset |
+| A1 | No | Supported | Supported | Supported |
+| A1P | Yes, ICM-42607-C | Supported | Supported | Supported |
 
-**Supported** means built and run on that platform; **Preset** means the configuration is
-available but hardware validation is pending.
+All listed camera models are supported on all three platforms.
 
 ## Dependencies
 

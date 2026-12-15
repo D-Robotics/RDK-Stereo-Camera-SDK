@@ -71,7 +71,7 @@ See the [Core README](core/README.md) for details.
 The wheel is built on the board with the toolchain already present.
 
 ```bash
-cd python && bash build-wheel.sh
+cd python && ./build-wheel.sh
 python3 -m pip install dist/dstereo_cam-*.whl
 ```
 

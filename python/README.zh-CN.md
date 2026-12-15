@@ -54,13 +54,13 @@ sudo dpkg -i dstereo-cam_<版本>+<平台>_<架构>.deb
 
 ```bash
 # 在板端构建（需要已安装 setuptools 与 wheel）
-cd python && bash build-wheel.sh
+cd python && ./build-wheel.sh
 
 # 安装刚构建出的 wheel
 python3 -m pip install dist/dstereo_cam-*.whl
 ```
 
-脚本使用 `pip wheel --no-deps --no-build-isolation` 构建，只使用板端已有的 `setuptools` 与 `wheel`，不联网。版本取自仓库根目录的 `VERSION`，因此需要在仓库检出里构建。`bash build-wheel.sh clean` 会删除 `build/`、`dist/` 与 `*.egg-info`。
+脚本使用 `pip wheel --no-deps --no-build-isolation` 构建，只使用板端已有的 `setuptools` 与 `wheel`，不联网。版本取自仓库根目录的 `VERSION`，因此需要在仓库检出里构建。`./build-wheel.sh clean` 会删除 `build/`、`dist/` 与 `*.egg-info`。
 
 ## 快速开始
 

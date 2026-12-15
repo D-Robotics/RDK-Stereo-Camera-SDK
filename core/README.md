@@ -8,18 +8,23 @@
 
 `core` is the core of the RDK Stereo Camera SDK. It is written in C/C++, exposes the C API, and implements all of the SDK's functionality. Both the Python package and the ROS 2 wrapper depend on it.
 
+The SDK captures two camera streams and an IMU:
+
+- **NATIVE**: the original camera image (with the installation rotation applied when the camera is mounted rotated).
+- **RECTIFY**: the stereo-rectified image; undistortion and stereo rectification are done by the GDC hardware from the EEPROM calibration.
+
+Both streams have independent output sizes and stereo layouts (separate eyes or one of 4 stitched layouts). The IMU is synchronized to the camera through FSYNC.
+
 ### 1.2 Supported Models and Platforms
 
 | Model | Description | RDK X5 | RDK S100 | RDK S600 |
 | --- | --- | --- | --- | --- |
 | GS130W | Dual SC132GS, no IMU, landscape 1280×1088, 80 mm baseline | Supported | Supported | Supported |
 | GS130WI | Dual SC132GS, IMU model ICM42688-P, portrait 1088×1280, 70 mm baseline | Supported | Supported | Supported |
-| A1 | A1P without the IMU | Supported | Preset | Preset |
-| A1P | Dual SC132GS, IMU model ICM-42607-C, portrait 1088×1280, 70 mm baseline | Supported | Preset | Preset |
+| A1 | A1P without the IMU | Supported | Supported | Supported |
+| A1P | Dual SC132GS, IMU model ICM-42607-C, portrait 1088×1280, 70 mm baseline | Supported | Supported | Supported |
 
-**Supported** means the model has been built and run on that platform. **Preset** means
-the bus, MIPI, reset and IMU configuration is available, but hardware validation is still
-pending. The tables above list the main camera models.
+All listed camera models are supported on all three platforms. The presets for each model and platform are defined in `dstereo_cam_define.h`.
 
 ## 2 Build and Installation
 
@@ -30,6 +35,8 @@ Building is only supported on the platform hardware declared in [1.2 Supported M
 - Horizon multimedia libraries (shipped with RDK OS): `libvpf`, `libhbmem`, `libcam` (under `/usr/hobot/lib`)
 - OpenCV 4 (shipped with RDK OS)
 - TBB
+- cJSON (S100 and S600 platform include; shipped with RDK OS)
+- The GNU C/C++ toolchain and `make`
 
 Run `make <platform>` in the `core` directory:
 
@@ -37,13 +44,13 @@ Run `make <platform>` in the `core` directory:
 make RDKX5
 ```
 
-Before compiling, the platform and version of this build are printed for confirmation:
+Before compiling, the platform and version of this build are printed for confirmation. Set `DSC_NO_CONFIRM=1` to skip the prompt in scripts:
 
 ```console
   ──────────────────────────────────────────────────────────────
     RDK Stereo Camera SDK Core
       platform   RDKX5
-      version    1.0.0
+      version    0.2.0
   ──────────────────────────────────────────────────────────────
 
     Check that the build platform matches the platform you will run on.
@@ -57,9 +64,9 @@ Build output:
 
 ```text
 build/
-└── RDKX5/                                  # object files and dependency files
+└── <platform>/                                # object files and dependency files
 out/
-├── RDKX5/                                  # library, sample programs, diagnostic tools
+├── <platform>/                                # library, sample programs, diagnostic tools
 └── dstereo-cam_<version>+<platform>_<arch>.deb    # Debian package
 ```
 
@@ -94,7 +101,19 @@ The Python package and the ROS 2 wrapper depend on the library and headers insta
 | `dsc help` | Show help |
 | `dsc version` | Print the SDK version and build platform |
 | `dsc detect <target> [-b <bus...>]` | Scan I2C buses and addresses |
-| `dsc shell` | Enter interactive debugging mode, see 3.2 |
+| `dsc shell` | Lock a device configuration and enter interactive debugging, see 3.2 |
+
+**Device configuration** (used by `dsc shell`)
+
+| Option | Meaning |
+| --- | --- |
+| `-d, --device <model>` | Device model, required: `GS130W`, `GS130WI`, `A1` or `A1P` |
+| `-n, --native <W>x<H>` | Enable the native stream at this size |
+| `-r, --rectify <W>x<H>` | Enable the rectify stream at this size |
+| `-f, --fps <fps>` | Camera frame rate, default `30` |
+| `-o, --odr <odr>` | IMU output data rate in Hz, default `200` |
+
+At least one of `--native` and `--rectify` is required.
 
 **dsc version**
 
@@ -119,50 +138,35 @@ Examples:
 ```bash
 dsc detect camera
 dsc detect eeprom -b 4 6
+dsc detect imu -b 1 2
 ```
 
 Every command supports `--help`, for example `dsc detect --help`.
-
-The `dsc shell` command locks a device configuration for continuous debugging; see 3.2.
 
 ### 3.2 Interactive Debugging (dsc shell)
 
 `dsc shell` first locks a device configuration, then enters an interactive sub-shell where every command reuses that configuration:
 
 ```bash
-dsc shell -d GS130WI [-m rect] [-w 1088] [-h 1280] [-f 30] [-o 200]
+dsc shell -d GS130WI -r 1088x1280
+dsc shell -d GS130WI -n 1088x1280 -r 952x1120 -f 30 -o 200
 ```
 
-- `-d <model>`: device model, required: `GS130W`, `GS130WI`, `A1` or `A1P`
-- `-m <output mode>`: output mode, default `rect`
-  - `raw`: original image without distortion correction
-  - `resize`: center-cropped and scaled image, aspect ratio preserved
-  - `rect`: stereo-rectified image, undistorted and with epipolar-aligned left and right eyes
-- `-w <width>`: output width in pixels, default `1088`
-- `-h <height>`: output height in pixels, default `1280`
-- `-f <fps>`: camera frame rate, default `30`
-- `-o <rate>`: IMU sample rate in Hz, default `200`, `200` or `500`
+The options are the device configuration options listed in 3.1. Everything except `-d` and at least one stream option may be omitted.
 
-Everything except `-d` may be omitted.
-
-The output size is constrained by the output mode:
-
-- `raw` output mode: width and height must equal the sensor size `1088×1280`, otherwise initialization returns `DSC_PARAM_ERROR`
-- `resize` and `rect` output modes: the aspect ratio must divide exactly; common sizes are `1088×1280`, `544×640`, `272×320`, `136×160`, `68×80`
-
-Scaling capability differs per platform: RDK X5 uses VSE, RDK S100 / S600 use the PYM pyramid, down to 1/16 at most.
+See [1.2](#12-supported-models-and-platforms) for the camera models. Output sizes are subject to the SDK limits: PYM supports power-of-two reductions down to 1/16, the GDC handles the remaining resize and rotation, and width and height must be even.
 
 What it looks like once entered:
 
 ```console
-$ dsc shell -d GS130WI
+$ dsc shell -d GS130WI -r 1088x1280
 dsc-shell>> help
 commands:
   help                    show this help
   imu-info                print the detected IMU model and its details
   eeprom-info             print the EEPROM calibration model and its details
-  calib-export <dir>      export the calibration as Kalibr YAML into <dir>
-  run                     stream both channels, printing the newest data at 50 Hz
+  calib-export <dir>      export the calibration as Kalibr YAML into <dir>/<stream>/
+  run                     stream the enabled streams, printing the newest data at 50 Hz
   rec -c a:b -i c:d -o d  record index ranges until Ctrl-C, then write them out
   exit | quit             leave the shell
 dsc-shell>> exit
@@ -174,424 +178,330 @@ Each command under the shell has its source in `samples/`. These programs are bo
 
 Prints the detected IMU model and its parameters.
 
-The sub-command imu-info is implemented by `samples/dsc-imu-info.c`; see the source for details.
-
 **eeprom-info**
 
 Prints the calibration model in the EEPROM and its contents.
 
-The sub-command eeprom-info is implemented by `samples/dsc-eeprom-info.c`; see the source for details.
-
 **calib-export &lt;dir&gt;**
 
-Exports the calibration as Kalibr `camchain.yaml` and `imu.yaml` into the given directory.
-
-The sub-command calib-export is implemented by `samples/dsc-calib-export.c`; see the source for details.
+Exports the calibration as Kalibr `camchain.yaml` and `imu.yaml` into `<dir>/<stream>/` for every stream enabled in the shell. The native calibration is the EEPROM's real calibration; the rectify calibration reports virtual (parallel) extrinsics.
 
 **run**
 
-Streams continuously and prints the newest camera frame and IMU packet at 50 Hz until Ctrl-C.
-
-The sub-command run is implemented by `samples/dsc-run.c`; see the source for details.
+Streams every enabled stream and prints the newest camera frame and IMU packet at 50 Hz until Ctrl-C.
 
 **rec**
 
 Records data by index range and writes it out after Ctrl-C.
 
 ```console
-rec [-c <from:to>] [-i <from:to>] -o <dir> [--stitch]
+rec [-c <from:to>] [-i <from:to>] -o <dir>
 ```
 
 - `-c`: record the camera frames whose index is in `[from, to)`
 - `-i`: record the IMU packets whose index is in `[from, to)`
-- `-o`: output directory
-- `--stitch`: write one left-right stitched image per frame instead of one image per eye
+- `-o`: output directory, created when missing
 
-The sub-command rec is implemented by `samples/dsc-rec.c`; see the source for details.
+Indices are 0-based and count what the stream produced since it started, so every run numbers its own data from 0. A range is buffered in memory and written when the run ends, so the disk cannot make the capture drop data; the camera range is capped to what fits in RAM.
+
+Records every stream enabled in `dsc shell`, so the output follows the same split:
+
+```text
+<dir>/<stream>/000100_L.nv12, 000100_R.nv12
+<dir>/imu.csv                                 index,timestamp_ns,acc_xyz,gyro_xyz,temp,is_fsync
+```
+
+The number in a file name is the frame's index in the range, so `-c 100:110` writes `000100` through `000109`. `timestamp_ns` is the sample time in nanoseconds on the camera clock, and `is_fsync` is 1 when the packet carries an IMU FSYNC anchor.
 
 **help / exit**
 
 Show the command list and leave the shell.
 
-The sub-commands help and exit are implemented by `samples/dsc`; see the source for details.
-
 ## 4 API Reference
 
 ### 4.1 Header Files and Linking
 
-`dstereo_cam.h` defines the entire SDK API and must be included before use. `dstereo_cam_define.h` provides convenience predefined macros for device initialization (model presets) and is included when needed:
+Include both headers and link against `libdstereocam`:
 
 ```c
 #include "dstereo_cam.h"
 #include "dstereo_cam_define.h"
 ```
 
-Link against `libdstereocam`:
-
 ```bash
-gcc main.c -ldstereocam
+gcc example.c -ldstereocam -o example
 ```
 
-### 4.2 Creation and Initialization
+`dstereo_cam.h` declares the API; `dstereo_cam_define.h` provides the camera presets and the `DSC_CONFIG` macro. The installed headers are under `/usr/include`, and the library is in the default linker path.
 
-**dsc_create**
+### 4.2 Error Codes and Lifecycle
 
-```c
-dsc_device_t *dsc_create();
-```
+Errors are returned as `dsc_err_t`:
 
-Creates a device handle. No device resource is occupied yet; release the handle with `dsc_destroy()`.
+| Value | Meaning |
+| --- | --- |
+| `DSC_OK` | Success |
+| `DSC_PARAM_ERROR` | Invalid argument or state |
+| `DSC_UNSUPPORTED` | Unsupported stream, layout or operation |
+| `DSC_NOT_FOUND` | Device, EEPROM, IMU or calibration not found |
+| `DSC_HW_ERROR` | Hardware or I/O error |
+| `DSC_TIMEOUT` | Operation timed out |
+| `DSC_THREAD_CLOSED` | Background capture thread stopped |
 
-**dsc_init**
-
-```c
-dsc_err_t dsc_init(dsc_device_t *dev, const dsc_config_t *cfg);
-```
-
-Initializes the device: probes the EEPROM and IMU along the candidate buses in order, reads the calibration, configures the camera and IMU, and sets up the capture pipeline. Streaming stays off after initialization.
-
-- `dev`: handle returned by `dsc_create()`
-- `cfg`: fully initialized configuration; field descriptions are in 4.3, or generate it directly from a model preset with the `DSC_CONFIG` macro
-
-Return values:
-
-- `DSC_OK`: success
-- `DSC_PARAM_ERROR`: an argument, a configuration field, or the call order is invalid
-- `DSC_UNSUPPORTED`: this hardware configuration is not supported
-- `DSC_NOT_FOUND`: the stereo camera was not detected
-- `DSC_HW_ERROR`: device communication or pipeline setup failed
-
-**dsc_deinit / dsc_destroy**
-
-`dsc_deinit()` releases the device resources, stopping the stream first if it is still running. The handle stays valid afterwards and can be initialized again. `dsc_destroy()` releases the handle itself; call `dsc_deinit()` or at least `dsc_stop()` first.
-
-**Example**
+The normal lifecycle is `create -> init -> start -> stop -> deinit -> destroy`:
 
 ```c
-dsc_config_t cfg = DSC_CONFIG("GS130WI", DSC_CAMERA_MODE_RECT, 544, 448, 30, 200);
-
 dsc_device_t *dev = dsc_create();
-if (dsc_init(dev, &cfg) != DSC_OK) {
-    dsc_destroy(dev);
-    return -1;
+dsc_err_t err = dsc_init(dev, &config);
+if (err == DSC_OK) {
+    err = dsc_start(dev);
+    /* read frames and IMU here */
+    dsc_stop(dev);
+    dsc_deinit(dev);
 }
-
-/* ... capture ... */
-
-dsc_deinit(dev);
 dsc_destroy(dev);
 ```
 
-`DSC_CONFIG(model, output mode, width, height, fps, IMU sample rate)` takes the preset for the given model and the current build platform, so the fields need not be filled in by hand.
+- `dsc_init()` probes the EEPROM and IMU along the configured buses, loads the calibration, and configures the camera and IMU; streaming stays off. An EEPROM calibration is required for initialization; IMU probing is optional.
+- `dsc_start()` starts capture. When an IMU was detected, it first waits for the IMU FSYNC handshake; without an IMU it starts immediately. A repeated call returns `DSC_PARAM_ERROR`.
+- `dsc_stop()` stops capture and waits for the background threads to exit. It is a no-op when not running, and `dsc_start()` may be called again afterwards.
+- `dsc_deinit()` releases all device resources and calls `dsc_stop()` first if needed. The handle remains valid and can be initialized again.
+- `dsc_destroy()` releases the handle. Call `dsc_stop()` or `dsc_deinit()` first; destroying a running handle is undefined behavior.
 
 ### 4.3 Configuration
 
-`dsc_config_t` is the complete configuration passed to `dsc_init()` and consists of five parts:
+`dsc_config_t` has five parts:
 
-| Field | Description |
+| Field | Contents |
 | --- | --- |
-| `camera_config` | Camera and platform pipeline parameters |
-| `imu_config` | IMU discovery and sampling parameters |
-| `eeprom_config` | Calibration EEPROM discovery parameters |
-| `camera_fifo` | Camera frame FIFO |
-| `imu_fifo` | IMU packet FIFO |
+| `camera_config` | Camera buses and addresses, sensor size and timing, tuning file, frame rate, both stream settings and layouts, FSYNC camera |
+| `imu_config` | IMU buses and address, ODR, accel/gyro full-scale ranges, filter bandwidth |
+| `eeprom_config` | EEPROM buses and address, optional raw `.bin` image file |
+| `camera_fifo` | Camera frame queue depth and full-queue policy |
+| `imu_fifo` | IMU packet queue depth and full-queue policy |
 
-The structure is not filled with defaults automatically; unassigned fields keep their zero values. Normally start from a `DSC_CONFIG` preset and change only the fields that need to differ.
+**Camera configuration** (`dsc_camera_config_t`)
 
-**Preset macros**
+- `bus[]` / `bus_num`: the I2C buses to try for the camera; the first `bus_num` entries are used (maximum 32).
+- `left_addr`, `right_addr`: I2C addresses of the two cameras.
+- `bus_mipi_rx[]`, `bus_reset_gpio[]`: maps indexed like `bus[]`; `0xFF` / `-1` means unconfigured.
+- `sensor_width`, `sensor_height`, `line_length`, `frame_length`: sensor timing.
+- `tuning_file`: ISP effect library name or path. `NULL` means "do not load" (mapped to `disable` by the camera backend); the platform presets select the library for S100/S600 and `NULL` for X5.
+- `fps`: output frame rate.
+- `native_vflow_enable`, `native_output_width`, `native_output_height`, `native_stereo_layout`: native stream settings.
+- `rectify_vflow_enable`, `rectify_output_width`, `rectify_output_height`, `rectify_stereo_layout`: rectify stream settings.
+- `fsync_camera`: which eye's LPWM carries the IMU FSYNC signal.
 
-There are many configuration items, and filling them in one by one is tedious and error-prone. To avoid looking up every field, `dstereo_cam_define.h` predefines one configuration per platform × model, so a single line yields a usable configuration:
+**IMU configuration** (`dsc_imu_config_t`)
 
-- `DSC_CONFIG(model, output mode, width, height, fps, IMU sample rate)`: selects the preset for the current build platform
+- `bus[]` / `bus_num`: the I2C buses to try; `bus_num = 0` disables IMU probing.
+- `addr`: IMU I2C address.
+- `odr_hz`: output data rate in Hz (for example 200 or 500).
+- `accel_fsr_g`, `gyro_fsr_dps`: accelerometer and gyroscope full-scale ranges.
+- `bw_sel`: shared UI-filter bandwidth selector; see `dsc_get_imu_info()`.
 
-To customize, start from a preset macro to get a working baseline and then change individual fields:
+**EEPROM configuration** (`dsc_eeprom_config_t`)
+
+- `bus[]` / `bus_num`: the I2C buses to try; `bus_num = 0` disables probing.
+- `addr`: EEPROM I2C address (normally `0x50`).
+- `from_file`: optional raw `.bin` EEPROM image; a byte at file offset N is the EEPROM byte at address N. `NULL` or `""` reads the I2C EEPROM.
+
+**FIFO configuration** (`dsc_fifo_config_t`)
+
+- `depth`: number of items kept.
+- `mode`: `DSC_FIFO_DROP_OLD` discards the oldest item when full; `DSC_FIFO_DROP_NEW` rejects the new item.
+
+**Presets**
+
+`DSC_CONFIG(device, fps, odr)` expands the preset for the platform the library was built for (`dsc_platform()`) and the given device model. A preset fills all fields; modify the returned `dsc_config_t` to change sizes, layouts or any other setting:
 
 ```c
-dsc_config_t cfg = DSC_CONFIG("GS130WI", DSC_CAMERA_MODE_RECT, 544, 448, 30, 200);
-
-cfg.camera_config.fps = 25;   /* camera frame rate */
-cfg.camera_fifo.depth = 8;    /* camera frame FIFO depth */
+dsc_config_t cfg = DSC_CONFIG("A1P", 30, 200);
+cfg.camera_config.native_output_width = 544;
+cfg.camera_config.native_output_height = 448;
+cfg.camera_config.rectify_output_width = 544;
+cfg.camera_config.rectify_output_height = 448;
+cfg.camera_config.rectify_stereo_layout = DSC_STEREO_LAYOUT_NONE;
 ```
 
-The preset values for each platform and model (buses, addresses, timing, and so on) are in `dstereo_cam_define.h`.
-
-**camera_config**
-
-- `bus` / `bus_num`: candidate I2C buses, probed one by one in array order
-- `left_addr` / `right_addr`: I2C addresses of the left and right eyes
-- `sensor_width` / `sensor_height`: native sensor resolution
-- `fps`: camera frame rate
-- `line_length` / `frame_length`: sensor timing parameters
-- `tuning_file`: path of the ISP tuning file; `NULL` disables loading
-- `output_width` / `output_height`: output resolution; in `raw` output mode it must equal the native sensor resolution
-- `mode`: output mode, see `-m` in 3.2
-- `stereo_layout`: how the two eyes are output; `DSC_STEREO_LAYOUT_NONE` outputs them separately, any other value outputs one stitched frame
-- `bus_mipi_rx` / `bus_reset_gpio`: map from I2C bus to MIPI RX and reset GPIO
-- `fsync_camera`: which eye the IMU FSYNC is wired to
-
-**imu_config**
-
-- `bus` / `bus_num`: candidate buses; `bus_num` of 0 disables IMU probing
-- `addr`: IMU I2C address
-- `odr_hz`: sample rate
-- `accel_fsr_g` / `gyro_fsr_dps`: accelerometer and gyroscope full-scale ranges
-- `bw_sel`: shared UI-filter bandwidth selector for both sensors; values are documented by `dsc_get_imu_info()`.
-
-**eeprom_config**
-
-- `bus` / `bus_num`: candidate buses; `bus_num` of 0 disables EEPROM probing
-- `addr`: EEPROM I2C address
-
-**camera_fifo / imu_fifo**
-
-- `depth`: FIFO depth, at least 2
-- `mode`: policy when the FIFO is full; `DSC_FIFO_DROP_NEW` drops the new item, `DSC_FIFO_DROP_OLD` drops the oldest item
-
-### 4.4 Starting and Stopping the Stream
-
-**dsc_start**
+### 4.4 Starting and Stopping the Streams
 
 ```c
 dsc_err_t dsc_start(dsc_device_t *dev);
+void      dsc_stop(dsc_device_t *dev);
 ```
 
-Starts capture. When an IMU is detected, the camera waits for the IMU FSYNC handshake before producing images; without an IMU it starts immediately. A repeated call returns `DSC_PARAM_ERROR`.
+`dsc_start()` starts both enabled streams and IMU capture. `dsc_stop()` stops them and joins the background threads. Both streams and the IMU are started and stopped together.
 
-- `dev`: initialized handle
+### 4.5 Reading Images
 
-Return values:
-
-- `DSC_OK`: the capture threads were started
-- `DSC_PARAM_ERROR`: the handle is NULL, not initialized, or already running
-- `DSC_HW_ERROR`: the IMU or camera pipeline failed to start
-
-**dsc_stop**
+Frames are delivered as NV12 images:
 
 ```c
-void dsc_stop(dsc_device_t *dev);
+typedef struct dsc_image_nv12_s{
+    uint8_t *data;        /* Y plane followed by interleaved UV; release with free() */
+    uint32_t width, height;
+    uint64_t timestamp_ns;
+}dsc_image_nv12_t;
 ```
 
-Stops capture and waits for the background threads to exit. Calling it while not streaming has no effect; `dsc_start()` may be called again afterwards.
+Choose the getter that matches the stream's stereo layout:
 
-### 4.5 Getting Image Data
-
-**dsc_available_camera**
+| Function | Layout | Result |
+| --- | --- | --- |
+| `dsc_get_frame_nv12(dev, vflow_type, &left, &right)` | any | Separate left and right images |
+| `dsc_get_stereo_frame_nv12(dev, vflow_type, &image)` | not `DSC_STEREO_LAYOUT_NONE` | One stitched image |
 
 ```c
-size_t dsc_available_camera(dsc_device_t *dev);
+size_t dsc_available_frames(dsc_device_t *dev, dsc_vflow_type_t vflow_type);
+size_t dsc_available_stereo_frames(dsc_device_t *dev, dsc_vflow_type_t vflow_type);
+
+dsc_err_t dsc_get_frame_nv12(
+    dsc_device_t *dev, dsc_vflow_type_t vflow_type,
+    dsc_image_nv12_t *image_left, dsc_image_nv12_t *image_right);
+dsc_err_t dsc_get_stereo_frame_nv12(
+    dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t *image);
 ```
 
-Queries the number of image pairs currently available.
+- `vflow_type` is `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`.
+- Both getters are non-blocking. Query the matching `dsc_available_*` function first; a zero count means no frame is currently queued. When the queue is empty, the getter returns `DSC_TIMEOUT`; a disabled stream returns `DSC_PARAM_ERROR`.
+- On success, every returned `data` pointer is owned by the caller and must be released with `free()`.
+- `timestamp_ns` is the capture timestamp on the camera clock.
+- `dsc_get_stereo_frame_nv12()` requires a stitch layout other than `DSC_STEREO_LAYOUT_NONE`; otherwise it returns `DSC_PARAM_ERROR`.
+- Layouts: `NONE`, `LEFT_RIGHT`, `RIGHT_LEFT`, `TOP_BOTTOM`, `BOTTOM_TOP`. Horizontal layouts double the width and keep the height; vertical layouts double the height and keep the width.
 
-**dsc_get_nv12_frame**
+### 4.6 Reading IMU Data
 
 ```c
-dsc_err_t dsc_get_nv12_frame(dsc_device_t *dev,
-                             dsc_image_nv12_t *image_left,
-                             dsc_image_nv12_t *image_right);
+typedef struct dsc_imu_packet_s{
+    float accel[3];       /* m/s^2 */
+    float gyro[3];        /* rad/s */
+    float temp;           /* degrees Celsius */
+    bool  is_fsync;       /* true when this sample carries an IMU FSYNC anchor */
+    uint64_t timestamp_ns;
+}dsc_imu_packet_t;
 ```
 
-Fetches one pair of left and right images, non-blocking. The returned `data` is owned by the caller and must be released with `free()`.
-
-Fields of `dsc_image_nv12_t`:
-
-- `data`: NV12 data, the Y plane followed by interleaved UV
-- `width` / `height`: image dimensions in pixels
-- `timestamp_ns`: capture timestamp in nanoseconds on the camera clock
-
-Return values:
-
-- `DSC_OK`: a synchronized image pair was returned
-- `DSC_PARAM_ERROR`: an argument is NULL, or the camera FIFO is unavailable
-- `DSC_UNSUPPORTED`: a stitched output is configured (`stereo_layout` is not `DSC_STEREO_LAYOUT_NONE`)
-- `DSC_TIMEOUT`: the FIFO is currently empty
-- `DSC_THREAD_CLOSED`: capture is not running
-- `DSC_HW_ERROR`: a capture thread exited after a hardware failure
-
-**dsc_get_stereo_nv12_frame**
-
 ```c
-dsc_err_t dsc_get_stereo_nv12_frame(dsc_device_t *dev,
-                                    dsc_image_nv12_t *image);
-```
-
-Fetches one stitched left-right image; the layout is fixed by `stereo_layout` at `dsc_init()` time: horizontal layouts double the width, vertical layouts double the height. Also non-blocking, and `data` must be released with `free()`.
-
-The return values are the same as `dsc_get_nv12_frame`, except that it returns `DSC_UNSUPPORTED` when the layout is `DSC_STEREO_LAYOUT_NONE`.
-
-Which of the two to use depends on `stereo_layout` at initialization: use `dsc_get_nv12_frame` to process the two eyes separately, or `dsc_get_stereo_nv12_frame` when a stitched output is configured and one whole image is wanted per call.
-
-**Typical usage**
-
-```c
-for (;;) {
-    if (dsc_available_camera(dev) > 0) {
-        dsc_image_nv12_t left, right;
-        if (dsc_get_nv12_frame(dev, &left, &right) == DSC_OK) {
-            /* process left.data / right.data, NV12 format */
-            free(left.data);
-            free(right.data);
-        }
-    }
-}
-```
-
-### 4.6 Getting IMU Data
-
-**dsc_available_imu**
-
-```c
-size_t dsc_available_imu(dsc_device_t *dev);
-```
-
-Queries the number of IMU packets currently available.
-
-**dsc_get_imu_packet**
-
-```c
+size_t    dsc_available_imu(dsc_device_t *dev);
 dsc_err_t dsc_get_imu_packet(dsc_device_t *dev, dsc_imu_packet_t *out);
-```
-
-Fetches one IMU packet, non-blocking.
-
-Fields of `dsc_imu_packet_t`:
-
-- `accel[3]`: acceleration in m/s²
-- `gyro[3]`: angular velocity in rad/s
-- `temp`: temperature in degrees Celsius
-- `is_fsync`: whether this packet carries an FSYNC anchor
-- `timestamp_ns`: timestamp in nanoseconds on the camera clock
-
-Return values:
-
-- `DSC_OK`: one packet was returned
-- `DSC_PARAM_ERROR`: an argument is NULL, or the device has no IMU
-- `DSC_TIMEOUT`: the FIFO is currently empty
-- `DSC_THREAD_CLOSED`: capture is not running
-- `DSC_HW_ERROR`: the IMU thread exited after a hardware failure
-
-Models without an IMU (such as `GS130W`) never return packets and always yield `DSC_TIMEOUT`.
-
-**dsc_get_imu_name / dsc_get_imu_info**
-
-```c
 const char *dsc_get_imu_name(dsc_device_t *dev);
 const char *dsc_get_imu_info(dsc_device_t *dev);
 ```
 
-Return the detected IMU model name and detailed information (full-scale ranges, filter settings, and so on). The returned strings are static: do not modify or free them; `NULL` is returned when no IMU was detected.
+- `dsc_available_imu()` returns the current queue depth; 0 means no IMU is present or no data is queued.
+- `dsc_get_imu_packet()` is non-blocking; it returns `DSC_TIMEOUT` when the queue is empty and `DSC_PARAM_ERROR` when no IMU is available.
+- `timestamp_ns` is on the camera clock and has the known IMU filter delay removed.
+- `dsc_get_imu_name()` and `dsc_get_imu_info()` return static strings, or `NULL` when no IMU was detected.
 
-**Typical usage**
+### 4.7 Calibration and Extrinsics
 
 ```c
-for (;;) {
-    if (dsc_available_imu(dev) > 0) {
-        dsc_imu_packet_t packet;
-        if (dsc_get_imu_packet(dev, &packet) == DSC_OK) {
-            /* use packet.accel / packet.gyro / packet.timestamp_ns */
-        }
-    }
-}
+typedef enum dsc_dist_model_e{
+    DSC_DIST_PINHOLE, /* [k1,k2,p1,p2,k3,k4,k5,k6] */
+    DSC_DIST_FISHEYE, /* [k1,k2,k3,k4,0,0,0,0] */
+}dsc_dist_model_t;
+
+typedef struct dsc_camera_intrinsics_s{
+    double fx, fy, cx, cy;
+    double K[9], dist_coeffs[8];
+    dsc_dist_model_t dist_model;
+}dsc_camera_intrinsics_t;
+
+typedef struct dsc_calibration_s{
+    dsc_imu_intrinsics_t imu;
+    dsc_camera_intrinsics_t camera_right;
+    dsc_camera_intrinsics_t camera_left;
+    double camera_right_R[9], camera_right_T[3];
+    double camera_left_R[9], camera_left_T[3];
+    double imu_R[9], imu_T[3];
+    int camera_install_angle;
+}dsc_calibration_t;
 ```
 
-### 4.7 Getting Calibration Data
-
-The calibration is read from the EEPROM at `dsc_init()` and can be queried at any time afterwards, whether capture is running or not. `DSC_NOT_FOUND` is returned when no EEPROM was detected.
-
-**Camera intrinsics**
+All matrices are row-major. Extrinsics are absolute sensor-to-reference transforms: `p_reference = R * p_sensor + T`. The EEPROM selects the initial reference frame. Rectification keeps that reference but replaces the camera poses with virtual parallel-stereo poses; use the calibration of the stream (`NATIVE` or `RECTIFY`) that matches the images you consume.
 
 ```c
-dsc_err_t dsc_get_camera_intrinsics(dsc_device_t *dev,
-                                    dsc_camera_index_t cam_idx,
-                                    dsc_camera_intrinsics_t *intrinsics);
-```
-
-- `cam_idx`: `DSC_CAMERA_RIGHT_IDX` or `DSC_CAMERA_LEFT_IDX`
-- `fx`, `fy`, `cx`, `cy`: focal lengths and principal point in pixels
-- `K[9]`: row-major 3×3 intrinsic matrix
-- `dist_coeffs[8]`: distortion coefficients
-- `dist_model`: distortion model; `DSC_DIST_PINHOLE` is the OpenCV radtan order, `DSC_DIST_FISHEYE` is the equidistant model
-
-The returned intrinsics depend on the output mode:
-
-- `raw`: native sensor intrinsics
-- `resize`: intrinsics rescaled to the output resolution after cropping and scaling; the distortion coefficients are unchanged (the image is still distorted)
-- `rect`: virtual intrinsics after rectification, an ideal pinhole with `fx = fy`, `cx = w/2`, `cy = h/2`, and zero distortion
-
-**IMU intrinsics**
-
-```c
-dsc_err_t dsc_get_imu_intrinsics(dsc_device_t *dev,
-                                 dsc_imu_intrinsics_t *intrinsics);
-```
-
-Contains the cross-axis coupling matrices, per-axis scale factors, biases, noise densities, and random walks.
-
-**Relative poses**
-
-```c
-dsc_err_t dsc_get_relative_R(dsc_device_t *dev,
-                             dsc_reference_frame_t from_frame,
-                             dsc_reference_frame_t to_frame,
-                             double *R);
-dsc_err_t dsc_get_relative_T(dsc_device_t *dev,
-                             dsc_reference_frame_t from_frame,
-                             dsc_reference_frame_t to_frame,
-                             double *T);
-```
-
-The two functions are used together and satisfy `p_to = R * p_from + T`. `from_frame` and `to_frame` take `DSC_REF_CAMERA_LEFT`, `DSC_REF_CAMERA_RIGHT`, or `DSC_REF_IMU`.
-
-**Complete calibration**
-
-```c
-dsc_err_t dsc_get_calibration(dsc_device_t *dev, dsc_calibration_t *calibration);
-```
-
-Returns the whole calibration at once: IMU intrinsics, left and right camera intrinsics, the poses of the left and right cameras and of the IMU, and the installation angle.
-
-**Converting the reference frame**
-
-```c
-dsc_err_t dsc_convert_calibration(dsc_device_t *dev,
-                                  dsc_reference_frame_t ref_frame,
-                                  const double ref_R[9],
-                                  const double ref_T[3]);
-```
-
-Sets the pose of the device named by `ref_frame` to `(ref_R, ref_T)` and applies the same rigid transform to every other device pose, so all relative poses stay unchanged.
-
-Only the in-memory calibration is changed; the stereo rectification is not recomputed. A later `dsc_init()` reloads the calibration from the EEPROM and overwrites this change.
-
-**EEPROM information**
-
-```c
+dsc_err_t dsc_get_camera_intrinsics(
+    dsc_device_t *dev, dsc_vflow_type_t vflow_type,
+    dsc_camera_index_t cam_idx, dsc_camera_intrinsics_t *intrinsics);
+dsc_err_t dsc_get_imu_intrinsics(
+    dsc_device_t *dev, dsc_imu_intrinsics_t *intrinsics);
+dsc_err_t dsc_get_calibration(
+    dsc_device_t *dev, dsc_vflow_type_t vflow_type,
+    dsc_calibration_t *calibration);
+dsc_err_t dsc_get_relative_R(
+    dsc_device_t *dev, dsc_vflow_type_t vflow_type,
+    dsc_reference_frame_t from_frame, dsc_reference_frame_t to_frame, double *R);
+dsc_err_t dsc_get_relative_T(
+    dsc_device_t *dev, dsc_vflow_type_t vflow_type,
+    dsc_reference_frame_t from_frame, dsc_reference_frame_t to_frame, double *T);
+dsc_err_t dsc_convert_calibration(
+    dsc_device_t *dev, dsc_vflow_type_t vflow_type,
+    dsc_reference_frame_t ref_frame, const double ref_R[9], const double ref_T[3]);
 const char *dsc_get_eeprom_name(dsc_device_t *dev);
 const char *dsc_get_eeprom_info(dsc_device_t *dev);
 ```
 
-Return the model name and detailed information of the calibration EEPROM (calibration vendor, format version, device type, distortion model, and so on). The returned strings are static: do not modify or free them; `NULL` is returned when no EEPROM was detected.
+- Calibration queries are valid after `dsc_init()`, whether capture is running or idle.
+- `cam_idx` is `DSC_CAMERA_LEFT_IDX` or `DSC_CAMERA_RIGHT_IDX`.
+- `dsc_get_relative_R()` / `dsc_get_relative_T()` return `p_to = R * p_from + T`; frames are `DSC_REF_CAMERA_RIGHT`, `DSC_REF_CAMERA_LEFT` and `DSC_REF_IMU`.
+- `dsc_convert_calibration()` sets one device pose to `(ref_R, ref_T)` and applies the same rigid transform to the other poses of that stream, preserving relative poses. It affects later calibration and extrinsic queries for that stream only; the other stream, output images and rectification maps are unchanged. Reinitialization discards the conversion.
+- `dsc_get_eeprom_name()` / `dsc_get_eeprom_info()` return static strings, or `NULL` when no supported EEPROM was detected.
+- `camera_install_angle` is the installation rotation in degrees (multiple of 90).
 
-### 4.8 Getting Version and Platform Information
-
-**dsc_version**
-
-```c
-const char *dsc_version(void);
-```
-
-Returns the SDK version, in `major.minor.patch` form.
-
-**dsc_platform**
+### 4.8 Version and Platform Information
 
 ```c
-const char *dsc_platform(void);
+const char *dsc_version(void);   /* e.g. "0.2.0"; static, do not free */
+const char *dsc_platform(void);  /* e.g. "RDKX5", "RDKS100", "RDKS600" */
 ```
 
-Returns the platform name selected at build time, for example `RDKX5`, which is the platform directory name.
-
-Both functions return static strings; do not modify or free them.
+### 4.9 Complete Example
 
 ```c
-printf("dsc %s on %s\n", dsc_version(), dsc_platform());
+#include "dstereo_cam.h"
+#include "dstereo_cam_define.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void)
+{
+    dsc_config_t cfg = DSC_CONFIG("A1P", 30, 200);
+    cfg.camera_config.native_output_width = 544;
+    cfg.camera_config.native_output_height = 448;
+    cfg.camera_config.rectify_vflow_enable = false;
+
+    dsc_device_t *dev = dsc_create();
+    if (dsc_init(dev, &cfg) != DSC_OK) {
+        fprintf(stderr, "init failed\n");
+        dsc_destroy(dev);
+        return 1;
+    }
+    if (dsc_start(dev) != DSC_OK) {
+        fprintf(stderr, "start failed\n");
+        dsc_deinit(dev);
+        dsc_destroy(dev);
+        return 1;
+    }
+
+    while (dsc_available_frames(dev, DSC_VFLOW_TYPE_NATIVE) == 0) {
+        /* wait for a frame pair */
+    }
+    dsc_image_nv12_t left, right;
+    if (dsc_get_frame_nv12(dev, DSC_VFLOW_TYPE_NATIVE, &left, &right) == DSC_OK) {
+        printf("left %ux%u ts=%llu; right %ux%u ts=%llu\n",
+               left.width, left.height, (unsigned long long)left.timestamp_ns,
+               right.width, right.height, (unsigned long long)right.timestamp_ns);
+        free(left.data);
+        free(right.data);
+    }
+
+    dsc_stop(dev);
+    dsc_deinit(dev);
+    dsc_destroy(dev);
+    return 0;
+}
 ```
+
+More complete programs are provided in [samples/](samples/), including the `dsc` front end, frame recording and calibration export.

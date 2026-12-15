@@ -71,7 +71,7 @@ sudo dpkg -i out/dstereo-cam_<版本>+<平台>_<架构>.deb
 wheel 在板端用已有工具链构建。
 
 ```bash
-cd python && bash build-wheel.sh
+cd python && ./build-wheel.sh
 python3 -m pip install dist/dstereo_cam-*.whl
 ```
 
