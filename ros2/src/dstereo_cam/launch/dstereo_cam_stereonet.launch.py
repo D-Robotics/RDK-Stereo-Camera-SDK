@@ -21,15 +21,14 @@ Rectified frames go straight into StereoNet.  Its own rectification is left as a
 pass-through because the camera already produced undistorted images: the rectify
 stream's camera_info reports a plain pinhole model with zero distortion.
 
-Three TROS package layouts are recognised:
-  X5:   .bin models under hobot_stereonet/config, stereonet_model_no_web.launch.py
-  S100: .hbm models under hobot_stereonet/model, stereonet_model.launch.py with
-        calib_method/camera-info parameters
-  S600: the packaged 2.4.6 uses an older stereonet_model.launch.py without
-        calib_method (need_rectify/camera_cx parameters) and models under
-        model/s600 or config.  A source build of hobot_stereonet for S600 installs
-        S600_*.hbm under model/ and uses the same calib_method parameter set as
-        S100, which this file also handles.
+Two TROS package layouts are supported:
+  X5:  .bin models under hobot_stereonet/config and stereonet_model_no_web.launch.py
+  new: .hbm models under hobot_stereonet/model and stereonet_model.launch.py with
+       calib_method/camera-info parameters (RDK S100, and a source build of
+       hobot_stereonet for RDK S600)
+
+The packaged S600 hobot_stereonet 2.4.6 uses an older parameter set and cannot run
+the S600 StereoNet model; it is rejected with a build hint.
 """
 
 import os
@@ -53,8 +52,7 @@ MODEL_INFO_TOOLS = ("/usr/sbin/hrt_model_exec", "/usr/hobot/bin/hrt_model_exec")
 
 DEFAULT_MODELS = {
     "x5": "DStereoV2.4_int8_544_448.bin",
-    "s100": "dstereo_s100_320_640_352_v2.4.hbm",
-    "s600": "S600_DStereoV2.4_352x640.hbm",
+    "new": "dstereo_s100_320_640_352_v2.4.hbm",
 }
 
 
@@ -63,30 +61,34 @@ def _stereonet_share():
 
 
 def _layout():
-    """Return the TROS package layout: x5, s100 or s600."""
+    """Return the hobot_stereonet layout: legacy X5, or the new parameter set."""
     share = _stereonet_share()
+    if os.path.isdir(os.path.join(share, "config")):
+        if os.path.isfile(os.path.join(share, "launch", "stereonet_model_no_web.launch.py")):
+            return "x5"
+        raise RuntimeError(
+            "hobot_stereonet is the old 2.4.6 package without S600 support; build "
+            "hobot_stereonet from source with -DPLATFORM_S600=ON and source that "
+            "workspace (see README)"
+        )
     launch_file = os.path.join(share, "launch", "stereonet_model.launch.py")
-    text = ""
     try:
         with open(launch_file, encoding="utf-8", errors="ignore") as f:
             text = f.read()
     except OSError:
-        pass
-    if os.path.isfile(launch_file) and "calib_method" not in text:
-        return "s600"
-    if os.path.isdir(os.path.join(share, "config")):
-        return "x5"
-    return "s100"
+        text = ""
+    if "calib_method" not in text:
+        raise RuntimeError(
+            "hobot_stereonet is too old for this camera; build it from source and "
+            "source that workspace (see README)"
+        )
+    return "new"
 
 
 def _model_dir():
-    share = _stereonet_share()
-    if _layout() == "s600":
-        s600_dir = os.path.join(share, "model", "s600")
-        if os.path.isdir(s600_dir):
-            return s600_dir
-        return os.path.join(share, "config")
-    return os.path.join(share, "config" if _layout() == "x5" else "model")
+    return os.path.join(
+        _stereonet_share(), "config" if _layout() == "x5" else "model"
+    )
 
 
 def _model_path(value):
@@ -103,19 +105,11 @@ def _model_path(value):
 def _default_model():
     """Pick the default model for the detected platform."""
     layout = _layout()
-    share = _stereonet_share()
-    if layout == "s600":
-        model_dir = os.path.join(share, "model", "s600")
-        if not os.path.isdir(model_dir):
-            model_dir = os.path.join(share, "config")
-    else:
-        model_dir = os.path.join(share, "config" if layout == "x5" else "model")
     try:
-        names = os.listdir(model_dir)
+        names = os.listdir(_model_dir())
     except OSError:
         names = []
-    # A source-built S600 package installs the S600 models under model/ and
-    # uses the newer launch parameter set.
+    # A source-built S600 package installs S600 models under model/.
     if any(n.startswith("S600_DStereoV2.4_") and n.endswith(".hbm") for n in names):
         return "S600_DStereoV2.4_352x640.hbm"
     return DEFAULT_MODELS[layout]
@@ -176,61 +170,6 @@ def _stereonet(context):
     )
 
     share = _stereonet_share()
-    if layout == "s600":
-        stereonet = IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(share, "launch", "stereonet_model.launch.py")),
-            launch_arguments={
-                "stereonet_model_file_path": model,
-                # Already rectified and stitched top/bottom by the camera.
-                "stereo_image_topic": "/camera/rectify/combined",
-                "camera_info_topic": "/camera/rectify/right/camera_info",
-                "need_rectify": "False",
-                "stereo_combine_mode": "1",
-                "load_rectify_param": "False",
-                "resize_before_rectify": "False",
-                "use_local_image": "False",
-                "use_usb_camera": "False",
-                "save_image": "False",
-                "save_image_all": "False",
-                "postprocess": "v2",
-            }.items(),
-        )
-        # S600 has no codec_web_visual.launch.py; start the same codec and
-        # websocket nodes directly.
-        view = IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(
-                    get_package_share_directory("hobot_codec"),
-                    "launch",
-                    "hobot_codec_encode.launch.py",
-                )
-            ),
-            launch_arguments={
-                "codec_in_mode": "ros",
-                "codec_out_mode": "ros",
-                "codec_sub_topic": "/StereoNetNode/stereonet_visual",
-                "codec_in_format": "bgr8",
-                "codec_pub_topic": "/image_jpeg",
-                "codec_out_format": "jpeg",
-                "log_level": "warn",
-            }.items(),
-        )
-        web = IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(
-                    get_package_share_directory("websocket"),
-                    "launch",
-                    "websocket.launch.py",
-                )
-            ),
-            launch_arguments={
-                "websocket_image_topic": "/image_jpeg",
-                "websocket_only_show_image": "true",
-            }.items(),
-        )
-        return [camera, stereonet, view, web]
-
     launch_file = "stereonet_model_no_web.launch.py" if layout == "x5" \
         else "stereonet_model.launch.py"
     stereonet_args = {
