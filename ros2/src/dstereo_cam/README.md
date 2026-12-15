@@ -134,7 +134,7 @@ Either way the node also publishes:
 | `frame_id` | `camera_link` | Frame of the left eye and of the combined frame |
 | `right_frame_id` | `camera_right_link` | Frame of the right eye |
 | `imu_frame_id` | `imu_link` | Frame the IMU samples are stamped with |
-| `tuning_file` | empty | ISP effect library; **empty keeps the platform preset** (`lib_sc132gs_linear.so` on S100), `disable` loads **no tuning**, any other value loads that library (resolved by name under `/usr/hobot/lib/sensor/`, no full path needed) |
+| `tuning_file` | empty | ISP effect library; **empty keeps the platform preset** (`lib_sc132gs_linear.so` on S100 and S600), `disable` loads **no tuning**, any other value loads that library (resolved by name under `/usr/hobot/lib/sensor/`, no full path needed) |
 
 `output_width`, `output_height`, `fps` and `odr` must be positive integers, and `timer_period_ms` must be positive. `camera_mode` and `stitch` must be one of the values listed above; otherwise the node fails at startup.
 
@@ -201,11 +201,30 @@ This includes the base launch (with `stitch` pinned to `top_bottom`, because `ho
 http://<board-ip>:8000
 ```
 
-It requires `hobot_stereonet` (TROS) to be installed. Its own parameters are:
+It requires `hobot_stereonet` (TROS) to be installed. Its parameters are:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `stereonet_model` | `DStereoV2.4_int8_544_448.bin` | Model file under `hobot_stereonet/config`, sized for one eye |
-| `render_type` | `indoor` | Depth colouring: `indoor`, `outdoor`, `indoor-reverse`, `outdoor-reverse`, `distance`, `distance-reverse` |
+| `device` | (required) | Camera model, e.g. `A1P`; forwarded to the base launch |
+| `stereonet_model` | per platform | Model file under the platform's model directory, or an absolute path |
 
-The model input is a **single eye** of `544×448`, which matches the default `output_width` / `output_height`, so change the model and the two sizes together. The camera parameters are accepted as well; `image_topic`, `frame_id` and `right_frame_id` are forwarded to `hobot_stereonet`.
+The model's per-eye input size is read from the file with `hrt_model_exec`, and the camera rectify stream is configured to that size with a top-bottom stitch. Rectified frames go straight to StereoNet: its own rectification is disabled (`calib_method:=none`) and the camera calibration comes from the camera_info topics. Results stay on the topics and on the web page and are not saved to disk.
+
+| Platform | Default model | Model directory |
+| --- | --- | --- |
+| X5 | `DStereoV2.4_int8_544_448.bin` | `hobot_stereonet/config` |
+| S100 | `dstereo_s100_320_640_352_v2.4.hbm` | `hobot_stereonet/model` |
+| S600 | `S600_DStereoV2.4_352x640.hbm` | `hobot_stereonet/model` (source build) |
+
+On RDK S600, the packaged `tros-jazzy-hobot-stereonet` 2.4.6 predates the S600 tensor-stride handling and ships no S600 model. Build `hobot_stereonet` from source with `-DPLATFORM_S600=ON` and source that workspace before launching; the packaged `tros-jazzy-hobot-stereonet` can stay installed for its other files.
+
+```bash
+source /opt/tros/jazzy/setup.bash
+mkdir -p ~/hobot_stereonet_ws/src
+git clone https://github.com/D-Robotics/hobot_stereonet.git ~/hobot_stereonet_ws/src/hobot_stereonet
+cd ~/hobot_stereonet_ws
+colcon build --packages-select hobot_stereonet --cmake-args -DPLATFORM_S600=ON
+source install/setup.bash
+```
+
+The build installs the S600 models under `hobot_stereonet/model`. Install `git-lfs`, or copy `model/s600/*.hbm` into the source tree, if the model files were cloned as LFS pointers. Source the overlay (and the `dstereo_cam` workspace) before starting the camera launch.

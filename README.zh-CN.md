@@ -90,6 +90,8 @@ source install/setup.bash
 
 详见 [ROS 2 README](ros2/src/dstereo_cam/README.zh-CN.md)。
 
+在 RDK S600 上，TROS 预置的 `tros-jazzy-hobot-stereonet`（2.4.6）不包含 S600 的张量 stride 修复和 S600 模型。请从 `hobot_stereonet` 源码以 `-DPLATFORM_S600=ON` 编译，并在启动 StereoNet 前 source 该工作空间；命令见 [ROS 2 README](ros2/src/dstereo_cam/README.zh-CN.md)。
+
 ## 快速开始
 
 **命令行工具**

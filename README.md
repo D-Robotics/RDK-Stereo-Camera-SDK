@@ -90,6 +90,8 @@ source install/setup.bash
 
 See the [ROS 2 README](ros2/src/dstereo_cam/README.md) for details.
 
+On RDK S600, the packaged `tros-jazzy-hobot-stereonet` (2.4.6) does not include the S600 tensor-stride fix or the S600 models. Build `hobot_stereonet` from source with `-DPLATFORM_S600=ON` and source that workspace before launching StereoNet; the commands are in the [ROS 2 README](ros2/src/dstereo_cam/README.md).
+
 ## Getting started
 
 **Command-line tools**

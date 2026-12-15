@@ -132,7 +132,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py
 | `frame_id` | `camera_link` | 左目与合成帧的坐标系 |
 | `right_frame_id` | `camera_right_link` | 右目的坐标系 |
 | `imu_frame_id` | `imu_link` | IMU 采样的坐标系 |
-| `tuning_file` | 空 | ISP 效果库；**空表示沿用平台预设**（S100 上为 `lib_sc132gs_linear.so`），`disable` 表示**不加载**调优，其它值按名字在 `/usr/hobot/lib/sensor/` 下加载，无需完整路径 |
+| `tuning_file` | 空 | ISP 效果库；**空表示沿用平台预设**（S100 与 S600 上为 `lib_sc132gs_linear.so`），`disable` 表示**不加载**调优，其它值按名字在 `/usr/hobot/lib/sensor/` 下加载，无需完整路径 |
 
 `output_width`、`output_height`、`fps`、`odr` 必须是正整数，`timer_period_ms` 必须为正。`camera_mode` 与 `stitch` 必须是上面列出的取值之一，否则节点启动即失败。
 
@@ -203,7 +203,26 @@ http://<板卡 IP>:8000
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `stereonet_model` | `DStereoV2.4_int8_544_448.bin` | `hobot_stereonet/config` 下的模型文件，按单目尺寸 |
-| `render_type` | `indoor` | 深度着色：`indoor`、`outdoor`、`indoor-reverse`、`outdoor-reverse`、`distance`、`distance-reverse` |
+| `device` | （必填） | 相机型号，如 `A1P`，转发给基础 launch |
+| `stereonet_model` | 按平台 | 平台模型目录下的模型文件，或绝对路径 |
 
-模型输入是**单目** `544×448`，与默认的 `output_width` / `output_height` 对应，因此换模型时两个尺寸要一起改。相机参数同样被接受；`image_topic`、`frame_id`、`right_frame_id` 会转发给 `hobot_stereonet`。
+模型文件会用 `hrt_model_exec` 读出单目输入尺寸，相机 rectify 流按该尺寸以 `top_bottom` 拼接输出。校正后的图像直接送入 StereoNet：StereoNet 自己的校正已关闭（`calib_method:=none`），标定参数来自 camera_info 话题。结果只发布到话题和网页，不落盘。
+
+| 平台 | 默认模型 | 模型目录 |
+| --- | --- | --- |
+| X5 | `DStereoV2.4_int8_544_448.bin` | `hobot_stereonet/config` |
+| S100 | `dstereo_s100_320_640_352_v2.4.hbm` | `hobot_stereonet/model` |
+| S600 | `S600_DStereoV2.4_352x640.hbm` | `hobot_stereonet/model`（源码编译） |
+
+在 RDK S600 上，TROS 预置的 `tros-jazzy-hobot-stereonet` 2.4.6 早于 S600 的张量 stride 修正，也没有带 S600 模型。请从源码以 `-DPLATFORM_S600=ON` 编译 `hobot_stereonet`，并在启动前 source 该工作空间；预置的 `tros-jazzy-hobot-stereonet` 可保留以提供其它文件。
+
+```bash
+source /opt/tros/jazzy/setup.bash
+mkdir -p ~/hobot_stereonet_ws/src
+git clone https://github.com/D-Robotics/hobot_stereonet.git ~/hobot_stereonet_ws/src/hobot_stereonet
+cd ~/hobot_stereonet_ws
+colcon build --packages-select hobot_stereonet --cmake-args -DPLATFORM_S600=ON
+source install/setup.bash
+```
+
+编译会把 S600 模型安装到 `hobot_stereonet/model`。如果克隆时模型只是 LFS 指针，请先安装 `git-lfs`，或把 `model/s600/*.hbm` 复制进源码树。启动相机 launch 前先 source 该 overlay 和 `dstereo_cam` 工作空间。
