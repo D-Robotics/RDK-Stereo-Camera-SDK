@@ -74,77 +74,64 @@ colcon build --packages-select dstereo_cam --cmake-args \
 
 ```bash
 # 直接运行节点
-ros2 run dstereo_cam dstereo_cam_node --ros-args -p camera_mode:=rect -p stitch:=top_bottom
+ros2 run dstereo_cam dstereo_cam_node --ros-args -p device:=A1P
 
 # 或使用基础 launch 文件（推荐）
-ros2 launch dstereo_cam dstereo_cam.launch.py
+ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 ```
 
-可执行文件是 `dstereo_cam_node`，节点名是 `dsc`。参数非法或 SDK 初始化失败时，节点会打印错误并退出。
+可执行文件是 `dstereo_cam_node`，节点名是 `dstereo_cam`。launch 文件要求提供 `device`，因为每个相机型号的总线、I2C 地址和 IMU 配置不同；直接运行节点时使用节点自身的默认值。参数非法或 SDK 初始化失败时，节点会打印错误并退出。
 
 ## 话题
 
-`stitch` 不为 `none` 时，左右目合成一帧：
+每个启用的流（`native`、`rectify`）都在 `/camera/<stream>` 下发布：
 
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
-| `image_combine` | `sensor_msgs/Image` | 合成帧，`nv12` |
-| `image_combine/left/camera_info` | `sensor_msgs/CameraInfo` | 左目内参，按单目尺寸 |
-| `image_combine/right/camera_info` | `sensor_msgs/CameraInfo` | 右目内参，`P[3]` 携带基线 |
-| `image_combine/gray` | `sensor_msgs/Image` | 可选，`mono8` |
+| `/camera/<stream>/left` | `sensor_msgs/Image` | 左目，`nv12` |
+| `/camera/<stream>/right` | `sensor_msgs/Image` | 右目，`nv12` |
+| `/camera/<stream>/combined` | `sensor_msgs/Image` | 仅当该流的 stitch 布局不为 `none` 时发布 |
+| `/camera/<stream>/left/camera_info` | `sensor_msgs/CameraInfo` | 左目内参，按单目尺寸；仅当该流有标定时发布 |
+| `/camera/<stream>/right/camera_info` | `sensor_msgs/CameraInfo` | 右目内参，`P[3]` 携带基线；仅当该流有标定时发布 |
 
-`stitch: none` 时，左右目各自成帧：
+例如两路流都启用并设置了 stitch 布局时，话题为 `/camera/native/left`、`/camera/native/right`、`/camera/native/combined`、`/camera/rectify/left`、`/camera/rectify/right`、`/camera/rectify/combined`，以及每路流的两个 `camera_info` 话题。合成帧没有 `camera_info` 话题。
 
-| 话题 | 类型 | 说明 |
-| --- | --- | --- |
-| `image_left` / `image_right` | `sensor_msgs/Image` | 左 / 右目，`nv12` |
-| `image_left/camera_info` / `image_right/camera_info` | `sensor_msgs/CameraInfo` | 左 / 右目内参 |
-| `image_left/gray` / `image_right/gray` | `sensor_msgs/Image` | 可选，`mono8` |
-
-上面的图像话题名都是参数；`camera_info` 的话题名由它描述的图像话题派生，不是参数。
-
-两种情况下节点还会发布：
+节点还会发布：
 
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
-| `/imu_data` | `sensor_msgs/Imu` | 角速度与线加速度；无 IMU 的设备不发布 |
-| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_right_link`，有 IMU 时再加 `imu_link` |
-
-`/tf_static` 是 ROS 保留话题，需要移动时请重映射。
+| `/imu` | `sensor_msgs/Imu` | 角速度与线加速度；无 IMU 的设备不发布 |
+| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_left_link`；有标定时还有 `camera_left_link` → `camera_right_link` 和 `camera_left_link` → `camera_rectify_left` → `camera_rectify_right`；有 IMU 时还有 `camera_link` → `imu_link` |
 
 ## 参数
 
+基础 launch 接受以下参数；每个参数与同名节点参数一一对应。尺寸留空时按相机型号选择（GS130W 为横版，其余型号为竖版）。
+
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `device` | `GS130WI` | 相机型号：`GS130W`、`GS130WI`、`A1` 或 `A1P` |
-| `camera_mode` | `rect` | `raw` / `resize` / `rect` |
-| `stitch` | `none` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
-| `output_width` | `544` | 单目输出宽度，单位像素 |
-| `output_height` | `448` | 单目输出高度，单位像素 |
+| `device` | （launch 必填） | 相机型号：`GS130W`、`GS130WI`、`A1` 或 `A1P` |
+| `eeprom_file` | 空 | 用原始 `.bin` EEPROM 镜像代替硬件 EEPROM |
 | `fps` | `30` | 相机帧率 |
 | `odr` | `200` | IMU 采样率，单位 Hz |
-| `publish_gray` | `false` | 额外发布每帧的 `mono8` 图像 |
-| `image_topic` | `image_combine` | 合成帧话题（`stitch` 不为 `none` 时使用） |
-| `left_image_topic` | `image_left` | 左目话题（`stitch` 为 `none` 时使用） |
-| `right_image_topic` | `image_right` | 右目话题（`stitch` 为 `none` 时使用） |
-| `imu_topic` | `/imu_data` | IMU 话题 |
-| `timer_period_ms` | `1` | 发布定时器周期，单位毫秒 |
-| `frame_id` | `camera_link` | 左目与合成帧的坐标系 |
-| `right_frame_id` | `camera_right_link` | 右目的坐标系 |
-| `imu_frame_id` | `imu_link` | IMU 采样的坐标系 |
-| `tuning_file` | 空 | ISP 效果库；**空表示沿用平台预设**（S100 与 S600 上为 `lib_sc132gs_linear.so`），`disable` 表示**不加载**调优，其它值按名字在 `/usr/hobot/lib/sensor/` 下加载，无需完整路径 |
+| `native_enable` | `true` | 启用 native 流 |
+| `native_width` | 空（竖版 1088 / 横版 1280） | native 单目输出宽度 |
+| `native_height` | 空（竖版 1280 / 横版 1088） | native 单目输出高度 |
+| `native_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
+| `rectify_enable` | `true` | 启用 rectify 流 |
+| `rectify_width` | 空（竖版 1088 / 横版 1280） | rectify 单目输出宽度 |
+| `rectify_height` | 空（竖版 1280 / 横版 1088） | rectify 单目输出高度 |
+| `rectify_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
 
-`output_width`、`output_height`、`fps`、`odr` 必须是正整数，`timer_period_ms` 必须为正。`camera_mode` 与 `stitch` 必须是上面列出的取值之一，否则节点启动即失败。
+直接运行节点时，节点自身的默认值与上表一致，只有 stitch 布局为 `none`、空尺寸为 1088×1280。宽度和高度必须是正偶数；型号相关的尺寸限制由 SDK 校验，不满足时初始化失败。
 
 ## 特性
 
-- **硬件矫正**：`rect` 模式下由 SDK 在 GDC 硬件上完成去畸变与立体矫正，节点自身不做图像处理。
-- **可选双目布局**：左右目分开输出，另有 4 种拼接布局，共 5 种。
-- **输出标定**：存在 EEPROM 时，节点发布两目的 `CameraInfo`（右目的 `P[3]` 携带基线）与静态变换。RAW 模式仍能出图但没有标定，因此不发布 `CameraInfo` 与 TF；RESIZE 与 RECT 需要标定。
-- **可选 IMU**：设备带 IMU 时发布角速度与线加速度；按 `sensor_msgs/Imu` 惯例把 `orientation` 标为不可用（协方差首元素为 `-1`）。
-- **有序发布**：单个定时器每个周期只发一条消息，按 SDK 时间戳交错发布图像与 IMU 采样，既保证采样顺序，也避免浅队列丢掉尾部。
-- **时间戳**：消息时间戳取自 SDK 的设备时钟。第一条消息把该时钟锚定到 ROS 时间，之后沿用同一偏移，因此相机与 IMU 的时间戳保持相对时序。
-- **QoS**：图像队列深度 5、IMU 队列深度 10，与 `hobot_mipi_cam` 的惯例一致。
+- **硬件矫正**：rectify 流由 SDK 在 GDC 硬件上完成去畸变与立体矫正，节点自身不做图像处理。
+- **双流输出**：native 与 rectify 流可独立启用和设置尺寸，各自拥有独立的 stitch 布局（左右目分开，或 4 种拼接布局）。
+- **输出标定**：存在 EEPROM 且该流已标定时，节点发布两目的 `CameraInfo`（右目的 `P[3]` 携带基线）与静态变换。
+- **可选 IMU**：设备带 IMU 时发布角速度与线加速度；按 `sensor_msgs/Imu` 惯例把 `orientation` 标为不可用。
+- **标准接口**：图像、相机信息、惯导数据与静态变换都使用标准消息，不引入自定义消息。
+- **QoS**：图像队列深度 5，IMU 队列深度 10。
 
 不提供：零拷贝（共享内存上的 `hbm_img_msgs`）、自定义消息、IMU 滤波、动态参数与多设备同步。
 
@@ -153,39 +140,33 @@ ros2 launch dstereo_cam dstereo_cam.launch.py
 ### 1. `dstereo_cam.launch.py` —— 基础启动与参数映射
 
 ```bash
-ros2 launch dstereo_cam dstereo_cam.launch.py
-ros2 launch dstereo_cam dstereo_cam.launch.py stitch:=top_bottom publish_gray:=true
+ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P native_width:=544 native_height:=448
 ros2 launch dstereo_cam dstereo_cam.launch.py --show-args      # 列出全部参数与默认值
 ```
 
-映射规则：**每个 launch 参数与同名节点参数一一对应**。launch 文件还声明了每个参数的目标类型（整数或布尔），命令行给的值会先转换成节点期望的类型再传下去；默认值与上表一致。
+launch 文件声明了每个参数的目标类型（整数或布尔），命令行给的值会先转换成节点期望的类型再传下去。
 
 ### 2. `dstereo_cam_websocket.launch.py` —— 网页预览
 
 ```bash
-ros2 launch dstereo_cam dstereo_cam_websocket.launch.py
+ros2 launch dstereo_cam dstereo_cam_websocket.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam_websocket.launch.py device:=A1P view:=native_independent
 ```
 
-该文件包含基础 launch，并额外启动 `hobot_codec`（`nv12` → `jpeg`）与 `websocket` 推流节点（同时拉起 nginx）。在浏览器打开：
+该文件包含基础 launch（因此接受所有相机参数），并额外启动 `hobot_codec`（`nv12` → `jpeg`）与 `websocket` 节点（同时拉起 nginx）。它只提供一种图像模式，在浏览器打开：
 
 ```text
 http://<板卡 IP>:8000
 ```
 
-- `stitch` 不为 `none`：合成帧走通道 0。
-- `stitch: none`：左目走通道 0，右目走通道 1。
+- `view` 取 `auto`（默认）、`rectify_combined`、`rectify_independent`、`native_combined` 或 `native_independent`。
+- `auto` 按顺序选第一个可用模式：`rectify_combined`、`rectify_independent`、`native_combined`、`native_independent`。
+- 合成模式需要该流的 stitch 布局不为 `none`；分目模式需要该流已启用。
+- 分目模式左目走通道 0、右目走通道 1；合成模式走通道 0。
+- JPEG 话题为 `/image_jpeg_<stream>_<eye>`（例如 `/image_jpeg_rectify_combined` 或 `/image_jpeg_native_left`）。
 
-影响预览的参数：
-
-| 参数 | 默认值 | 含义 |
-| --- | --- | --- |
-| `stitch` | `none` | `none` 预览两目各自的通道；其它值预览合成帧 |
-| `image_topic` | `image_combine` | `stitch` 不为 `none` 时预览的话题 |
-| `left_image_topic` | `image_left` | `stitch` 为 `none` 时预览的左目话题 |
-| `right_image_topic` | `image_right` | `stitch` 为 `none` 时预览的右目话题 |
-| `fps` | `30` | 交给编码器的帧率 |
-
-它不声明自己的参数：上面列出的相机参数都接受，并原样传给节点。
+它自己的 launch 参数只有 `device` 和 `view`；相机参数与基础 launch 相同。
 
 ### 3. `dstereo_cam_stereonet.launch.py` —— 双目深度
 

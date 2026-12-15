@@ -54,13 +54,13 @@ sudo dpkg -i dstereo-cam_<version>+<platform>_<arch>.deb
 
 ```bash
 # Build on the board (needs setuptools and wheel installed)
-cd python && ./build-wheel.sh
+cd python && bash build-wheel.sh
 
 # Install the wheel just built
 python3 -m pip install dist/dstereo_cam-*.whl
 ```
 
-The script builds with `pip wheel --no-deps --no-build-isolation`, so it uses the `setuptools` and `wheel` already on the board and fetches nothing from the network. The version comes from the repository-level `VERSION` file, so build from the checkout. `./build-wheel.sh clean` removes `build/`, `dist/` and `*.egg-info`.
+The script builds with `pip wheel --no-deps --no-build-isolation`, so it uses the `setuptools` and `wheel` already on the board and fetches nothing from the network. The version comes from the repository-level `VERSION` file, so build from the checkout. `bash build-wheel.sh clean` removes `build/`, `dist/` and `*.egg-info`.
 
 ## Quick start
 

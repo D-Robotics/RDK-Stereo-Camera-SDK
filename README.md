@@ -71,7 +71,7 @@ See the [Core README](core/README.md) for details.
 The wheel is built on the board with the toolchain already present.
 
 ```bash
-cd python && ./build-wheel.sh
+cd python && bash build-wheel.sh
 python3 -m pip install dist/dstereo_cam-*.whl
 ```
 
@@ -111,8 +111,7 @@ dsc shell -d GS130WI                         # interactive debugging
 #include "dstereo_cam.h"
 #include "dstereo_cam_define.h"
 
-dsc_config_t config = DSC_CONFIG(
-    "GS130WI", DSC_CAMERA_MODE_RECT, 1088, 1280, 30, 200);
+dsc_config_t config = DSC_CONFIG("GS130WI", 30, 200);
 
 dsc_device_t *device = dsc_create();
 if (dsc_init(device, &config) != DSC_OK || dsc_start(device) != DSC_OK) {
@@ -130,12 +129,10 @@ Complete programs are provided in [core/samples/](core/samples).
 ```python
 import dstereo_cam
 
-config = dstereo_cam.preset(
-    "GS130WI", dstereo_cam.CameraMode.RECT, 1088, 1280, 30, 200
-)
+config = dstereo_cam.preset("GS130WI", 30, 200)
 with dstereo_cam.Device(config) as device:
     device.start()
-    while device.available_camera() == 0:
+    while device.available_frames() == 0:
         pass
     left = device.read_image()["left"]
 ```
