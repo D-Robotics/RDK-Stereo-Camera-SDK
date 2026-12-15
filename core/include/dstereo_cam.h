@@ -214,11 +214,11 @@ void dsc_destroy(
  * @brief 初始化设备：按顺序沿候选总线探测 EEPROM/IMU，加载标定数据，
  *        配置相机和 IMU（此时不启动数据流）。
  *
- * EEPROM and IMU probing are optional. RAW mode can operate without EEPROM
- * calibration; RESIZE and RECT require it because initialization updates the
- * output calibration. A handle can be initialized only once until deinitialized.
- * EEPROM 和 IMU 探测是可选的。RAW 模式可以在没有 EEPROM 标定数据的情况下工作；
- * RESIZE 和 RECT 模式需要标定数据，因为初始化会更新输出标定。句柄在反初始化之前只能初始化一次。
+ * EEPROM calibration is required for initialization; IMU probing is optional.
+ * The EEPROM calibration provides the intrinsics and extrinsics of both streams.
+ * A handle can be initialized only once until deinitialized.
+ * 初始化需要 EEPROM 标定；IMU 探测可选。EEPROM 标定同时提供两路流的内外参。
+ * 句柄在反初始化之前只能初始化一次。
  *
  * @param[in] dev Device handle returned by dsc_create(). 由 dsc_create() 返回的设备句柄。
  * @param[in] cfg Fully initialized device configuration. 已完全初始化的设备配置。
