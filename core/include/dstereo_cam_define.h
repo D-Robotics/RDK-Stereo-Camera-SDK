@@ -3,8 +3,8 @@
  * @brief Optional preset configurations for supported DSC modules.
  * @brief 受支持 DSC 模组的可选预置配置。
  *
- * Include dstereo_cam.h, string.h, stdio.h, and stdlib.h before this header.
- * 使用本头文件前请先包含 dstereo_cam.h、string.h、stdio.h 和 stdlib.h。
+ * Include dstereo_cam.h before this header.
+ * 使用本头文件前请先包含 dstereo_cam.h。
  *
  * @warning Preset values may change between SDK releases. This header does not
  *          provide a backward-compatible configuration ABI; use the presets flexibly.
@@ -17,6 +17,10 @@
  */
 #ifndef DSTEREO_CAM_DEFINE_H
 #define DSTEREO_CAM_DEFINE_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* Both streams are enabled by default, without stitching. Output sizes are per eye:
  * 1280x1088 for GS130W and 1088x1280 for other models. Callers may override them.
