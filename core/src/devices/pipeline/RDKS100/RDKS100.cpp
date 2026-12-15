@@ -138,15 +138,19 @@ Status compute_geom(uint32_t src_w, uint32_t src_h,
     const double tw = swap ? target_h : target_w;
     const double th = swap ? target_w : target_h;
     const double s0 = std::max(tw / src_w, th / src_h);
-    if(s0 > 1.0 + 1e-9)return Status::Unsupported;   // PYM cannot upscale / PYM 不能放大
 
+    // PYM only downscales; a target larger than the source keeps the PYM at
+    // 1:1 and lets the terminal GDC upscale, matching the X5 pipeline.
+    // PYM 只能降采样；目标大于源时 PYM 保持 1:1，由末端 GDC 放大，与 X5 一致。
     int layer = 0;
-    double inv = 1.0 / s0;
-    while(layer < 3 && inv >= 2.0){
-        inv /= 2.0;
-        ++layer;
+    if(s0 <= 1.0 + 1e-9){
+        double inv = 1.0 / s0;
+        while(layer < 3 && inv >= 2.0){
+            inv /= 2.0;
+            ++layer;
+        }
+        if(inv >= 2.0)return Status::Unsupported;    // below source/16 / 小于源尺寸的 1/16
     }
-    if(inv >= 2.0)return Status::Unsupported;        // below source/16 / 小于源尺寸的 1/16
 
     const uint32_t lw = (src_w >> layer) & ~1u;
     const uint32_t lh = (src_h >> layer) & ~1u;
