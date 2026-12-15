@@ -132,7 +132,7 @@ When the node is run directly, its own defaults are the same except for the stit
 - **Calibration output**: when an EEPROM is present and the stream is calibrated, the node publishes both eyes' `CameraInfo` (the right eye carries the baseline in `P[3]`) and static transforms.
 - **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/Imu` convention.
 - **Standard interfaces**: images, camera information, inertial data and static transforms are published as standard messages; no custom message types are used.
-- **QoS**: image queue depth 5 and IMU queue depth 10.
+- **QoS**: RELIABLE with a history of 10 images and 400 IMU samples. The history is also the retransmit window, about ten image periods and one second of IMU samples.
 
 Not implemented: zero-copy (`hbm_img_msgs` over shared memory), custom messages, IMU filtering, dynamic parameters, and multi-device synchronisation.
 

@@ -131,7 +131,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 - **输出标定**：存在 EEPROM 且该流已标定时，节点发布两目的 `CameraInfo`（右目的 `P[3]` 携带基线）与静态变换。
 - **可选 IMU**：设备带 IMU 时发布角速度与线加速度；按 `sensor_msgs/Imu` 惯例把 `orientation` 标为不可用。
 - **标准接口**：图像、相机信息、惯导数据与静态变换都使用标准消息，不引入自定义消息。
-- **QoS**：图像队列深度 5，IMU 队列深度 10。
+- **QoS**：RELIABLE，历史深度为 10 帧图像与 400 个 IMU 采样。历史深度即重传窗口，约为十个图像周期与 1 秒的 IMU 采样。
 
 不提供：零拷贝（共享内存上的 `hbm_img_msgs`）、自定义消息、IMU 滤波、动态参数与多设备同步。
 

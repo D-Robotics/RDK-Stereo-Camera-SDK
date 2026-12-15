@@ -33,8 +33,10 @@ namespace dstereo_cam
 namespace
 {
 
-constexpr int kImageQosDepth = 5;
-constexpr int kImuQosDepth = 10;
+// RELIABLE writer history depth doubles as the retransmit window: images need
+// ~200 ms (10 frames at 50 Hz), IMU ~1 s (400 samples at 400 Hz).
+constexpr int kImageQosDepth = 10;
+constexpr int kImuQosDepth = 400;
 constexpr std::size_t kStreams = 2;
 constexpr std::chrono::milliseconds kCameraPeriod(1);
 constexpr std::chrono::milliseconds kImuPeriod(2);
