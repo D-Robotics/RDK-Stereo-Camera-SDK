@@ -1,8 +1,7 @@
 /**
  * @file pym.c
- * Buffer counts, handshaking and blanking follow the SC132GS BSP preset:
- * hobot_mipi_cam: src/s100/sensor/sc132gs_linear_1088x1280_raw10_30fps_1lane.c.
- * 缓冲数量、握手和消隐参数沿用上述 SC132GS BSP 配置。
+ * Buffer counts, handshaking and blanking follow the SC132GS BSP preset.
+ * 缓冲数量、握手和消隐参数沿用 SC132GS 的 BSP 配置。
  *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
@@ -25,75 +24,59 @@
 #define DSC_PYM_OUTPUT_BUF_NUM 6
 #define DSC_PYM_FB_BUF_NUM     2
 #define DSC_PYM_BUF_NUM        3
-#define DSC_PYM_MIN_HEIGHT     134u
 
-/* PYM scales uniformly per axis within (1/2, 1] from one pyramid layer, so the
- * output size must fit one layer window on both axes. This mirrors
- * hobot_mipi_cam's check_pym_config().
- * PYM 在单个金字塔层上每轴可在 (1/2, 1] 内缩放，因此输出尺寸必须同时落在
- * 同一层的窗口内；与 hobot_mipi_cam 的 check_pym_config() 一致。 */
-int pym_frame_plan(uint32_t in_w, uint32_t in_h,
-                   uint32_t out_w, uint32_t out_h,
-                   uint32_t *sel, uint32_t *layer,
-                   uint32_t *region_w, uint32_t *region_h)
+static int pym_set_group(pym_cfg_t *cfg, uint32_t in_w, uint32_t in_h,
+                         uint32_t index, const pym_plan_t *plan)
 {
-    if (!in_w || !in_h || !out_w || !out_h)
+    if (!plan || plan->out_w == 0 || plan->out_h == 0)
+        return 0;
+    if (plan->region_w == 0 || plan->region_h == 0 ||
+        plan->sel > 1 || plan->layer > 3)
         return -1;
 
-    const uint32_t bl2_w  = (in_w >> 1) & ~1u, bl2_h  = (in_h >> 1) & ~1u;
-    const uint32_t bl4_w  = (in_w >> 2) & ~1u, bl4_h  = (in_h >> 2) & ~1u;
-    const uint32_t bl8_w  = (in_w >> 3) & ~1u, bl8_h  = (in_h >> 3) & ~1u;
-    const uint32_t bl16_w = (in_w >> 4) & ~1u, bl16_h = (in_h >> 4) & ~1u;
-
-    if (out_w > in_w || out_h > in_h ||
-        out_w < bl16_w || out_h < bl16_h || out_h < DSC_PYM_MIN_HEIGHT)
+    /* The PYM scales a layer window to the output; the region/output ratio
+     * must stay within [1, 2) per axis.
+     * PYM 把层内窗口缩放到输出；区域与输出的比例每轴须在 [1, 2) 内。 */
+    if (plan->region_w < plan->out_w || plan->region_h < plan->out_h ||
+        plan->region_w >= 2 * plan->out_w || plan->region_h >= 2 * plan->out_h)
         return -1;
 
-    if (out_w <= in_w && out_h <= in_h &&
-        out_w > bl2_w && out_h > bl2_h) {
-        *sel = 0; *layer = 0; *region_w = in_w; *region_h = in_h;
-    } else if (out_w <= bl2_w && out_h <= bl2_h &&
-               out_w > bl4_w && out_h > bl4_h) {
-        *sel = 1; *layer = 0; *region_w = bl2_w; *region_h = bl2_h;
-    } else if (out_w <= bl4_w && out_h <= bl4_h &&
-               out_w > bl8_w && out_h > bl8_h) {
-        *sel = 1; *layer = 1; *region_w = bl4_w; *region_h = bl4_h;
-    } else if (out_w <= bl8_w && out_h <= bl8_h &&
-               out_w > bl16_w && out_h > bl16_h) {
-        *sel = 1; *layer = 2; *region_w = bl8_w; *region_h = bl8_h;
-    } else if (out_w <= bl16_w && out_h <= bl16_h &&
-               out_h >= DSC_PYM_MIN_HEIGHT) {
-        *sel = 1; *layer = 3; *region_w = bl16_w; *region_h = bl16_h;
-    } else if (out_w == bl2_w && out_h > bl2_h && out_h < in_h) {
-        *sel = 0; *layer = 0; *region_w = in_w - 2; *region_h = in_h;
-    } else if (out_h == bl2_h && out_w > bl2_w && out_w < in_w) {
-        *sel = 0; *layer = 0; *region_w = in_w; *region_h = in_h - 2;
-    } else if (out_w == bl4_w && out_h > bl4_h && out_h < bl2_h) {
-        *sel = 1; *layer = 0; *region_w = bl2_w - 2; *region_h = bl2_h;
-    } else if (out_h == bl4_h && out_w > bl4_w && out_w < bl2_w) {
-        *sel = 1; *layer = 0; *region_w = bl2_w; *region_h = bl2_h - 2;
-    } else if (out_w == bl8_w && out_h > bl8_h && out_h < bl4_h) {
-        *sel = 1; *layer = 1; *region_w = bl4_w - 2; *region_h = bl4_h;
-    } else if (out_h == bl8_h && out_w > bl8_w && out_w < bl4_w) {
-        *sel = 1; *layer = 1; *region_w = bl4_w; *region_h = bl4_h - 2;
-    } else {
-        return -1;
+    uint32_t layer_w = in_w, layer_h = in_h;
+    if (plan->sel == 1) {
+        layer_w = (in_w >> (plan->layer + 1)) & ~1u;
+        layer_h = (in_h >> (plan->layer + 1)) & ~1u;
     }
+    if (plan->start_x + plan->region_w > layer_w ||
+        plan->start_y + plan->region_h > layer_h)
+        return -1;
+
+    cfg->chn_ctrl.ds_roi_sel[index]   = (uint8_t)plan->sel;
+    cfg->chn_ctrl.ds_roi_layer[index] = (uint8_t)plan->layer;
+
+    roi_box_t *box = &cfg->chn_ctrl.ds_roi_info[index];
+    box->start_left     = plan->start_x;
+    box->start_top      = plan->start_y;
+    box->region_width   = plan->region_w;
+    box->region_height  = plan->region_h;
+    box->out_width      = plan->out_w;
+    box->out_height     = plan->out_h;
+    box->wstride_y      = DSC_ALIGN_16(plan->out_w);
+    box->wstride_uv     = DSC_ALIGN_16(plan->out_w);
+    box->vstride        = plan->out_h;
+    cfg->chn_ctrl.ds_roi_en |= (uint8_t)(1u << index);
     return 0;
 }
 
-int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
-             uint32_t chn0_w, uint32_t chn0_h,
-             uint32_t chn1_w, uint32_t chn1_h,
-             uint32_t hw_id, uint32_t slot_id)
+int pym_open(hbn_vnode_handle_t *pym,
+             uint32_t in_w, uint32_t in_h,
+             const pym_plan_t *group0, const pym_plan_t *group1,
+             uint32_t hw_id, uint32_t slot_id, int m2m)
 {
     pym_cfg_t cfg = { 0 };
 
-    /* Online input from YNR: manual mode, same slot as ISP/YNR.
-     * 输入来自 YNR 在线通路：手动模式，与 ISP/YNR 使用同一 slot。 */
     cfg.hw_id    = hw_id;
     cfg.slot_id  = slot_id;
-    cfg.pym_mode = PYM_MANUAL_MODE;
+    cfg.pym_mode = m2m ? PYM_M2M_MODE : PYM_MANUAL_MODE;
 
     cfg.pingpong_ring        = 0;
     cfg.output_buf_num       = DSC_PYM_OUTPUT_BUF_NUM;
@@ -108,43 +91,24 @@ int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
     cfg.in_buf_noncached     = 0;
 
     cfg.chn_ctrl.pixel_num_before_sol = 16;
-    cfg.chn_ctrl.invalid_head_lines  = 0;
-    cfg.chn_ctrl.src_in_width        = in_w;
-    cfg.chn_ctrl.src_in_height       = in_h;
-    cfg.chn_ctrl.src_in_stride_y     = DSC_ALIGN_16(in_w);
-    cfg.chn_ctrl.src_in_stride_uv    = DSC_ALIGN_16(in_w);
-    cfg.chn_ctrl.suffix_hb_val       = DSC_PYM_SUFFIX_HB;
-    cfg.chn_ctrl.prefix_hb_val       = DSC_PYM_PREFIX_HB;
-    cfg.chn_ctrl.suffix_vb_val       = DSC_PYM_SUFFIX_VB;
-    cfg.chn_ctrl.prefix_vb_val       = DSC_PYM_PREFIX_VB;
-    cfg.chn_ctrl.bl_max_layer_en     = DSC_PYM_BL_MAX_EN;
-    cfg.chn_ctrl.ds_roi_uv_bypass    = 0;
+    cfg.chn_ctrl.invalid_head_lines   = 0;
+    cfg.chn_ctrl.src_in_width         = in_w;
+    cfg.chn_ctrl.src_in_height        = in_h;
+    cfg.chn_ctrl.src_in_stride_y      = DSC_ALIGN_16(in_w);
+    cfg.chn_ctrl.src_in_stride_uv     = DSC_ALIGN_16(in_w);
+    cfg.chn_ctrl.suffix_hb_val        = DSC_PYM_SUFFIX_HB;
+    cfg.chn_ctrl.prefix_hb_val        = DSC_PYM_PREFIX_HB;
+    cfg.chn_ctrl.suffix_vb_val        = DSC_PYM_SUFFIX_VB;
+    cfg.chn_ctrl.prefix_vb_val        = DSC_PYM_PREFIX_VB;
+    cfg.chn_ctrl.bl_max_layer_en      = DSC_PYM_BL_MAX_EN;
+    cfg.chn_ctrl.ds_roi_uv_bypass     = 0;
+    cfg.chn_ctrl.ds_roi_en            = 0;
 
-    const uint32_t out_w[2] = { chn0_w, chn1_w };
-    const uint32_t out_h[2] = { chn0_h, chn1_h };
-    cfg.chn_ctrl.ds_roi_en = 0;
-    for (uint32_t i = 0; i < 2; i++) {
-        if (out_w[i] == 0 || out_h[i] == 0)
-            continue;
-        uint32_t sel = 0, layer = 0, region_w = 0, region_h = 0;
-        if (pym_frame_plan(in_w, in_h, out_w[i], out_h[i],
-                           &sel, &layer, &region_w, &region_h) != 0)
-            return -1;
-        cfg.chn_ctrl.ds_roi_sel[i]   = (uint8_t)sel;
-        cfg.chn_ctrl.ds_roi_layer[i] = (uint8_t)layer;
-
-        roi_box_t *box = &cfg.chn_ctrl.ds_roi_info[i];
-        box->start_left    = 0;
-        box->start_top     = 0;
-        box->region_width  = region_w;
-        box->region_height = region_h;
-        box->out_width     = out_w[i];
-        box->out_height    = out_h[i];
-        box->wstride_y     = DSC_ALIGN_16(out_w[i]);
-        box->wstride_uv    = DSC_ALIGN_16(out_w[i]);
-        box->vstride       = out_h[i];
-        cfg.chn_ctrl.ds_roi_en |= (uint8_t)(1u << i);
-    }
+    if (pym_set_group(&cfg, in_w, in_h, 0, group0) != 0 ||
+        pym_set_group(&cfg, in_w, in_h, 1, group1) != 0)
+        return -1;
+    if (cfg.chn_ctrl.ds_roi_en == 0)
+        return -1;
 
     /* The driver validates only enabled slots, but copies the whole config.
      * Preset the unused slots to reduced layers.

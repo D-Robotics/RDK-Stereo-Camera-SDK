@@ -66,7 +66,7 @@ int vin_open(
 
 /**
  * ISP outputs one NV12 stream online to YNR (channel 1); nothing goes to DDR.
- * ISP 只向 YNR 输出一路在线 NV12 流（通道 1），不向 DDR 输出。
+ * ISP 只向 YNR 输出一路在线 NV12 流，不向 DDR 输出。
  */
 int isp_open(
     hbn_vnode_handle_t *isp,
@@ -74,9 +74,8 @@ int isp_open(
     uint32_t hw_id, uint32_t slot_id, uint32_t fps);
 
 /**
- * YNR node between ISP and PYM; 2D and 3D noise reduction are enabled and the
- * input streams on from the ISP online channel.
- * ISP 与 PYM 之间的 YNR 节点；启用 2D/3D 去噪，输入来自 ISP 在线通道。
+ * YNR sits online between ISP and PYM, using the ISP slot.
+ * YNR 在线串接在 ISP 与 PYM 之间，使用 ISP 的 slot。
  */
 int ynr_open(
     hbn_vnode_handle_t *ynr,
@@ -84,40 +83,42 @@ int ynr_open(
     uint32_t hw_id, uint32_t slot_id);
 
 /**
- * Choose the PYM layer and region for one output size; returns -1 if the size
- * cannot be produced (only downscales, within one layer's (1/2, 1] window).
- * 为输出尺寸选择 PYM 层和区域；无法生成时返回 -1（只能降采样，且须落在同一层
- * (1/2, 1] 的窗口内）。
+ * One PYM output group: a window (region at start_x/start_y) of one pyramid
+ * layer scaled to out_w x out_h. sel=0 selects the source layer, sel=1 selects
+ * a pyramid layer (layer 0 = 1/2, 1 = 1/4, 2 = 1/8, 3 = 1/16). The output region
+ * to output size ratio must stay within [1, 2) on both axes.
+ * 单个 PYM 输出组：某一金字塔层内 start_x/start_y 处的区域缩放到 out_w x out_h。
+ * sel=0 选源层；sel=1 选金字塔层（layer 0=1/2，1=1/4，2=1/8，3=1/16）。
+ * 区域与输出的比例两轴都须在 [1, 2) 内。
  */
-int pym_frame_plan(uint32_t in_w, uint32_t in_h,
-                   uint32_t out_w, uint32_t out_h,
-                   uint32_t *sel, uint32_t *layer,
-                   uint32_t *region_w, uint32_t *region_h);
+typedef struct {
+    uint32_t out_w, out_h;
+    uint32_t region_w, region_h;
+    uint32_t start_x, start_y;
+    uint32_t sel, layer;
+} pym_plan_t;
 
 /**
- * One PYM node feeding up to two output groups from the same input: group0 is
- * the main stream (bound to GDC or fetched directly), group1 an optional second
- * stream fetched from the PYM group. A zero size leaves that group disabled.
- * One PYM node accepts only one output channel, but its frame group carries
- * several buffers indexed by these groups.
- * 一个 PYM 节点从同一输入产出最多两路输出组：group0 为主码流（绑定 GDC 或直接
- * 取帧），group1 为可选的第二路（从 PYM 组中取帧）。尺寸为零时该组不启用。
- * PYM 只有一个输出通道，但一帧的组内带有按这些组索引的多块缓冲。
+ * One PYM node with up to two output groups from the same input. A zeroed
+ * group disables that group. With m2m != 0 the node runs in M2M mode and is fed
+ * by hbn_vnode_sendframe(); otherwise it runs in manual online mode inside the
+ * camera flow. The PYM output channel is 0; both groups come from its group.
+ * 一个 PYM 节点从同一输入产出最多两组输出，全零组表示不启用。
+ * m2m 非零时以 M2M 模式运行，由 hbn_vnode_sendframe() 喂帧；否则在相机 flow 内
+ * 以在线手动模式运行。PYM 输出通道为 0，两组都在同一输出组里。
  */
 int pym_open(
     hbn_vnode_handle_t *pym,
     uint32_t in_w, uint32_t in_h,
-    uint32_t chn0_w, uint32_t chn0_h,
-    uint32_t chn1_w, uint32_t chn1_h,
-    uint32_t hw_id, uint32_t slot_id);
+    const pym_plan_t *group0,
+    const pym_plan_t *group1,
+    uint32_t hw_id, uint32_t slot_id, int m2m);
 
 /**
  * map must have grid_w * grid_h points with the driver point_t layout (double x, y).
  * RemapPoint is cast to point_t without a compile-time layout check.
- * The map points into the GDC input, before its half-pixel offset and upper clamp.
  * map 必须包含 grid_w * grid_h 个点，布局须与驱动的 point_t（double x, y）一致。
- * RemapPoint 直接转为 point_t，编译时不检查布局。点坐标对应 GDC 实际输入，
- * 不含半像素补偿和上界钳位。
+ * RemapPoint 直接转为 point_t，编译时不检查布局。
  */
 int gdc_open(
     hbn_vnode_handle_t *gdc,
@@ -126,25 +127,31 @@ int gdc_open(
     uint32_t grid_w, uint32_t grid_h);
 
 /**
- * Build one eye: VIN -> ISP (online) -> YNR (online) -> PYM, with PYM output
- * channel 0 bound to GDC when gdc is nonzero (rectify stream). Native frames are
- * fetched from the PYM output group; with gdc == 0 the PYM group is fetched
- * directly for the native stream.
- * 构建单目链路：VIN -> ISP（在线）-> YNR（在线）-> PYM；gdc 非零时 PYM 输出
- * 通道 0 绑定到 GDC（矫正流）。原生帧从 PYM 的输出组中取；gdc 为零时直接取
- * PYM 组作为原生流。
+ * Main camera flow: VIN -> ISP (online) -> YNR (online) -> PYM1 (online).
+ * PYM1 only produces the source-resolution group; the streams are split in
+ * user space by sending that frame to the post PYMs.
+ * 相机主 flow：VIN -> ISP（在线）-> YNR（在线）-> PYM1（在线）。
+ * PYM1 只输出源分辨率那一组；双流在用户态把这一帧分别回灌给后级 PYM。
  */
-int vflow_build(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
-                hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
-                hbn_vnode_handle_t ynr, hbn_vnode_handle_t pym,
-                hbn_vnode_handle_t gdc);
+int vflow_build_main(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
+                     hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
+                     hbn_vnode_handle_t ynr, hbn_vnode_handle_t pym1);
 
 /**
- * Destroying the flow releases its added nodes; the camera handle is destroyed after.
- * The caller frees GDC buffers and resets GPIO.
- * 销毁 flow 时释放已加入的节点，随后销毁相机句柄；GDC 缓冲区和 GPIO 复位由调用方处理。
+ * Post flow: one M2M PYM, optionally bound to the GDC of that stream. With
+ * gdc == 0 the PYM group is fetched directly by the CPU.
+ * 后级 flow：一个 M2M PYM，可选择绑定该路的 GDC；gdc 为零时由 CPU 直接取 PYM 组。
+ */
+int vflow_build_post(hbn_vflow_handle_t *vflow,
+                     hbn_vnode_handle_t pym, hbn_vnode_handle_t gdc);
+
+/**
+ * The flow owns registered vnodes. Keep gdc_bin alive until the flow is destroyed.
+ * 已注册的 vnode 归 flow 所有；gdc_bin 须保留到 flow 销毁后。
  */
 void teardown_cam(hbn_vflow_handle_t vflow, camera_handle_t cam_fd);
+
+void teardown_flow(hbn_vflow_handle_t vflow);
 
 #ifdef __cplusplus
 } /* extern "C" */
