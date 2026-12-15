@@ -131,11 +131,11 @@ def _model_input_size(path):
         timeout=60,
     )
     # X5 NCHW YUV model: valid shape: (1, 3, H, W)
-    match = re.search(r"valid shape:\s*\(1,\s*3,\s*(\d+),\s*(\d+)\)", result.stdout)
+    match = re.search(r"valid shape:\s*\(1,\s*3,\s*(\d+),\s*(\d+),?\s*\)", result.stdout)
     if match is not None:
         return int(match.group(2)), int(match.group(1))
     # S100/S600 NV12 model: Y plane is valid shape: (1, H, W, 1)
-    match = re.search(r"valid shape:\s*\(1,\s*(\d+),\s*(\d+),\s*1\)", result.stdout)
+    match = re.search(r"valid shape:\s*\(1,\s*(\d+),\s*(\d+),\s*1,?\s*\)", result.stdout)
     if match is not None:
         return int(match.group(2)), int(match.group(1))
     raise RuntimeError("cannot read the input size of model " + path)
