@@ -36,8 +36,10 @@ int sensor_power(int gpio, int on);
 
 /* Use the probed I2C address. Timing is in pixel clocks per line and lines per frame.
  * Link parameters pass through unchanged. The borrowed tuning path is copied; NULL passes "disable".
+ * eeprom_addr is the detected hardware EEPROM I2C address, or 0 when there is none.
  * 使用探测到的 I2C 地址。行长以像素时钟计，帧长以行计。
  * 链路参数原样传给驱动。调校路径只借用并复制；NULL 时传入 "disable"。
+ * eeprom_addr 为探测到的硬件 EEPROM I2C 地址；没有时为 0。
  */
 int camera_open(
     camera_handle_t *cam_fd,
@@ -45,7 +47,7 @@ int camera_open(
     uint32_t width, uint32_t height, uint32_t fps,
     uint32_t line_length, uint32_t frame_length,
     uint16_t mipiclk, uint16_t settle, uint16_t mclk,
-    const char *tuning_file);
+    uint8_t eeprom_addr, const char *tuning_file);
 
 /* Use the wired MIPI RX. VIN writes to DDR (no ISP fly-by) and timestamps IPI VSYNC and triggers.
  * For VIN, ISP, VSE and GDC, an open failure clears the handle; a later failure can leave it set.

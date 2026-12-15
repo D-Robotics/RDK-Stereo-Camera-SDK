@@ -507,7 +507,9 @@ dsc_err_t dsc_init(
     dev->stream[DSC_VFLOW_TYPE_RECTIFY].height  = cc.rectify_output_height;
     dev->stream[DSC_VFLOW_TYPE_RECTIFY].layout  = cc.rectify_stereo_layout;
 
-    if(cfg->eeprom_config.from_file != nullptr && cfg->eeprom_config.from_file[0] != '\0'){
+    const bool eeprom_from_file =
+        cfg->eeprom_config.from_file != nullptr && cfg->eeprom_config.from_file[0] != '\0';
+    if(eeprom_from_file){
         dev->eeprom.reset(new eeprom::Eeprom(cfg->eeprom_config.from_file));
     } else {
         for(std::size_t i = 0; i < cfg->eeprom_config.bus_num; i++){
@@ -588,6 +590,10 @@ dsc_err_t dsc_init(
         pc.line_length    = cc.line_length;
         pc.frame_length   = cc.frame_length;
         pc.tuning_file    = cc.tuning_file;
+        // Expose the probed hardware EEPROM address to the camera module; a raw
+        // image file has no hardware address. 把探测到的硬件 EEPROM 地址传给 camera
+        // 模块；原始镜像文件没有硬件地址。
+        pc.eeprom_addr    = eeprom_from_file ? 0 : cfg->eeprom_config.addr;
         pc.native_enable  = cc.native_vflow_enable;
         pc.native_output_width  = cc.native_output_width;
         pc.native_output_height = cc.native_output_height;

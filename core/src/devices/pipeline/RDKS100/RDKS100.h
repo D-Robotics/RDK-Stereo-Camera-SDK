@@ -48,7 +48,9 @@ extern "C" {
 int sensor_power(int gpio, int on);
 
 /**
+ * eeprom_addr is the detected hardware EEPROM I2C address, or 0 when there is none.
  * tuning_file is borrowed for this call only; NULL selects "disable".
+ * eeprom_addr 为探测到的硬件 EEPROM I2C 地址；没有时为 0。
  * tuning_file 仅在本次调用中借用；传 NULL 则使用 "disable"。
  */
 int camera_open(
@@ -57,7 +59,7 @@ int camera_open(
     uint32_t width, uint32_t height, uint32_t fps,
     uint32_t line_length, uint32_t frame_length,
     uint16_t mipiclk, uint16_t settle, uint16_t mclk,
-    const char *tuning_file);
+    uint8_t eeprom_addr, const char *tuning_file);
 
 int vin_open(
     hbn_vnode_handle_t *vin,

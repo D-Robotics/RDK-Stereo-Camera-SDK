@@ -251,7 +251,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
             impl_->cam[i].i2c_addr,
             impl_->input_w, impl_->input_h, cfg.fps,
             cfg.line_length, cfg.frame_length,
-            1200, 20, 1, cfg.tuning_file);
+            1200, 20, 1, cfg.eeprom_addr, cfg.tuning_file);
 
         if(ret){
             deinit();

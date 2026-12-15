@@ -72,6 +72,10 @@ struct PipelineConfig {
     // ISP tuning path borrowed during Pipeline::init(); nullptr skips loading.
     // ISP 调优路径仅在 Pipeline::init() 期间借用；nullptr 表示不加载。
     const char *tuning_file;
+
+    // Hardware EEPROM I2C address exposed to the camera module; 0 = none.
+    // 提供给 camera 模块的硬件 EEPROM I2C 地址；0 表示无。
+    uint8_t eeprom_addr;
 };
 
 /**
