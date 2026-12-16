@@ -47,10 +47,10 @@ class dsc_fifo_mode_t(IntEnum):
     DSC_FIFO_DROP_OLD = 1
 
 
-class dsc_camera_mode_t(IntEnum):
-    DSC_CAMERA_MODE_RAW = 0
-    DSC_CAMERA_MODE_RESIZE = 1
-    DSC_CAMERA_MODE_RECT = 2
+class dsc_vflow_type_t(IntEnum):
+    DSC_VFLOW_TYPE_NATIVE = 0
+    DSC_VFLOW_TYPE_RECTIFY = 1
+    DSC_VFLOW_TYPE_NB = 2
 
 
 class dsc_camera_index_t(IntEnum):
@@ -96,21 +96,23 @@ class dsc_camera_config_t(C.Structure):
         ("bus_num", C.c_size_t),
         ("left_addr", C.c_uint8),
         ("right_addr", C.c_uint8),
+        ("bus_mipi_rx", C.c_uint8 * 32),  # I2C bus -> MIPI RX, 0xFF = unset
+        ("bus_reset_gpio", C.c_int * 32),  # I2C bus -> reset GPIO, -1 = unset
         ("sensor_width", C.c_uint32),
         ("sensor_height", C.c_uint32),
-        ("fps", C.c_uint32),
         ("line_length", C.c_uint32),
         ("frame_length", C.c_uint32),
         ("tuning_file", C.c_char_p),  # NULL = do not load
-        ("output_width", C.c_uint32),
-        ("output_height", C.c_uint32),
-        # dsc_camera_mode_t
-        ("mode", C.c_int),
-        ("native_stream_enable", C.c_bool),
+        ("fps", C.c_uint32),
+        ("native_vflow_enable", C.c_bool),
+        ("native_output_width", C.c_uint32),
+        ("native_output_height", C.c_uint32),
+        ("rectify_vflow_enable", C.c_bool),
+        ("rectify_output_width", C.c_uint32),
+        ("rectify_output_height", C.c_uint32),
         # dsc_stereo_layout_t
-        ("stereo_layout", C.c_int),
-        ("bus_mipi_rx", C.c_uint8 * 32),  # I2C bus -> MIPI RX, 0xFF = unset
-        ("bus_reset_gpio", C.c_int * 32),  # I2C bus -> reset GPIO, -1 = unset
+        ("native_stereo_layout", C.c_int),
+        ("rectify_stereo_layout", C.c_int),
         # dsc_camera_index_t
         ("fsync_camera", C.c_int),
     ]
@@ -133,6 +135,7 @@ class dsc_eeprom_config_t(C.Structure):
         ("bus", C.c_uint8 * 32),
         ("bus_num", C.c_size_t),
         ("addr", C.c_uint8),
+        ("from_file", C.c_char_p),  # NULL = read the hardware EEPROM
     ]
 
 
@@ -262,21 +265,26 @@ def bind(lib):
     lib.dsc_stop.argtypes = [dsc_device_p]
     lib.dsc_stop.restype = None
 
-    lib.dsc_available_camera.argtypes = [dsc_device_p]
-    lib.dsc_available_camera.restype = C.c_size_t
+    lib.dsc_available_frames.argtypes = [dsc_device_p, C.c_int]
+    lib.dsc_available_frames.restype = C.c_size_t
 
-    lib.dsc_get_nv12_frame.argtypes = [
+    lib.dsc_available_stereo_frames.argtypes = [dsc_device_p, C.c_int]
+    lib.dsc_available_stereo_frames.restype = C.c_size_t
+
+    lib.dsc_get_frame_nv12.argtypes = [
         dsc_device_p,
+        C.c_int,
         C.POINTER(dsc_image_nv12_t),
         C.POINTER(dsc_image_nv12_t),
     ]
-    lib.dsc_get_nv12_frame.restype = C.c_int
+    lib.dsc_get_frame_nv12.restype = C.c_int
 
-    lib.dsc_get_stereo_nv12_frame.argtypes = [
+    lib.dsc_get_stereo_frame_nv12.argtypes = [
         dsc_device_p,
+        C.c_int,
         C.POINTER(dsc_image_nv12_t),
     ]
-    lib.dsc_get_stereo_nv12_frame.restype = C.c_int
+    lib.dsc_get_stereo_frame_nv12.restype = C.c_int
 
     lib.dsc_available_imu.argtypes = [dsc_device_p]
     lib.dsc_available_imu.restype = C.c_size_t
@@ -295,6 +303,7 @@ def bind(lib):
 
     lib.dsc_get_camera_intrinsics.argtypes = [
         dsc_device_p,
+        C.c_int,  # dsc_vflow_type_t
         C.c_int,  # dsc_camera_index_t
         C.POINTER(dsc_camera_intrinsics_t),
     ]
@@ -308,6 +317,7 @@ def bind(lib):
 
     lib.dsc_get_relative_R.argtypes = [
         dsc_device_p,
+        C.c_int,  # dsc_vflow_type_t
         C.c_int,  # dsc_reference_frame_t
         C.c_int,  # dsc_reference_frame_t
         C.POINTER(C.c_double),
@@ -318,18 +328,21 @@ def bind(lib):
         dsc_device_p,
         C.c_int,
         C.c_int,
+        C.c_int,
         C.POINTER(C.c_double),
     ]
     lib.dsc_get_relative_T.restype = C.c_int
 
     lib.dsc_get_calibration.argtypes = [
         dsc_device_p,
+        C.c_int,
         C.POINTER(dsc_calibration_t),
     ]
     lib.dsc_get_calibration.restype = C.c_int
 
     lib.dsc_convert_calibration.argtypes = [
         dsc_device_p,
+        C.c_int,  # dsc_vflow_type_t
         C.c_int,  # dsc_reference_frame_t
         C.POINTER(C.c_double),
         C.POINTER(C.c_double),

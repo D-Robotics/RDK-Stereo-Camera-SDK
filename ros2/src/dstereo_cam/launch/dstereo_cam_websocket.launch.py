@@ -3,55 +3,100 @@
 # SPDX-License-Identifier: MIT
 # See the LICENSE file in the project root for the full license text.
 
-"""Launch the RDK stereo camera and expose its image stream to the browser viewer.
+"""Launch the RDK stereo camera and expose one image mode in the browser viewer.
 
     ros2 launch dstereo_cam dstereo_cam_websocket.launch.py
-    ros2 launch dstereo_cam dstereo_cam_websocket.launch.py stitch:=top_bottom
+    ros2 launch dstereo_cam dstereo_cam_websocket.launch.py view:=native_independent
+    ros2 launch dstereo_cam dstereo_cam_websocket.launch.py native_stitch:=left_right
 
-The camera comes from dstereo_cam.launch.py, included rather than described again,
-so this file cannot drift from it: the arguments, their defaults and their
-descriptions are that file's, and ``--show-args`` lists them here too.
+The camera comes from dstereo_cam.launch.py, so every camera argument is
+available here with the same defaults and descriptions.
 
-What it adds is the pair of TROS nodes that carry the picture to a browser.
-hobot_codec encodes nv12 as jpeg on an ordinary ROS topic, websocket serves
-that topic over its socket, and the websocket launch file starts the nginx
-that hands out the page:
+Only one image mode is served.  With view left at auto, the first available mode
+in this order is used:
+
+    rectify_combined, rectify_independent, native_combined, native_independent
+
+A stitched mode needs that stream's stitch layout to be set; a split mode needs
+the stream to be enabled.  Split modes put the left eye on channel 0 and the
+right eye on channel 1, so the single-channel combined modes also use channel 0.
 
     http://<board>:8000
-
-With stitch set, one frame holds both eyes and that frame is channel 0.  With
-stitch none there is no such frame, so the left eye is channel 0 and the right
-eye is channel 1, each with its own encoder and its own websocket.
 """
 
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, OpaqueFunction
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from launch_ros.descriptions import ParameterValue
 
 
-# Two encoders run at once when stitch is none, and hobot_codec's channel is
-# the processing channel number, of which there are four, so they take 0 and 1.
-CHANNEL_LEFT = 0
-CHANNEL_RIGHT = 1
-
-# The node's own default, and enough for a preview.
 JPEG_QUALITY = 80.0
+VIEW_CHOICES = (
+    "auto",
+    "rectify_combined",
+    "rectify_independent",
+    "native_combined",
+    "native_independent",
+)
 
 
-def _encode(sub_topic, pub_topic, name, channel):
-    """Create one hobot_codec node that converts an NV12 topic to JPEG.
+def _require_device(context):
+    """Fail early with the viewer's own usage when device was not given."""
+    if LaunchConfiguration("device").perform(context) == "":
+        raise RuntimeError(
+            "device is required, for example:\n"
+            "  ros2 launch dstereo_cam dstereo_cam_websocket.launch.py device:=A1")
 
-    in_mode is stated as ros because the TROS launch file for this node
-    overrides the node's own default with shared_mem, which would have it wait
-    on hbmem_img.  Nothing here publishes hbmem_img: the camera publishes
-    sensor_msgs/Image.
-    """
+
+def _enabled(context, flag):
+    return LaunchConfiguration(flag).perform(context).lower() == "true"
+
+
+def _stitched(context, flag):
+    return LaunchConfiguration(flag).perform(context) != "none"
+
+
+def _resolve_view(context):
+    """Return the mode to serve, following the fixed priority when view is auto."""
+    requested = LaunchConfiguration("view").perform(context)
+    if requested not in VIEW_CHOICES:
+        raise RuntimeError(
+            "view must be one of: " + ", ".join(VIEW_CHOICES))
+
+    rectify_ready = _enabled(context, "rectify_enable")
+    native_ready = _enabled(context, "native_enable")
+
+    if requested != "auto":
+        stream, kind = requested.split("_")
+        if stream == "rectify" and not rectify_ready:
+            raise RuntimeError("view " + requested + " needs rectify_enable")
+        if stream == "native" and not native_ready:
+            raise RuntimeError("view " + requested + " needs native_enable")
+        if kind == "combined" and not _stitched(context, stream + "_stitch"):
+            raise RuntimeError("view " + requested + " needs " + stream + "_stitch")
+        return requested
+
+    if rectify_ready and _stitched(context, "rectify_stitch"):
+        return "rectify_combined"
+    if rectify_ready:
+        return "rectify_independent"
+    if native_ready and _stitched(context, "native_stitch"):
+        return "native_combined"
+    if native_ready:
+        return "native_independent"
+    raise RuntimeError("no stream is enabled")
+
+
+def _encode(sub_topic, pub_topic, name, channel, fps):
+    """Create one hobot_codec node that converts an NV12 topic to JPEG."""
     return Node(
         package="hobot_codec",
         executable="hobot_codec_republish",
@@ -66,21 +111,16 @@ def _encode(sub_topic, pub_topic, name, channel):
                 "sub_topic": sub_topic,
                 "pub_topic": pub_topic,
                 "jpg_quality": JPEG_QUALITY,
-                "input_framerate": ParameterValue(
-                    LaunchConfiguration("fps"), value_type=int
-                ),
+                "input_framerate": fps,
             }
         ],
         output="screen",
+        ros_arguments=["--log-level", "error"],
     )
 
 
-def _websocket(image_topic, channel):
-    """Include one websocket channel and its nginx-backed browser page.
-
-    That file is what starts nginx, and it skips the start when nginx is
-    already up, so including it is also how the page gets served.
-    """
+def _websocket_include(image_topic, channel):
+    """Include the first websocket channel; it also starts nginx."""
     return IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
@@ -93,29 +133,22 @@ def _websocket(image_topic, channel):
             "websocket_image_topic": image_topic,
             "websocket_image_type": "mjpeg",
             "websocket_channel": str(channel),
-            # Nothing here publishes the AI detection topic this node otherwise
-            # subscribes to, and it complains about that every few seconds.
             "websocket_only_show_image": "True",
+            "log_level": "error",
         }.items(),
     )
 
 
-def _second_websocket(image_topic, channel):
-    """Create the named websocket node used for the second, unstitched eye.
-
-    websocket.launch.py fixes no node name, so including it a second time
-    would leave two nodes both called websocket.  This one is named.  nginx is
-    not its business: the include above has already started it.
-    """
+def _websocket_node(image_topic, channel, name):
+    """Create a named websocket channel; nginx comes from the include above."""
     return Node(
         package="websocket",
         executable="websocket",
-        name="websocket_right",
+        name=name,
         parameters=[
             {
                 "image_topic": image_topic,
                 "image_type": "mjpeg",
-                # See the note on the include: no AI detection topic is published here.
                 "only_show_image": True,
                 "output_fps": 0,
                 "smart_topic": "/hobot_mono2d_body_detection",
@@ -123,35 +156,49 @@ def _second_websocket(image_topic, channel):
             }
         ],
         output="screen",
+        ros_arguments=["--log-level", "error"],
     )
 
 
 def _web(context):
-    """Create one or two encoder/websocket paths after stitch resolves.
+    """Create the encoder and websocket channels for the resolved mode."""
+    mode = _resolve_view(context)
+    fps = int(LaunchConfiguration("fps").perform(context))
+    stream, kind = mode.split("_")
+    base = "/camera/" + stream
 
-    Which topics exist is a property of the resolved stitch value, and the
-    number of encoders and websockets follows from it, so none of this can be
-    decided while the launch description is being put together.
-    """
-    if LaunchConfiguration("stitch").perform(context) != "none":
-        image = LaunchConfiguration("image_topic").perform(context)
-        return [
-            _encode(image, "/image_jpeg", "hobot_codec_web", CHANNEL_LEFT),
-            _websocket("/image_jpeg", CHANNEL_LEFT),
-        ]
+    if kind == "combined":
+        images = (("combined", base + "/combined"),)
+    else:
+        images = (("left", base + "/left"), ("right", base + "/right"))
 
-    left = LaunchConfiguration("left_image_topic").perform(context)
-    right = LaunchConfiguration("right_image_topic").perform(context)
-    return [
-        _encode(left, "/image_jpeg_left", "hobot_codec_left", CHANNEL_LEFT),
-        _encode(right, "/image_jpeg_right", "hobot_codec_right", CHANNEL_RIGHT),
-        _websocket("/image_jpeg_left", CHANNEL_LEFT),
-        _second_websocket("/image_jpeg_right", CHANNEL_RIGHT),
-    ]
+    nodes = []
+    for channel, (eye, topic) in enumerate(images):
+        jpeg_topic = "/image_jpeg_%s_%s" % (stream, eye)
+        nodes.append(
+            _encode(topic, jpeg_topic, "hobot_codec_%s_%s" % (stream, eye), channel, fps))
+        if channel == 0:
+            nodes.append(_websocket_include(jpeg_topic, channel))
+        else:
+            nodes.append(_websocket_node(jpeg_topic, channel, "websocket_%s_%s" % (stream, eye)))
+    return nodes
 
 
 def generate_launch_description():
     """Return the camera plus deferred browser-streaming launch description."""
+    device_argument = DeclareLaunchArgument(
+        "device",
+        default_value="",
+        description="Camera model, required (GS130W, GS130WI, A1 or A1P)",
+    )
+
+    view_argument = DeclareLaunchArgument(
+        "view",
+        default_value="auto",
+        description="Image mode to serve: auto, rectify_combined, rectify_independent, "
+                    "native_combined or native_independent",
+    )
+
     camera = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
@@ -162,6 +209,14 @@ def generate_launch_description():
         )
     )
 
-    # The include has to come first: it is what declares stitch and the rest,
-    # and _web reads them out of the context it fills in.
-    return LaunchDescription([camera, OpaqueFunction(function=_web)])
+    # The include declares the stream flags and stitch layouts, and _web reads
+    # them back out of the context it fills in.
+    return LaunchDescription(
+        [
+            device_argument,
+            view_argument,
+            OpaqueFunction(function=_require_device),
+            camera,
+            OpaqueFunction(function=_web),
+        ]
+    )

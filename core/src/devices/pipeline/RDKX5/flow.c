@@ -10,60 +10,50 @@
 
 #include <string.h>
 
-int vflow_build(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
-                hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
-                hbn_vnode_handle_t gdc, hbn_vnode_handle_t vse,
-                uint32_t vse_chn,
-                hbn_vnode_handle_t *out_node, uint32_t *out_chn)
+int vflow_build(
+    hbn_vflow_handle_t *vflow,
+    camera_handle_t cam_fd,
+    hbn_vnode_handle_t vin, uint32_t vin_chn,
+    hbn_vnode_handle_t isp, uint32_t isp_chn,
+    hbn_vnode_handle_t vse,
+    uint32_t native_vse_chn, hbn_vnode_handle_t native_gdc, uint32_t native_gdc_chn,
+    hbn_vnode_handle_t *native_out_node, uint32_t *native_out_chn,
+    uint32_t rectify_vse_chn, hbn_vnode_handle_t rectify_gdc, uint32_t rectify_gdc_chn,
+    hbn_vnode_handle_t *rectify_out_node, uint32_t *rectify_out_chn)
 {
-    if (hbn_vflow_create(vflow) != 0) {
-        *vflow = 0;
-        return -1;
-    }
-    if (hbn_vflow_add_vnode(*vflow, vin) != 0 ||
-        hbn_vflow_add_vnode(*vflow, isp) != 0 ||
-        (gdc != 0 && hbn_vflow_add_vnode(*vflow, gdc) != 0) ||
-        (vse != 0 && hbn_vflow_add_vnode(*vflow, vse) != 0))
-        return -1;
+    if(hbn_vflow_create(vflow) != 0){ *vflow = 0; return -1; }
 
-    if(hbn_vflow_bind_vnode(*vflow, vin, 0, isp, 0) != 0)return -1;
-    if(gdc != 0 && hbn_vflow_bind_vnode(*vflow, isp, 0, gdc, 0) != 0)return -1;
-    if(vse != 0){
-        const hbn_vnode_handle_t src = (gdc != 0) ? gdc : isp;
-        if(hbn_vflow_bind_vnode(*vflow, src, 0, vse, 0) != 0) return -1;
-        *out_node = vse;
-        *out_chn  = vse_chn;
-    }
-    else if(gdc != 0){
-        *out_node = gdc;
-        *out_chn  = 0;
-    }
-    else{
-        *out_node = isp;
-        *out_chn  = ISP_MAIN_FRAME;
-    }
+    if(hbn_vflow_add_vnode(*vflow, vin) != 0) return -1;
+    if(hbn_vflow_add_vnode(*vflow, isp) != 0) return -1;
+    if(hbn_vflow_add_vnode(*vflow, vse) != 0) return -1;
+    if(native_gdc && hbn_vflow_add_vnode(*vflow, native_gdc) != 0) return -1;
+    if(rectify_gdc && hbn_vflow_add_vnode(*vflow, rectify_gdc) != 0) return -1;
 
-    if(hbn_camera_attach_to_vin(cam_fd, vin) != 0)return -1;
+    if(hbn_vflow_bind_vnode(*vflow, vin, vin_chn, isp, 0) != 0) return -1;
+    if(hbn_vflow_bind_vnode(*vflow, isp, isp_chn, vse, 0) != 0) return -1;
+    if(native_gdc &&
+       hbn_vflow_bind_vnode(*vflow, vse, native_vse_chn, native_gdc, 0) != 0) return -1;
+    if(rectify_gdc &&
+       hbn_vflow_bind_vnode(*vflow, vse, rectify_vse_chn, rectify_gdc, 0) != 0) return -1;
+    if(hbn_camera_attach_to_vin(cam_fd, vin) != 0) return -1;
 
+    if (native_out_node) {
+        *native_out_node = native_gdc ? native_gdc : vse;
+        *native_out_chn = native_gdc ? native_gdc_chn : native_vse_chn;
+    }
+    if (rectify_out_node) {
+        *rectify_out_node = rectify_gdc ? rectify_gdc : vse;
+        *rectify_out_chn = rectify_gdc ? rectify_gdc_chn : rectify_vse_chn;
+    }
     return 0;
 }
 
-void teardown_cam(hbn_vflow_handle_t vflow, camera_handle_t cam_fd,
-                  hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
-                  hbn_vnode_handle_t vse, hbn_vnode_handle_t gdc,
-                  hb_mem_common_buf_t *gdc_bin, int reset_gpio)
+void teardown_cam(hbn_vflow_handle_t vflow, camera_handle_t cam_fd)
 {
-    (void)vin; (void)isp; (void)vse; (void)gdc; (void)reset_gpio;
-
     if(vflow != 0){
         hbn_vflow_stop(vflow);
         hbn_vflow_destroy(vflow);
     }
 
     if(cam_fd != 0)hbn_camera_destroy(cam_fd);
-
-    if(gdc_bin != 0 && gdc_bin->fd != 0){
-        hb_mem_free_buf(gdc_bin->fd);
-        memset(gdc_bin, 0, sizeof(*gdc_bin));
-    }
 }

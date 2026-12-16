@@ -26,86 +26,82 @@ namespace {
 // SC132GS 芯片 ID：寄存器和值须与 dsc-detect-camera 一致。
 constexpr uint16_t kChipIdReg = 0x3107;
 constexpr uint16_t kChipId    = 0x0132;
+constexpr uint32_t kVinOutputChannel = 0;
+constexpr uint32_t kIspOutputChannel = 0;
+constexpr uint32_t kGdcOutputChannel = 0;
 
-/**
- * @brief Convert the driver's LPWM trigger timestamp to nanoseconds.
- *
- * @param[in] info Frame information returned with the frame.
- * @return Trigger edge in nanoseconds on the device clock.
- */
 int64_t trigger_ts_ns(const hbn_frame_info_t &info)
 {
     return static_cast<int64_t>(info.trig_tv.tv_sec) * 1000000000LL +
            static_cast<int64_t>(info.trig_tv.tv_usec) * 1000LL;
 }
 
-/**
- * @brief Approximate mid-exposure from the trigger edge and frame start.
- *
- * The IMU tracker uses the trigger edge itself. There is deliberately no
- * fallback to the driver's timestamps field, so a frame without trigger
- * information reports 0 rather than a value from a different clock.
- *
- * @param[in] info Frame information returned with the frame.
- * @return Exposure midpoint in nanoseconds on the device clock, or 0 when
- *         trig_tv is unset.
- */
-uint64_t frame_ts_ns(const hbn_frame_info_t &info)
+// Pick the VSE output size and channel: undo the install rotation, grow the target
+// until it covers the sensor aspect, then use the smallest channel that fits.
+// 计算 VSE 输出尺寸和通道：逆转安装角，把目标撑到刚好覆盖源图比例，再选能装下的最小通道。
+uint32_t vse_output(bool native, int angle, uint32_t src_w, uint32_t src_h,
+                    uint32_t dst_w, uint32_t dst_h,
+                    uint32_t &out_w, uint32_t &out_h)
 {
-    const int64_t trigger_ns = trigger_ts_ns(info);
-    const int64_t frame_start_ns =
-        static_cast<int64_t>(info.tv.tv_sec) * 1000000000LL +
-        static_cast<int64_t>(info.tv.tv_usec) * 1000LL;
-    if(trigger_ns <= 0 || frame_start_ns <= trigger_ns)
-        return static_cast<uint64_t>(trigger_ns > 0 ? trigger_ns : 0);
-    return static_cast<uint64_t>(trigger_ns + (frame_start_ns - trigger_ns) / 2);
+    uint32_t target_w = dst_w;
+    uint32_t target_h = dst_h;
+    if(angle == 90 || angle == 270){
+        const uint32_t tmp = target_w;
+        target_w = target_h;
+        target_h = tmp;
+    }
+
+    // Snap the box to the sensor-aspect lattice so the VSE can scale without stretching:
+    // the smallest multiple of the reduced sensor ratio that covers the target, kept
+    // 16-aligned because the VSE output must be.
+    // 把尺寸对齐到传感器比例的格点：取能覆盖目标的最小格点，并保持 16 对齐。
+    uint32_t a = src_w, b = src_h;
+    while(b){
+        const uint32_t r = a % b;
+        a = b;
+        b = r;
+    }
+    const uint32_t ratio_w = src_w / a;
+    const uint32_t ratio_h = src_h / a;
+    uint32_t k = (target_w + ratio_w - 1) / ratio_w;
+    const uint32_t k_height = (target_h + ratio_h - 1) / ratio_h;
+    if(k_height > k)k = k_height;
+    k = (k + 15u) / 16u * 16u;
+    const uint32_t k_max = a;   // the sensor itself is ratio_w*a x ratio_h*a
+    if(k > k_max)k = k_max;
+
+    out_w = ratio_w * k;
+    out_h = ratio_h * k;
+
+
+    uint32_t channel = native ? 0 : 5;
+    if(out_w <= 1280 && out_h <= 720)channel = native ? 4 : 3;
+    else if(out_w <= 1920 && out_h <= 1080)channel = native ? 2 : 1;
+
+    // Channel 5 only upscales; keep the source size and let GDC downscale.
+    // 通道 5 只能放大，保持源尺寸，下采样交给 GDC。
+    if(channel == 5 && out_w <= src_w && out_h <= src_h){
+        out_w = src_w;
+        out_h = src_h;
+    }
+    return channel;
 }
 
-/* Fetch one frame from @p node, check the geometry and LPWM timestamp, and copy the
- * planes into caller-owned buffers. ISP, GDC and VSE all publish single images on this
- * platform, read with the plain getframe. */
-Status fetch_image(hbn_vnode_handle_t node, uint32_t chn,
-                   uint8_t *y, uint8_t *uv,
-                   uint32_t width, uint32_t height,
-                   uint32_t y_stride, uint32_t uv_stride,
-                   uint64_t *timestamp_ns, uint64_t *trigger_ns,
-                   uint32_t timeout_ms)
+// Scale intrinsics from the sensor size to the VSE output size. The VSE keeps the
+// sensor aspect, so one factor applies to both axes.
+// 把内参从 sensor 尺寸换算到 VSE 输出尺寸；VSE 保持源图比例，两轴用同一系数。
+void scale_calibration(StereoImuModel &cal, double ratio)
 {
-    hbn_vnode_image_t img;
-    memset(&img, 0, sizeof(img));
-    if(hbn_vnode_getframe(node, chn, timeout_ms, &img) != 0)
-        return Status::Timeout;
-
-    // Check width/height; report error on mismatch, the caller's geometry is not
-    // converted or cropped here
-    if((uint32_t)img.buffer.width != width || (uint32_t)img.buffer.height != height){
-        hbn_vnode_releaseframe(node, chn, &img);
-        return Status::ParamError;
+    for(CameraIntrinsics *camera : {&cal.cam_left, &cal.cam_right}){
+        camera->fx *= ratio;
+        camera->fy *= ratio;
+        camera->cx = (camera->cx + 0.5) * ratio - 0.5;
+        camera->cy = (camera->cy + 0.5) * ratio - 0.5;
+        camera->K[0] = camera->fx;
+        camera->K[2] = camera->cx;
+        camera->K[4] = camera->fy;
+        camera->K[5] = camera->cy;
     }
-
-    // A frame without LPWM trigger information has no exposure instant to pair with IMU
-    // samples: this is a hardware fault, reported as HwError so the capture thread stops
-    // instead of delivering a timestamp from another clock.
-    const uint64_t ts_ns = frame_ts_ns(img.info);
-    if(ts_ns == 0){
-        hbn_vnode_releaseframe(node, chn, &img);
-        return Status::HwError;
-    }
-
-    // Copy row by row using each plane's stride
-    for(uint32_t r = 0; r < height; ++r)
-        memcpy(y + (std::size_t)r * y_stride,
-               img.buffer.virt_addr[0] + (std::size_t)r * img.buffer.stride, width);
-    for(uint32_t r = 0; r < height / 2; ++r)
-        memcpy(uv + (std::size_t)r * uv_stride,
-               img.buffer.virt_addr[1] + (std::size_t)r * img.buffer.stride, width);
-
-    *timestamp_ns = ts_ns;
-    const int64_t trigger_value_ns = trigger_ts_ns(img.info);
-    *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
-
-    hbn_vnode_releaseframe(node, chn, &img);
-    return Status::Ok;
 }
 
 // Approximate mid-exposure from the trigger edge and frame start; fall back to the trigger.
@@ -122,27 +118,37 @@ uint64_t frame_ts_ns(const hbn_frame_info_t &info)
 }
 
 struct Pipeline::Impl {
-    bool probed     = false;   // both sensors answered the chip-id probe
-    bool inited = false;   // stream built
-    bool hb_mem_opened = false;   // hb_mem_module_open() has been called and not closed
+    bool probed = false;
+    bool inited = false;
+
+    static constexpr std::size_t kStreams = static_cast<std::size_t>(VflowType::Num);
 
     struct CamHw {
         camera_handle_t    cam_fd  = 0;
-        hbn_vnode_handle_t vin = 0, isp = 0, vse = 0, gdc = 0;
+
+        hbn_vnode_handle_t vin           = 0;
+        hbn_vnode_handle_t isp           = 0;
+        hbn_vnode_handle_t vse           = 0;
+        hbn_vnode_handle_t gdc[kStreams] = {};
+        hb_mem_common_buf_t gdc_bin[kStreams] = {};
+
         hbn_vflow_handle_t vflow    = 0;
-        hbn_vnode_handle_t output_node = 0;
-        uint32_t           output_chn  = 0;
-        hbn_vnode_handle_t native_node = 0;   // ISP read point A: native frames (dual stream)
-        hb_mem_common_buf_t gdc_bin{};   // GDC config binary; only allocated in GDC modes
+
+        hbn_vnode_handle_t  out_node[kStreams] = {};
+        uint32_t            out_chn[kStreams] = {};
+        
         int  mipi_rx = -1, reset_gpio = -1, i2c_bus = -1;
         uint8_t i2c_addr = 0;   // 0 means not found. 0 表示未探测到。
     } cam[static_cast<std::size_t>(CamIndex::Num)];
 
-    // mid is the VSE input: GDC output when present, otherwise sensor size (pixels).
-    // mid 是 VSE 输入，单位为像素：有 GDC 时取其输出尺寸，否则取传感器尺寸。
-    uint32_t input_w = 0, input_h = 0, output_w = 0, output_h = 0;
-    uint32_t mid_w = 0, mid_h = 0, vse_chn = 0;
-    int install_angle = 0;
+    uint32_t input_w = 0, input_h = 0;
+
+    struct Stream {
+        bool     enabled = false;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+    Stream stream[kStreams] = {};
 };
 
 Pipeline::Pipeline(
@@ -184,55 +190,60 @@ Pipeline::~Pipeline()
 
 Pipeline::operator bool() const { return impl_ && impl_->probed; }
 
-Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
+Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, StereoImuModel *rectify_cal)
 {
     if(!impl_->probed)return Status::NotFound;
     if(impl_->inited)return Status::ParamError;
-
-    hb_mem_module_open();   // hold the hb_mem module for the pipeline's whole lifetime
-    impl_->hb_mem_opened = true;
-
-    // Geometry parameters. A zero size is rejected up front: aspect_roi() divides by
-    // the requested width and height, so a zero would fault instead of being reported
-    // as a parameter error. Everything after the hb_mem_module_open()
-    // above is released by deinit() on the way out.
-    if(cfg.sensor_width == 0 || cfg.sensor_height == 0 ||
-       cfg.output_width == 0 || cfg.output_height == 0){
-        deinit();
-        return Status::ParamError;
+    if(!cfg.sensor_width || !cfg.sensor_height)return Status::ParamError;
+    if(!cfg.native_enable && !cfg.rectify_enable)return Status::ParamError;
+    if(cfg.native_enable){
+        if(!cfg.native_output_width || !cfg.native_output_height)return Status::ParamError;
+        if(native_cal == nullptr)return Status::ParamError;
     }
+    if(cfg.rectify_enable){
+        if(!cfg.rectify_output_width || !cfg.rectify_output_height)return Status::ParamError;
+        if(rectify_cal == nullptr)return Status::ParamError;
+    }
+
+    const int install_angle =
+        ((cfg.rectify_enable ? rectify_cal : native_cal)->install_angle % 360 + 360) % 360;
+    if(install_angle % 90 != 0)return Status::ParamError;
+
+    constexpr std::size_t eyes = static_cast<std::size_t>(CamIndex::Num);
+
+    // Open the hbmem memory management module
+    // 打开 hbmem 内存管理模块
+    hb_mem_module_open();
+    impl_->inited = true;
 
     impl_->input_w = cfg.sensor_width;
     impl_->input_h = cfg.sensor_height;
-    impl_->output_w = cfg.output_width;
-    impl_->output_h = cfg.output_height;
 
-    // Raw bypasses GDC and VSE, so the size stays native despite ISP conversion to NV12.
-    // Raw 跳过 GDC 和 VSE；ISP 转换为 NV12，但保留传感器原尺寸。
-    if(cfg.mode == OutputMode::Raw)
-        if(cfg.sensor_width != cfg.output_width || cfg.sensor_height != cfg.output_height){
-            deinit();
-            return Status::ParamError;
-        }
+    auto &native_stream = impl_->stream[static_cast<std::size_t>(VflowType::Native)];
+    native_stream.enabled = cfg.native_enable;
+    native_stream.width   = cfg.native_output_width;
+    native_stream.height  = cfg.native_output_height;
 
-    // The native second stream is the Rect chain's ISP read, so only Rect supports it
-    if(cfg.dual_stream && cfg.mode != OutputMode::Rect){
-        deinit();
-        return Status::Unsupported;
-    }
-    impl_->dual_stream = cfg.dual_stream;
+    auto &rectify_stream = impl_->stream[static_cast<std::size_t>(VflowType::Rectify)];
+    rectify_stream.enabled = cfg.rectify_enable;
+    rectify_stream.width   = cfg.rectify_output_width;
+    rectify_stream.height  = cfg.rectify_output_height;
 
     // The probed I2C bus determines the wired MIPI receiver and reset GPIO.
     // 根据探测到的 I2C 总线确定 MIPI 接收端和复位 GPIO。
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+    for(std::size_t i = 0; i < eyes; i++){
         const int bus = impl_->cam[i].i2c_bus;
-        if(bus < 0 || bus >= 32 || cfg.bus_mipi_rx[bus] == 0xFF)return Status::ParamError;
+        if(bus < 0 || bus >= 32 || cfg.bus_mipi_rx[bus] == 0xFF){
+            deinit();
+            return Status::ParamError;
+        }
 
         impl_->cam[i].mipi_rx    = cfg.bus_mipi_rx[bus];
         impl_->cam[i].reset_gpio = cfg.bus_reset_gpio[bus];
     }
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+    // Open Camera Node
+    for(std::size_t i = 0; i < eyes; i++){
         // Fixed SC132GS link clock, settle and MCLK, independent of frame size.
         // SC132GS 的链路时钟、settle 和 MCLK 固定，不随帧尺寸变化。
         int ret = camera_open(
@@ -240,7 +251,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
             impl_->cam[i].i2c_addr,
             impl_->input_w, impl_->input_h, cfg.fps,
             cfg.line_length, cfg.frame_length,
-            1200, 20, 1, cfg.tuning_file);
+            1200, 20, 1, cfg.eeprom_addr, cfg.tuning_file);
 
         if(ret){
             deinit();
@@ -248,232 +259,194 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         }
     }
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+    // Open VIN Node
+    for(std::size_t i = 0; i < eyes; i++){
         int ret = vin_open(
             &impl_->cam[i].vin,
             impl_->cam[i].mipi_rx,
-            impl_->input_w, impl_->input_h, cfg.fps);
+            impl_->input_w, impl_->input_h, cfg.fps, kVinOutputChannel);
         if(ret){
             deinit();
             return Status::HwError;
         }
     }
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+    // Open ISP Node
+    for(std::size_t i = 0; i < eyes; i++){
         int ret = isp_open(
             &impl_->cam[i].isp,
-            impl_->input_w, impl_->input_h);
+            impl_->input_w, impl_->input_h, kIspOutputChannel);
         if(ret){
             deinit();
             return Status::HwError;
         }
     }
 
-    // GDC node
-    // Rect: rectify + rotation, and the terminal node of the chain;
-    // Resize + install rotation: pure rotation;
-    // Raw: skip GDC
-    if(cfg.mode != OutputMode::Raw){
-        // Resize and Rect both update output intrinsics, so both need calibration.
-        if(cal == nullptr){
+    // Calculate the VSE channels and output sizes for Native and Rectify.
+    // 计算 Native 和 Rectify 的 VSE 通道和输出尺寸。
+    uint32_t native_vse_width = 0, native_vse_height = 0, native_vse_chn = 0;
+    uint32_t rectify_vse_width = 0, rectify_vse_height = 0, rectify_vse_chn = 0;
+    if(native_stream.enabled)native_vse_chn = vse_output(
+        true, install_angle,
+        impl_->input_w, impl_->input_h,
+        native_stream.width, native_stream.height,
+        native_vse_width, native_vse_height);
+    if(rectify_stream.enabled)rectify_vse_chn = vse_output(
+        false, install_angle,
+        impl_->input_w, impl_->input_h,
+        rectify_stream.width, rectify_stream.height,
+        rectify_vse_width, rectify_vse_height);
+
+    // Open VSE Node
+    for(std::size_t i = 0; i < eyes; i++){
+        uint32_t enable[6] = {0, 0, 0, 0, 0, 0};
+        uint32_t width[6]  = {0, 0, 0, 0, 0, 0};
+        uint32_t height[6] = {0, 0, 0, 0, 0, 0};
+        if(native_stream.enabled){
+            enable[native_vse_chn] = 1;
+            width[native_vse_chn]  = native_vse_width;
+            height[native_vse_chn] = native_vse_height;
+        }
+        if(rectify_stream.enabled){
+            enable[rectify_vse_chn] = 1;
+            width[rectify_vse_chn]  = rectify_vse_width;
+            height[rectify_vse_chn] = rectify_vse_height;
+        }
+
+        if(vse_open(&impl_->cam[i].vse, impl_->input_w, impl_->input_h,
+                    enable[0], width[0], height[0],
+                    enable[1], width[1], height[1],
+                    enable[2], width[2], height[2],
+                    enable[3], width[3], height[3],
+                    enable[4], width[4], height[4],
+                    enable[5], width[5], height[5]) != 0){
             deinit();
-            return Status::ParamError;
-        }
-
-        // The GDC map supports only multiples of 90°.
-        // GDC 映射只支持 90 度的整数倍。
-        impl_->install_angle = ((cal->install_angle % 360) + 360) % 360;
-        if(impl_->install_angle % 90 != 0){
-            deinit();
-            return Status::ParamError;
-        }
-
-        // Rotated width/height: the map is built in the output orientation, so the
-        // sensor size is swapped for 90 and 270 degrees
-        const bool swap = (impl_->install_angle == 90 || impl_->install_angle == 270);
-        const uint32_t src_w = swap ? impl_->input_h : impl_->input_w;
-        const uint32_t src_h = swap ? impl_->input_w : impl_->input_h;
-
-        if(cfg.mode == OutputMode::Rect){
-            // The GDC is the terminal node: it rectifies and scales straight to the
-            // requested output size, so the map and the grid are that size (no
-            // intermediate rectification grid and no VSE stage). Rotation is applied by
-            // the GDC, so the rectification is computed for the rotated orientation and
-            // the source size is swapped. stereo_rectify_to() writes the virtual
-            // intrinsics at the output resolution, so the calibration needs no further
-            // crop/scale correction below.
-            const uint32_t rect_w = impl_->output_w;
-            const uint32_t rect_h = impl_->output_h;
-
-            // Stereo distortion rectification for both cameras
-            std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
-            Status st = base::stereo_rectify_to(
-                cal, src_w, src_h, rect_w, rect_h,
-                &map[static_cast<std::size_t>(CamIndex::Left)],
-                &map[static_cast<std::size_t>(CamIndex::Right)]);
-            if(st != Status::Ok){
-                deinit();
-                return Status::Unsupported;
-            }
-
-            // gdc_open per camera (map[0]=Right, map[1]=Left)
-            for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-                int ret = gdc_open(
-                    &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
-                    map[i].data(), impl_->input_w, impl_->input_h,
-                    rect_w, rect_h, impl_->install_angle);
-                if(ret){
-                    deinit();
-                    return Status::HwError;
-                }
-            }
-
-            // Terminal GDC: the rectified frame already has the requested size, the whole
-            // frame is handed to the caller, and the calibration is already at that size.
-            impl_->mid_w = rect_w;
-            impl_->mid_h = rect_h;
-
-            // Dual read: the native stream re-reads the ISP frames the GDC consumes.
-            // No extra binding is needed for an intermediate-node read (the RDKS600
-            // backend is board-verified with the same topology).
-            if(impl_->dual_stream)
-                for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++)
-                    impl_->cam[i].native_node = impl_->cam[i].isp;
-        }
-        else if(impl_->install_angle != 0){
-            // Rotation-only correction: identity map, so the GDC only rotates and the
-            // mid size stays the source size
-            impl_->mid_w = src_w;
-            impl_->mid_h = src_h;
-
-            // Generate identity Map
-            std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
-            const uint32_t n = impl_->mid_w * impl_->mid_h;
-            for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-                map[i].resize(n);
-                for(uint32_t p = 0; p < n; p++){
-                    map[i][p].x = p % impl_->mid_w;
-                    map[i][p].y = p / impl_->mid_w;
-                }
-            }
-
-            for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-                int ret = gdc_open(
-                    &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
-                    map[i].data(), impl_->input_w, impl_->input_h,
-                    impl_->mid_w, impl_->mid_h, impl_->install_angle);
-                if(ret){
-                    deinit();
-                    return Status::HwError;
-                }
-            }
-        }
-        else{
-            impl_->mid_w = impl_->input_w;
-            impl_->mid_h = impl_->input_h;
+            return Status::HwError;
         }
     }
 
-    // VSE node (Resize only: Rect publishes the whole terminal-GDC frame above)
-    if(cfg.mode == OutputMode::Resize){
-        // Aspect-ratio-preserving ROI, then the VSE output channel: the down-scaling
-        // channel when the ROI covers the output, the up-scaling channel when it is
-        // smaller (0 = down-scaling, 5 = up-scaling on this platform)
-        const common_rect_t roi = aspect_roi(impl_->mid_w, impl_->mid_h,
-                                             impl_->output_w, impl_->output_h);
-        impl_->vse_chn = (impl_->output_w > roi.w || impl_->output_h > roi.h) ? 5 : 0;
+    // Calculate the GDC grid and tweak the virtual intrinsics.
+    // 计算 GDC 网格并修改虚拟内参。
+    std::vector<RemapPoint> native_left, native_right;
+    std::vector<RemapPoint> rectify_left, rectify_right;
 
-        // The caller chooses the output size; there is no supported-size table here.
-        // aspect_roi() may round the crop by up to one pixel for an arbitrary output
-        // size, which only makes the horizontal and vertical scale differ by that same
-        // sub-pixel amount and is recorded by the intrinsics write-back below. Any size
-        // the hardware truly cannot serve fails in vse_open(), which fails init.
+    if(native_stream.enabled){
+        StereoImuModel cal = *native_cal;
+        scale_calibration(cal, static_cast<double>(native_vse_width) / impl_->input_w);
+        const Status st = base::stereo_resize(&cal, native_vse_width, native_vse_height,
+                                              native_stream.width, native_stream.height,
+                                              &native_left, &native_right);
+        if(st != Status::Ok){
+            deinit();
+            return st;
+        }
+        *native_cal = cal;
+    }
 
-        // vse_open per camera
-        for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-            int ret = vse_open(
-                &impl_->cam[i].vse, impl_->mid_w, impl_->mid_h,
-                impl_->output_w, impl_->output_h, impl_->vse_chn);
-            if(ret){
+    if(rectify_stream.enabled){
+        StereoImuModel cal = *rectify_cal;
+        scale_calibration(cal, static_cast<double>(rectify_vse_width) / impl_->input_w);
+        const Status st = base::stereo_rectify(&cal, rectify_vse_width, rectify_vse_height,
+                                               rectify_stream.width, rectify_stream.height,
+                                               &rectify_left, &rectify_right);
+        if(st != Status::Ok){
+            deinit();
+            return st;
+        }
+        *rectify_cal = cal;
+    }
+
+    // Open GDC Node
+    for(std::size_t i = 0; i < eyes; i++){
+        const bool left_eye = i == static_cast<std::size_t>(CamIndex::Left);
+        auto &camera = impl_->cam[i];
+
+        if(native_stream.enabled){
+            const auto &grid = left_eye ? native_left : native_right;
+            const auto *points = reinterpret_cast<const point_t *>(grid.data());
+            if(gdc_open(&camera.gdc[static_cast<std::size_t>(VflowType::Native)],
+                        &camera.gdc_bin[static_cast<std::size_t>(VflowType::Native)],
+                        points, native_vse_width, native_vse_height,
+                        native_stream.width, native_stream.height, kGdcOutputChannel) != 0){
                 deinit();
                 return Status::HwError;
             }
         }
 
-        // Update both cameras' intrinsics from VSE input coordinates to output coordinates.
-        // 将双目内参从 VSE 输入坐标系换算到输出坐标系。
-        const double sfx = static_cast<double>(impl_->output_w) / roi.w;
-        const double sfy = static_cast<double>(impl_->output_h) / roi.h;
-        for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
-            k->fx = k->fx * sfx;
-            k->fy = k->fy * sfy;
-            k->cx = (k->cx - roi.x) * sfx;
-            k->cy = (k->cy - roi.y) * sfy;
-            k->K[0] = k->fx; k->K[2] = k->cx;
-            k->K[4] = k->fy; k->K[5] = k->cy;
+        if(rectify_stream.enabled){
+            const auto &grid = left_eye ? rectify_left : rectify_right;
+            const auto *points = reinterpret_cast<const point_t *>(grid.data());
+            if(gdc_open(&camera.gdc[static_cast<std::size_t>(VflowType::Rectify)],
+                        &camera.gdc_bin[static_cast<std::size_t>(VflowType::Rectify)],
+                        points, rectify_vse_width, rectify_vse_height,
+                        rectify_stream.width, rectify_stream.height, kGdcOutputChannel) != 0){
+                deinit();
+                return Status::HwError;
+            }
         }
     }
 
-    // Bind each eye's nodes into its own flow and remember the node/channel to fetch
-    // frames from (Raw: ISP, Resize: VSE, Rect: GDC, which rectifies+scales to the output)
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-        int ret = vflow_build(
-            &impl_->cam[i].vflow, impl_->cam[i].cam_fd,
-            impl_->cam[i].vin, impl_->cam[i].isp,
-            impl_->cam[i].gdc, impl_->cam[i].vse,
-            impl_->vse_chn,
-            &impl_->cam[i].output_node, &impl_->cam[i].output_chn);
-        if(ret){
+    // Build each eye: VIN -> ISP -> VSE with two output channels, one per stream.
+    for(std::size_t i = 0; i < eyes; i++){
+        auto &camera = impl_->cam[i];
+        const std::size_t native  = static_cast<std::size_t>(VflowType::Native);
+        const std::size_t rectify = static_cast<std::size_t>(VflowType::Rectify);
+
+        if(vflow_build(&camera.vflow, camera.cam_fd,
+                       camera.vin, kVinOutputChannel, camera.isp, kIspOutputChannel,
+                       camera.vse,
+                       native_vse_chn,
+                       native_stream.enabled ? camera.gdc[native] : 0, kGdcOutputChannel,
+                       native_stream.enabled ? &camera.out_node[native] : nullptr,
+                       native_stream.enabled ? &camera.out_chn[native] : nullptr,
+                       rectify_vse_chn,
+                       rectify_stream.enabled ? camera.gdc[rectify] : 0, kGdcOutputChannel,
+                       rectify_stream.enabled ? &camera.out_node[rectify] : nullptr,
+                       rectify_stream.enabled ? &camera.out_chn[rectify] : nullptr) != 0){
             deinit();
             return Status::HwError;
         }
     }
 
-    impl_->inited = true;
     return Status::Ok;
 }
 
 void Pipeline::deinit()
 {
-    // Runs on every init() failure path, where inited is still false, so an
-    // "if(!inited) return" guard would skip cleanup entirely. teardown_cam()
-    // ignores zero handles.
+    if(!impl_->inited)
+        return;
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-        // teardown_cam() only releases nodes the flow owns, which is true once
-        // vflow_build() has added them; before that init() has to close them.
-        if(impl_->cam[i].vflow == 0){
-            if(impl_->cam[i].vin)hbn_vnode_close(impl_->cam[i].vin);
-            if(impl_->cam[i].isp)hbn_vnode_close(impl_->cam[i].isp);
-            if(impl_->cam[i].vse)hbn_vnode_close(impl_->cam[i].vse);
-            if(impl_->cam[i].gdc)hbn_vnode_close(impl_->cam[i].gdc);
+    constexpr std::size_t eyes = static_cast<std::size_t>(CamIndex::Num);
+
+    for(std::size_t i = 0; i < eyes; i++){
+        auto &camera = impl_->cam[i];
+        teardown_cam(camera.vflow, camera.cam_fd);
+
+        for(std::size_t s = 0; s < Impl::kStreams; ++s){
+            if(camera.gdc_bin[s].fd != 0)
+                hb_mem_free_buf(camera.gdc_bin[s].fd);
+            camera.gdc_bin[s] = hb_mem_common_buf_t{};
+            camera.gdc[s] = 0;
+            camera.out_node[s] = 0;
+            camera.out_chn[s] = 0;
         }
-        teardown_cam(impl_->cam[i].vflow, impl_->cam[i].cam_fd,
-                     impl_->cam[i].vin, impl_->cam[i].isp,
-                     impl_->cam[i].vse, impl_->cam[i].gdc,
-                     &impl_->cam[i].gdc_bin, impl_->cam[i].reset_gpio);
-        // The handles passed to teardown_cam() are by value; clear the stored copies here.
-        // teardown_cam() 按值接收句柄；这里清空保存的句柄。
-        impl_->cam[i].cam_fd = 0;
-        impl_->cam[i].vin = impl_->cam[i].isp = impl_->cam[i].vse = impl_->cam[i].gdc = 0;
-        impl_->cam[i].vflow = 0;
-        impl_->cam[i].output_node = 0;
-        impl_->cam[i].output_chn  = 0;
-        impl_->cam[i].native_node = 0;
+
+        camera.cam_fd = 0;
+        camera.vin = 0;
+        camera.isp = 0;
+        camera.vse = 0;
+        camera.vflow = 0;
     }
 
     // Reset after both flows are gone so controlled sensors can be probed again.
     // 两路采集流销毁后再复位，让受控传感器可再次被探测。
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+    for(std::size_t i = 0; i < eyes; i++){
         if(impl_->cam[i].reset_gpio >= 0)
             sensor_power(impl_->cam[i].reset_gpio, 1);
     }
 
     impl_->inited = false;
-    if(impl_->hb_mem_opened){
-        hb_mem_module_close();
-        impl_->hb_mem_opened = false;
-    }
+    hb_mem_module_close();
 }
 
 Status Pipeline::start(CamIndex first)
@@ -506,7 +479,7 @@ void Pipeline::stop()
             hbn_vflow_stop(impl_->cam[i].vflow);
 }
 
-Status Pipeline::get_frame(CamIndex idx,
+Status Pipeline::get_frame(CamIndex idx, VflowType type,
                            uint8_t *y, uint8_t *uv,
                            uint32_t width, uint32_t height,
                            uint32_t y_stride, uint32_t uv_stride,
@@ -517,35 +490,45 @@ Status Pipeline::get_frame(CamIndex idx,
     if(y == nullptr || uv == nullptr || timestamp_ns == nullptr || trigger_ns == nullptr ||
        !impl_->inited)
         return Status::ParamError;
-
-    const std::size_t i = static_cast<std::size_t>(idx);
-    auto &c = impl_->cam[i];
-
-    return fetch_image(c.output_node, c.output_chn,
-                       y, uv, width, height, y_stride, uv_stride,
-                       timestamp_ns, trigger_ns, timeout_ms);
-}
-
-Status Pipeline::get_native_frame(CamIndex idx,
-                                  uint8_t *y, uint8_t *uv,
-                                  uint32_t width, uint32_t height,
-                                  uint32_t y_stride, uint32_t uv_stride,
-                                  uint64_t *timestamp_ns, uint64_t *trigger_ns,
-                                  uint32_t timeout_ms)
-{
-    if(y == nullptr || uv == nullptr || timestamp_ns == nullptr ||
-       trigger_ns == nullptr || !impl_->inited)
+    if(type != VflowType::Native && type != VflowType::Rectify)
         return Status::ParamError;
 
-    auto &c = impl_->cam[static_cast<std::size_t>(idx)];
-    if(c.native_node == 0)return Status::ParamError;   // no dual-read point: init() was not asked
+    const std::size_t i = static_cast<std::size_t>(idx);
+    const std::size_t s = static_cast<std::size_t>(type);
+    if(!impl_->stream[s].enabled)
+        return Status::ParamError;
 
-    /* Read point A: the ISP intermediate the terminal GDC consumes. It comes out of
-     * the ISP main channel at the sensor size, non-grouped on this platform, and
-     * carries the same LPWM trigger edge as the rectified stream. */
-    return fetch_image(c.native_node, ISP_MAIN_FRAME,
-                       y, uv, width, height, y_stride, uv_stride,
-                       timestamp_ns, trigger_ns, timeout_ms);
+    auto &c = impl_->cam[i];
+
+    hbn_vnode_image_t img;
+    memset(&img, 0, sizeof(img));
+    if(hbn_vnode_getframe(c.out_node[s], c.out_chn[s], timeout_ms, &img) != 0)
+        return Status::Timeout;
+
+    if((uint32_t)img.buffer.width != width || (uint32_t)img.buffer.height != height){
+        hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
+        return Status::ParamError;
+    }
+
+    const int64_t trigger_value_ns = trigger_ts_ns(img.info);
+    const uint64_t ts_ns = frame_ts_ns(img.info);
+    if(ts_ns == 0){
+        hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
+        return Status::HwError;
+    }
+
+    for(uint32_t r = 0; r < height; ++r)
+        memcpy(y + (std::size_t)r * y_stride,
+               img.buffer.virt_addr[0] + (std::size_t)r * img.buffer.stride, width);
+    for(uint32_t r = 0; r < height / 2; ++r)
+        memcpy(uv + (std::size_t)r * uv_stride,
+               img.buffer.virt_addr[1] + (std::size_t)r * img.buffer.stride, width);
+
+    *timestamp_ns = ts_ns;
+    *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
+
+    hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
+    return Status::Ok;
 }
 
 }

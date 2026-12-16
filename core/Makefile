@@ -368,13 +368,14 @@ $(DEB_FILE): $(LIB_STATIC) $(LIB_FULL) $(SAMPLE_BINS) $(TOOL_BINS) $(OUT_DIR)/ds
 # Sources are auto-discovered, so adding a file needs no Makefile edit.
 
 # base module
-.PHONY: base fifo i2c rectify tracker
+.PHONY: base fifo file i2c rectify tracker
 
-base:    fifo i2c rectify tracker
+base:    fifo file i2c rectify tracker
 
 fifo:                          # header-only, nothing to compile
 	@echo "fifo: header-only, nothing to compile"
 
+file:    $(call to_obj,$(wildcard src/base/file/*.cpp))
 i2c:     $(call to_obj,$(wildcard src/base/i2c/*.cpp))
 rectify: $(call to_obj,$(wildcard src/base/rectify/*.cpp))
 tracker: $(call to_obj,$(wildcard src/base/tracker/*.cpp))

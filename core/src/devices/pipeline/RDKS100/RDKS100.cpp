@@ -1,5 +1,16 @@
 /**
  * @file RDKS100.cpp
+ * S100 pipeline: one online chain VIN -> ISP -> YNR -> PYM1 produces the
+ * source-resolution frame; a user-space bridge sends it to two M2M post PYMs
+ * (one per stream). Each post PYM pre-scales to a power-of-two layer and the
+ * stream's GDC does the remaining resize (within [1/2, 1]) plus rotation and,
+ * for rectify, undistortion. When PYM alone can produce the native size (no
+ * rotation, exact power-of-two scale), the native GDC is skipped.
+ * S100 链路：VIN -> ISP -> YNR -> PYM1 在线产出源分辨率帧；用户态桥接把它分别
+ * 送给两路 M2M 后级 PYM。后级 PYM 先按 2 的幂降采样，再由该路 GDC 完成剩余缩放
+ * （比例在 [1/2, 1] 内）、旋转和（矫正流的）去畸变。若 PYM 直接就能得到原生尺寸
+ * （无旋转且缩放恰为 2 的幂），则原生流省掉 GDC。
+ *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
  * SPDX-License-Identifier: MIT
@@ -13,8 +24,11 @@
 #include "base/rectify/rectify.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace dsc {
@@ -26,15 +40,18 @@ namespace {
 constexpr uint16_t kChipIdReg = 0x3107;
 constexpr uint16_t kChipId    = 0x0132;
 
-// S100 resource identifiers. On the offline VIN->ISP->PYM path the ISP/PYM hardware
-// instance is 1, matching the platform's get_isp_channel_config_for_single_pipeline()
-// (both RX0 and RX1 map to ISP hw_id 1); hw_id 0 opens and streams but its downstream
-// output is never delivered to userspace.
+// ISP, YNR and the main PYM use hardware 1, matching the BSP ISP-YNR-PYM flow.
+// The post PYMs use hardware 0 and 4 (PYM4 has no online input, M2M is fine).
+// ISP、YNR 和主 PYM 使用硬件 1，与 BSP 的 ISP-YNR-PYM 通路一致。
+// 后级 PYM 用硬件 0 和 4（PYM4 不支持在线输入，M2M 没问题）。
 constexpr uint32_t kIspHwId = 1;
-constexpr uint32_t kPymHwId = 1;
+constexpr uint32_t kYnrHwId = 1;
+constexpr uint32_t kPymMainHwId = 1;
+constexpr uint32_t kPymNativePostHwId = 0;
+constexpr uint32_t kPymRectifyPostHwId = 4;
 
-// Start at slot 4 (BSP isp0_next_slot_id); starting at 0 left the nodes unbound.
-// 从槽位 4（BSP 的 isp0_next_slot_id 起始值）分配；从 0 开始会导致节点绑定不上。
+// Start at slot 4 (BSP isp1_next_slot_id); starting at 0 left the nodes unbound.
+// 从槽位 4（BSP 的 isp1_next_slot_id 起始值）分配；从 0 开始会导致节点绑定不上。
 constexpr uint32_t kIspSlotBase = 4;
 
 int64_t trigger_ts_ns(const hbn_frame_info_t &info)
@@ -55,73 +72,132 @@ uint64_t frame_ts_ns(const hbn_frame_info_t &info)
     return static_cast<uint64_t>(trigger_ns + (frame_start_ns - trigger_ns) / 2);
 }
 
-/* Fetch one image from @p node, check the geometry and LPWM timestamp, and copy the
- * planes into caller-owned buffers. On S100, ISP (stream_group=1) and PYM broadcast
- * frame groups: asking either for a single image starts the flow but never returns a
- * frame, and the requested image is entry @p chn in the group. GDC publishes one
- * image, read with the plain getframe. */
-Status fetch_image(hbn_vnode_handle_t node, uint32_t chn, bool grouped,
-                   uint8_t *y, uint8_t *uv,
-                   uint32_t width, uint32_t height,
-                   uint32_t y_stride, uint32_t uv_stride,
-                   uint64_t *timestamp_ns, uint64_t *trigger_ns,
-                   uint32_t timeout_ms)
+int norm_angle(int a)
 {
-    hbn_vnode_image_t img;
-    hbn_vnode_image_group_t grp;
-    memset(&img, 0, sizeof(img));
-    memset(&grp, 0, sizeof(grp));
-
-    if(grouped){
-        if(hbn_vnode_getframe_group(node, chn, timeout_ms, &grp) != 0)
-            return Status::Timeout;
-    }
-    else if(hbn_vnode_getframe(node, chn, timeout_ms, &img) != 0){
-        return Status::Timeout;
-    }
-
-    const hb_mem_graphic_buf_t &buf =
-        grouped ? grp.buf_group.graph_group[chn] : img.buffer;
-
-    // Invalidate CPU cache lines before reading buffers written by hardware.
-    // 读取硬件写入的缓冲区前，先使对应的 CPU 缓存行失效。
-    if(buf.virt_addr[0] != nullptr)
-        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[0], buf.size[0]);
-    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
-        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[1], buf.size[1]);
-
-    if((uint32_t)buf.width != width || (uint32_t)buf.height != height){
-        if(grouped)hbn_vnode_releaseframe_group(node, chn, &grp);
-        else       hbn_vnode_releaseframe(node, chn, &img);
-        return Status::ParamError;
-    }
-
-    // Without an LPWM edge, the frame cannot be paired with IMU samples. Do not substitute another clock.
-    // 缺少 LPWM 触发沿就无法与 IMU 采样对齐，不能用其他时钟补时间戳。
-    const int64_t trigger_value_ns = trigger_ts_ns(grouped ? grp.info : img.info);
-    const uint64_t ts_ns = frame_ts_ns(grouped ? grp.info : img.info);
-    if(ts_ns == 0){
-        if(grouped)hbn_vnode_releaseframe_group(node, chn, &grp);
-        else       hbn_vnode_releaseframe(node, chn, &img);
-        return Status::HwError;
-    }
-
-    for(uint32_t r = 0; r < height; ++r)
-        memcpy(y + (std::size_t)r * y_stride,
-               buf.virt_addr[0] + (std::size_t)r * buf.stride, width);
-    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
-        for(uint32_t r = 0; r < height / 2; ++r)
-            memcpy(uv + (std::size_t)r * uv_stride,
-                   buf.virt_addr[1] + (std::size_t)r * buf.stride, width);
-
-    *timestamp_ns = ts_ns;
-    *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
-
-    if(grouped)hbn_vnode_releaseframe_group(node, chn, &grp);
-    else       hbn_vnode_releaseframe(node, chn, &img);
-    return Status::Ok;
+    a %= 360;
+    return a < 0 ? a + 360 : a;
 }
 
+// Scale intrinsics to a uniformly downscaled image (pixel-center convention).
+// 把内参换算到等比缩小后的图像（像素中心约定）。
+void scale_cal(StereoImuModel &cal, double s)
+{
+    for(auto *camera : {&cal.cam_left, &cal.cam_right}){
+        camera->fx *= s;
+        camera->fy *= s;
+        camera->cx = (camera->cx + 0.5) * s - 0.5;
+        camera->cy = (camera->cy + 0.5) * s - 0.5;
+        camera->K[0] = camera->fx;
+        camera->K[2] = camera->cx;
+        camera->K[4] = camera->fy;
+        camera->K[5] = camera->cy;
+    }
+}
+
+// Shift intrinsics for a crop whose origin is (x, y) in the scaled image.
+// 按缩放后图像上原点为 (x, y) 的裁剪平移内参。
+void crop_cal(StereoImuModel &cal, uint32_t x, uint32_t y)
+{
+    for(auto *camera : {&cal.cam_left, &cal.cam_right}){
+        camera->cx -= x;
+        camera->cy -= y;
+        camera->K[2] = camera->cx;
+        camera->K[5] = camera->cy;
+    }
+}
+
+struct Geom {
+    bool enabled = false;
+    uint32_t width = 0, height = 0;   // requested output size / 目标尺寸
+    int angle = 0;
+    bool pym_only = false;            // native output straight from a post PYM
+    uint32_t layer = 0;               // power-of-two pre-scale layer
+    uint32_t layer_w = 0, layer_h = 0;
+    pym_plan_t plan{};                // post PYM output plan
+};
+
+/*
+ * The post PYM only produces power-of-two layers (source >> layer) plus a 1:1
+ * window. The GDC then does a uniform scale in (1/2, 1], rotation and the
+ * remaining resize. The layer is picked so that the GDC uniform scale stays in
+ * (1/2, 1]: layer = floor(log2(1 / s0)), where s0 is the largest target/source
+ * ratio after swapping the target for 90/270 installation.
+ * 后级 PYM 只产出 2 的幂图层（源尺寸 >> layer）和 1:1 窗口。GDC 再做 (1/2, 1] 的
+ * 等比缩放、旋转和剩余缩放。层号按 GDC 等比缩放比落在 (1/2, 1] 选取：
+ * layer = floor(log2(1 / s0))，s0 是 90/270 安装时交换目标宽高后最大的目标/源比例。
+ */
+Status compute_geom(uint32_t src_w, uint32_t src_h,
+                    uint32_t target_w, uint32_t target_h, int angle,
+                    bool native, Geom *geom)
+{
+    if((target_w & 1u) || (target_h & 1u))return Status::ParamError;
+    angle = norm_angle(angle);
+    if(angle % 90 != 0)return Status::ParamError;
+
+    const bool swap = (angle == 90 || angle == 270);
+    const double tw = swap ? target_h : target_w;
+    const double th = swap ? target_w : target_h;
+    const double s0 = std::max(tw / src_w, th / src_h);
+
+    // PYM only downscales; a target larger than the source keeps the PYM at
+    // 1:1 and lets the terminal GDC upscale, matching the X5 pipeline.
+    // PYM 只能降采样；目标大于源时 PYM 保持 1:1，由末端 GDC 放大，与 X5 一致。
+    int layer = 0;
+    if(s0 <= 1.0 + 1e-9){
+        double inv = 1.0 / s0;
+        while(layer < 3 && inv >= 2.0){
+            inv /= 2.0;
+            ++layer;
+        }
+        if(inv >= 2.0)return Status::Unsupported;    // below source/16 / 小于源尺寸的 1/16
+    }
+
+    const uint32_t lw = (src_w >> layer) & ~1u;
+    const uint32_t lh = (src_h >> layer) & ~1u;
+    if(lw == 0 || lh == 0)return Status::Unsupported;
+
+    const int sel = layer ? 1 : 0;
+    const int pym_layer = layer ? layer - 1 : 0;
+
+    const bool power_of_two =
+        native && angle == 0 &&
+        target_w <= lw && target_h <= lh &&
+        (target_w == lw || target_h == lh);
+
+    geom->enabled = true;
+    geom->width = target_w;
+    geom->height = target_h;
+    geom->angle = angle;
+    geom->layer = static_cast<uint32_t>(layer);
+    geom->layer_w = lw;
+    geom->layer_h = lh;
+    geom->pym_only = power_of_two;
+
+    if(power_of_two){
+        /* PYM window: centered target-size crop of the layer at 1:1.
+         * PYM 窗口：在该层上居中裁出目标尺寸，不缩放。 */
+        geom->plan.out_w = target_w;
+        geom->plan.out_h = target_h;
+        geom->plan.region_w = target_w;
+        geom->plan.region_h = target_h;
+        geom->plan.start_x = (lw - target_w) / 2;
+        geom->plan.start_y = (lh - target_h) / 2;
+        geom->plan.sel = static_cast<uint32_t>(sel);
+        geom->plan.layer = static_cast<uint32_t>(pym_layer);
+    }else{
+        /* PYM layer pass-through; the GDC does the rest.
+         * PYM 原样输出该层；其余交给 GDC。 */
+        geom->plan.out_w = lw;
+        geom->plan.out_h = lh;
+        geom->plan.region_w = lw;
+        geom->plan.region_h = lh;
+        geom->plan.start_x = 0;
+        geom->plan.start_y = 0;
+        geom->plan.sel = static_cast<uint32_t>(sel);
+        geom->plan.layer = static_cast<uint32_t>(pym_layer);
+    }
+    return Status::Ok;
+}
 
 } // namespace
 
@@ -130,28 +206,69 @@ struct Pipeline::Impl {
     bool inited = false;
     bool hb_mem_opened = false;
 
+    static constexpr std::size_t kStreams = static_cast<std::size_t>(VflowType::Num);
+
     struct CamHw {
         camera_handle_t    cam_fd  = 0;
-        hbn_vnode_handle_t vin = 0, isp = 0, pym = 0, gdc = 0;
-        hbn_vflow_handle_t vflow    = 0;
-        hbn_vnode_handle_t output_node = 0;
-        uint32_t           output_chn  = 0;
-        hbn_vnode_handle_t native_node = 0;   // ISP read point A: native frames (dual stream)
+        hbn_vnode_handle_t vin = 0, isp = 0, ynr = 0, pym1 = 0;
+        hbn_vnode_handle_t pym[kStreams] = {};
+        hbn_vnode_handle_t gdc[kStreams] = {};
+        hb_mem_common_buf_t gdc_bin[kStreams] = {};
+        hbn_vflow_handle_t vflow_main = 0;
+        hbn_vflow_handle_t vflow_post[kStreams] = {};
         uint32_t           isp_slot    = 0;
-        hb_mem_common_buf_t gdc_bin{};
         int  mipi_rx = -1, reset_gpio = -1, i2c_bus = -1;
         uint8_t i2c_addr = 0;
     } cam[static_cast<std::size_t>(CamIndex::Num)];
 
-    // output_roi is in PYM input coordinates; it is used to update the intrinsics.
-    // output_roi 以 PYM 输入帧为基准，用于更新内参。
-    uint32_t input_w = 0, input_h = 0, output_w = 0, output_h = 0;
-    uint32_t mid_w = 0, mid_h = 0;
-    uint32_t pym_in_w = 0, pym_in_h = 0;
-    dsc_rect_t output_roi{};
-    int install_angle = 0;   // Degrees / 单位：度
-    bool dual_stream = false;   // Rect: also read the native ISP frames (read point A)
-    uint32_t native_downscale = 1;   // Rect + dual: hardware factor of the native stream
+    uint32_t input_w = 0, input_h = 0;
+
+    struct Stream {
+        bool     enabled = false;
+        bool     pym_only = false;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+    Stream stream[kStreams] = {};
+
+    std::atomic<bool> bridge_run{false};
+    std::thread bridge;
+    bool bridge_started = false;
+
+    void bridge_loop()
+    {
+        constexpr std::size_t eyes = static_cast<std::size_t>(CamIndex::Num);
+        const bool native_on = stream[static_cast<std::size_t>(VflowType::Native)].enabled;
+        const bool rectify_on = stream[static_cast<std::size_t>(VflowType::Rectify)].enabled;
+
+        while(bridge_run.load()){
+            for(std::size_t i = 0; i < eyes; i++){
+                auto &c = cam[i];
+                if(c.pym1 == 0)continue;
+
+                hbn_vnode_image_group_t grp;
+                memset(&grp, 0, sizeof(grp));
+                if(hbn_vnode_getframe_group(c.pym1, 0, 100, &grp) != 0)
+                    continue;
+
+                hbn_vnode_image_t img;
+                memset(&img, 0, sizeof(img));
+                img.info = grp.info;
+                img.buffer = grp.buf_group.graph_group[0];
+
+                // sendframe blocks until the post PYM takes the frame. The same
+                // buffer handle goes to both post PYMs; no pixel copy.
+                // sendframe 会阻塞到后级 PYM 接收该帧。两块后级 PYM 拿到的是同一个
+                // buffer 句柄，不做像素拷贝。
+                if(native_on && c.pym[0] != 0)
+                    hbn_vnode_sendframe(c.pym[0], 0, &img);
+                if(rectify_on && c.pym[1] != 0)
+                    hbn_vnode_sendframe(c.pym[1], 0, &img);
+
+                hbn_vnode_releaseframe_group(c.pym1, 0, &grp);
+            }
+        }
+    }
 };
 
 Pipeline::Pipeline(
@@ -193,326 +310,272 @@ Pipeline::~Pipeline()
 
 Pipeline::operator bool() const { return impl_ && impl_->probed; }
 
-Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
+Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, StereoImuModel *rectify_cal)
 {
     if(!impl_->probed)return Status::NotFound;
     if(impl_->inited)return Status::ParamError;
+    if(!cfg.sensor_width || !cfg.sensor_height)return Status::ParamError;
+    if(!cfg.native_enable && !cfg.rectify_enable)return Status::ParamError;
+    if(cfg.native_enable && (!cfg.native_output_width || !cfg.native_output_height || native_cal == nullptr))
+        return Status::ParamError;
+    if(cfg.rectify_enable && (!cfg.rectify_output_width || !cfg.rectify_output_height || rectify_cal == nullptr))
+        return Status::ParamError;
+
+    const std::size_t native_idx = static_cast<std::size_t>(VflowType::Native);
+    const std::size_t rectify_idx = static_cast<std::size_t>(VflowType::Rectify);
+
+    Geom native_geom, rectify_geom;
+    Status st = Status::Ok;
+    if(cfg.native_enable){
+        st = compute_geom(cfg.sensor_width, cfg.sensor_height,
+                          cfg.native_output_width, cfg.native_output_height,
+                          native_cal->install_angle, true, &native_geom);
+        if(st != Status::Ok)return st;
+    }
+    if(cfg.rectify_enable){
+        st = compute_geom(cfg.sensor_width, cfg.sensor_height,
+                          cfg.rectify_output_width, cfg.rectify_output_height,
+                          rectify_cal->install_angle, false, &rectify_geom);
+        if(st != Status::Ok)return st;
+    }
+
+    // Build the maps and output calibrations on the CPU first, so unsupported
+    // geometries are rejected before any hardware is touched.
+    // 先在 CPU 侧生成网格和输出标定，硬件未动前就拒绝不支持的尺寸。
+    StereoImuModel native_cal_out, rectify_cal_out;
+    std::vector<RemapPoint> native_left, native_right;
+    std::vector<RemapPoint> rectify_left, rectify_right;
+
+    if(cfg.native_enable){
+        native_cal_out = *native_cal;
+        scale_cal(native_cal_out, std::ldexp(1.0, -static_cast<int>(native_geom.layer)));
+        if(native_geom.pym_only){
+            crop_cal(native_cal_out, native_geom.plan.start_x, native_geom.plan.start_y);
+        }else{
+            st = base::stereo_resize(&native_cal_out,
+                                     native_geom.layer_w, native_geom.layer_h,
+                                     native_geom.width, native_geom.height,
+                                     &native_left, &native_right);
+            if(st != Status::Ok)return st;
+        }
+    }
+    if(cfg.rectify_enable){
+        rectify_cal_out = *rectify_cal;
+        scale_cal(rectify_cal_out, std::ldexp(1.0, -static_cast<int>(rectify_geom.layer)));
+        st = base::stereo_rectify(&rectify_cal_out,
+                                  rectify_geom.layer_w, rectify_geom.layer_h,
+                                  rectify_geom.width, rectify_geom.height,
+                                  &rectify_left, &rectify_right);
+        if(st != Status::Ok)return st;
+    }
+
+    constexpr std::size_t eyes = static_cast<std::size_t>(CamIndex::Num);
 
     hb_mem_module_open();
     impl_->hb_mem_opened = true;
-
-    // Reject zero dimensions before the ROI calculations, which divide by the output dimensions.
-    // ROI 计算会除以输出宽高，因此先拒绝尺寸为 0 的配置。
-    if(cfg.sensor_width == 0 || cfg.sensor_height == 0 ||
-       cfg.output_width == 0 || cfg.output_height == 0){
-        deinit();
-        return Status::ParamError;
-    }
+    impl_->inited = true;
 
     impl_->input_w = cfg.sensor_width;
     impl_->input_h = cfg.sensor_height;
-    impl_->output_w = cfg.output_width;
-    impl_->output_h = cfg.output_height;
 
-    // Raw uses ISP NV12 output at sensor size, without scaling or rectification.
-    // Raw 直接取传感器尺寸的 ISP NV12 输出，不缩放、不校正。
-    if(cfg.mode == OutputMode::Raw)
-        if(cfg.sensor_width != cfg.output_width || cfg.sensor_height != cfg.output_height){
-            deinit();
-            return Status::ParamError;
-        }
+    auto &native_stream = impl_->stream[native_idx];
+    native_stream.enabled = cfg.native_enable;
+    native_stream.pym_only = native_geom.pym_only;
+    native_stream.width = cfg.native_output_width;
+    native_stream.height = cfg.native_output_height;
 
-    // The native second stream is the Rect chain's ISP read, so only Rect supports it.
-    // native 第二路流是 Rect 链上的 ISP 中间读取点，因此只有 Rect 模式支持。
-    if(cfg.dual_stream && cfg.mode != OutputMode::Rect){
-        deinit();
-        return Status::Unsupported;
-    }
-    impl_->dual_stream = cfg.dual_stream;
-    impl_->native_downscale = cfg.native_downscale > 1 ? cfg.native_downscale : 1;
-    if(impl_->native_downscale != 1 && !impl_->dual_stream){
-        deinit();
-        return Status::ParamError;
-    }
+    auto &rectify_stream = impl_->stream[rectify_idx];
+    rectify_stream.enabled = cfg.rectify_enable;
+    rectify_stream.pym_only = false;
+    rectify_stream.width = cfg.rectify_output_width;
+    rectify_stream.height = cfg.rectify_output_height;
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+    // The probed I2C bus determines the wired MIPI receiver and reset GPIO.
+    // 根据探测到的 I2C 总线确定 MIPI 接收端和复位 GPIO。
+    for(std::size_t i = 0; i < eyes; i++){
         const int bus = impl_->cam[i].i2c_bus;
         if(bus < 0 || bus >= 32 || cfg.bus_mipi_rx[bus] == 0xFF){
             deinit();
             return Status::ParamError;
         }
-
         impl_->cam[i].mipi_rx    = cfg.bus_mipi_rx[bus];
         impl_->cam[i].reset_gpio = cfg.bus_reset_gpio[bus];
         impl_->cam[i].isp_slot   = kIspSlotBase + static_cast<uint32_t>(i);
     }
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-        // Use the S100 dual-sensor preset for MIPI timing; X5 uses a link clock of 1200.
-        // MIPI 时序沿用 S100 双目配置；X5 的链路时钟为 1200。
+    for(std::size_t i = 0; i < eyes; i++){
         int ret = camera_open(
             &impl_->cam[i].cam_fd,
             impl_->cam[i].i2c_addr,
             impl_->input_w, impl_->input_h, cfg.fps,
             cfg.line_length, cfg.frame_length,
-            2400, 20, 1, cfg.tuning_file);
-
+            2400, 20, 1, cfg.eeprom_addr, cfg.tuning_file);
         if(ret){
             deinit();
             return Status::HwError;
         }
     }
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-        int ret = vin_open(
-            &impl_->cam[i].vin,
-            impl_->cam[i].mipi_rx,
-            impl_->input_w, impl_->input_h, cfg.fps);
-        if(ret){
+    for(std::size_t i = 0; i < eyes; i++){
+        if(vin_open(&impl_->cam[i].vin, impl_->cam[i].mipi_rx,
+                    impl_->input_w, impl_->input_h, cfg.fps) != 0){
             deinit();
             return Status::HwError;
         }
     }
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-        int ret = isp_open(
-            &impl_->cam[i].isp,
-            impl_->input_w, impl_->input_h,
-            kIspHwId, impl_->cam[i].isp_slot, cfg.fps);
-        if(ret){
+    for(std::size_t i = 0; i < eyes; i++){
+        if(isp_open(&impl_->cam[i].isp, impl_->input_w, impl_->input_h,
+                    kIspHwId, impl_->cam[i].isp_slot, cfg.fps) != 0){
             deinit();
             return Status::HwError;
         }
     }
 
-    // PYM reads pym_in_* and writes mid_*; output_roi is the crop the intrinsics
-    // correction below assumes. For Rect the GDC runs first and resamples straight onto
-    // the requested output (terminal GDC), so PYM is not opened and pym_in/mid/output_roi
-    // are only filled for coherence there — except with a hardware native factor, where
-    // a PYM stage halves the ISP frame before the terminal GDC (see hw_native below).
-    impl_->pym_in_w = impl_->input_w;
-    impl_->pym_in_h = impl_->input_h;
-
-    // Rect + dual stream with a hardware factor: a PYM stage runs before the terminal
-    // GDC, so the GDC rectifies the half-size ISP frame and the native read point is
-    // the PYM output rather than the ISP.
-    const bool hw_native =
-        cfg.mode == OutputMode::Rect && impl_->dual_stream && impl_->native_downscale > 1;
-    if(hw_native && (impl_->input_w % 2 != 0 || impl_->input_h % 2 != 0)){
-        deinit();
-        return Status::Unsupported;
+    // YNR (2D/3D denoise) sits between ISP and PYM, so both streams are
+    // denoised. The main PYM must be created before any GDC on this chain.
+    // YNR（2D/3D 去噪）位于 ISP 与 PYM 之间，两路流都经过去噪。主 PYM 要先于
+    // 该链路上的 GDC 创建。
+    for(std::size_t i = 0; i < eyes; i++){
+        if(ynr_open(&impl_->cam[i].ynr, impl_->input_w, impl_->input_h,
+                    kYnrHwId, impl_->cam[i].isp_slot) != 0){
+            deinit();
+            return Status::HwError;
+        }
     }
 
-    if(cfg.mode == OutputMode::Raw){
-        impl_->mid_w = impl_->input_w;
-        impl_->mid_h = impl_->input_h;
-    }
-    else{
-        if(cal == nullptr)return Status::ParamError;
-
-        impl_->install_angle = ((cal->install_angle % 360) + 360) % 360;
-        if(impl_->install_angle % 90 != 0) return Status::ParamError;
-
-        // Build maps in the installed orientation: 90° and 270° swap the axes.
-        // 映射按安装朝向生成；90° 和 270° 时交换宽高。
-        const bool swap = (impl_->install_angle == 90 || impl_->install_angle == 270);
-
-        if(cfg.mode == OutputMode::Rect){
-            // The GDC is the terminal node: it rectifies and scales straight to the
-            // requested output size. Without a hardware native stream it samples the ISP
-            // frame at sensor size; with one, the PYM stage has already halved it and the
-            // GDC samples that.
-            const uint32_t rect_w = impl_->output_w;
-            const uint32_t rect_h = impl_->output_h;
-            const uint32_t gdc_in_w = hw_native ? impl_->input_w / 2 : impl_->input_w;
-            const uint32_t gdc_in_h = hw_native ? impl_->input_h / 2 : impl_->input_h;
-
-            const uint32_t src_w = swap ? gdc_in_h : gdc_in_w;
-            const uint32_t src_h = swap ? gdc_in_w : gdc_in_h;
-
-            // stereo_rectify_to() reads the calibration at the source resolution. The
-            // snapshot handed here is at sensor size, so bring it down to the frame the
-            // GDC actually samples before generating the map. It writes the virtual
-            // intrinsics back at the output resolution either way.
-            if(hw_native){
-                const double scale = 1.0 / static_cast<double>(impl_->native_downscale);
-                for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
-                    k->fx *= scale; k->fy *= scale;
-                    k->cx *= scale; k->cy *= scale;
-                    k->K[0] = k->fx; k->K[2] = k->cx;
-                    k->K[4] = k->fy; k->K[5] = k->cy;
-                }
-            }
-
-            std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
-            Status st = base::stereo_rectify_to(
-                cal, src_w, src_h, rect_w, rect_h,
-                &map[static_cast<std::size_t>(CamIndex::Left)],
-                &map[static_cast<std::size_t>(CamIndex::Right)]);
-            if(st != Status::Ok){
-                deinit();
-                return Status::Unsupported;
-            }
-
-            for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-                int ret = gdc_open(
-                    &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
-                    map[i].data(), gdc_in_w, gdc_in_h,
-                    rect_w, rect_h, impl_->install_angle);
-                if(ret){
-                    deinit();
-                    return Status::HwError;
-                }
-            }
-
-            // Terminal GDC: the rectified frame already has the requested size, the whole
-            // frame is handed to the caller, and the calibration is already at that size.
-            impl_->pym_in_w = impl_->input_w;
-            impl_->pym_in_h = impl_->input_h;
-            impl_->mid_w    = gdc_in_w;
-            impl_->mid_h    = gdc_in_h;
-            impl_->output_roi = dsc_rect_t{0, 0, rect_w, rect_h};
-
-            // Dual read: without a hardware factor the native stream re-reads the ISP
-            // frames the GDC consumes. With one, it reads the PYM stage that feeds the
-            // GDC; that handle is only valid after pym_open() below, so it is recorded
-            // there.
-            if(impl_->dual_stream && !hw_native)
-                for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++)
-                    impl_->cam[i].native_node = impl_->cam[i].isp;
+    pym_plan_t src_plan{};
+    src_plan.out_w = impl_->input_w;
+    src_plan.out_h = impl_->input_h;
+    src_plan.region_w = impl_->input_w;
+    src_plan.region_h = impl_->input_h;
+    for(std::size_t i = 0; i < eyes; i++){
+        if(pym_open(&impl_->cam[i].pym1, impl_->input_w, impl_->input_h,
+                    &src_plan, nullptr, kPymMainHwId, impl_->cam[i].isp_slot, 0) != 0){
+            deinit();
+            return Status::HwError;
         }
-        else if(impl_->install_angle != 0){
-            impl_->mid_w = swap ? impl_->output_h : impl_->output_w;
-            impl_->mid_h = swap ? impl_->output_w : impl_->output_h;
-
-            // Use an identity map for rotation without rectification.
-            // 用恒等映射只做旋转，不做校正。
-            std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
-            const uint32_t n = impl_->output_w * impl_->output_h;
-            for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-                map[i].resize(n);
-                for(uint32_t p = 0; p < n; p++){
-                    map[i][p].x = p % impl_->output_w;
-                    map[i][p].y = p / impl_->output_w;
-                }
-            }
-
-            for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-                int ret = gdc_open(
-                    &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
-                    map[i].data(), impl_->mid_w, impl_->mid_h,
-                    impl_->output_w, impl_->output_h, impl_->install_angle);
-                if(ret){
-                    deinit();
-                    return Status::HwError;
-                }
-            }
-        }
-        else{
-            impl_->mid_w = impl_->output_w;
-            impl_->mid_h = impl_->output_h;
-        }
-
-        if(cfg.mode != OutputMode::Rect)
-            impl_->output_roi = aspect_roi(impl_->input_w, impl_->input_h,
-                                           impl_->mid_w, impl_->mid_h);
     }
 
-    // PYM node: reads pym_in_w x pym_in_h and writes mid_w x mid_h. Plain Rect has no
-    // PYM stage: the GDC is the terminal node and already rectified+scaled to the output,
-    // with the calibration written at that resolution by stereo_rectify_to(). Rect with a
-    // hardware native factor only halves the sensor frame, since the GDC does the
-    // rectified resize.
-    if(cfg.mode == OutputMode::Resize || hw_native){
-        // pym_open per camera. The caller chooses the output size; there is no supported-
-        // size table here. aspect_roi() may round the crop by up to one pixel for an
-        // arbitrary output size, which only makes the horizontal and vertical scale differ
-        // by that same sub-pixel amount and is recorded by the intrinsics write-back below.
-        // Any size the hardware truly cannot serve fails in pym_open(), which fails init.
-        for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-            int ret = pym_open(
-                &impl_->cam[i].pym, impl_->pym_in_w, impl_->pym_in_h,
-                impl_->mid_w, impl_->mid_h,
-                kPymHwId, impl_->cam[i].isp_slot);
-            if(ret){
+    // Post PYM + GDC per stream and eye. The native stream skips GDC when the
+    // post PYM can crop the target directly from its layer.
+    // 每目每路的后级 PYM + GDC。原生流若可由后级 PYM 直接从图层裁出目标尺寸，
+    // 则省掉 GDC。
+    for(std::size_t i = 0; i < eyes; i++){
+        auto &c = impl_->cam[i];
+        if(native_stream.enabled){
+            if(pym_open(&c.pym[0], impl_->input_w, impl_->input_h,
+                        &native_geom.plan, nullptr,
+                        kPymNativePostHwId, c.isp_slot, 1) != 0){
                 deinit();
                 return Status::HwError;
             }
-            // Hardware native stream: the PYM output is the read point, and only now is
-            // the handle valid.
-            if(hw_native && impl_->dual_stream)
-                impl_->cam[i].native_node = impl_->cam[i].pym;
+            if(!native_geom.pym_only){
+                const auto &grid = (i == static_cast<std::size_t>(CamIndex::Left)) ? native_left : native_right;
+                if(gdc_open(&c.gdc[0], &c.gdc_bin[0], grid.data(),
+                            native_geom.layer_w, native_geom.layer_h,
+                            native_geom.width, native_geom.height) != 0){
+                    deinit();
+                    return Status::HwError;
+                }
+            }
         }
-
-        // Rect's PYM is an exact halving: the GDC intrinsics and map were built for
-        // mid_* already, so only Resize needs the ROI-based write-back here.
-        if(cfg.mode == OutputMode::Resize){
-            const dsc_rect_t roi = impl_->output_roi;
-            const double sfx = static_cast<double>(impl_->output_w) / roi.w;
-            const double sfy = static_cast<double>(impl_->output_h) / roi.h;
-            for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
-                k->fx = k->fx * sfx;
-                k->fy = k->fy * sfy;
-                k->cx = (k->cx - roi.x) * sfx;
-                k->cy = (k->cy - roi.y) * sfy;
-                k->K[0] = k->fx; k->K[2] = k->cx;
-                k->K[4] = k->fy; k->K[5] = k->cy;
+        if(rectify_stream.enabled){
+            if(pym_open(&c.pym[1], impl_->input_w, impl_->input_h,
+                        &rectify_geom.plan, nullptr,
+                        kPymRectifyPostHwId, c.isp_slot, 1) != 0){
+                deinit();
+                return Status::HwError;
+            }
+            const auto &grid = (i == static_cast<std::size_t>(CamIndex::Left)) ? rectify_left : rectify_right;
+            if(gdc_open(&c.gdc[1], &c.gdc_bin[1], grid.data(),
+                        rectify_geom.layer_w, rectify_geom.layer_h,
+                        rectify_geom.width, rectify_geom.height) != 0){
+                deinit();
+                return Status::HwError;
             }
         }
     }
 
-    // Bind each eye's nodes into its own flow and remember the node/channel to fetch frames
-    // from (Raw: ISP, Resize: PYM, Rect: GDC, which rectifies+scales to the output).
-    // Rect normally rectifies straight from the ISP (GDC first). With a hardware native
-    // stream the PYM comes first, so the GDC rectifies the half-size frame.
-    const int gdc_before_pym =
-        (cfg.mode == OutputMode::Rect && !hw_native) ? 1 : 0;
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-        int ret = vflow_build(
-            &impl_->cam[i].vflow, impl_->cam[i].cam_fd,
-            impl_->cam[i].vin, impl_->cam[i].isp,
-            impl_->cam[i].gdc, impl_->cam[i].pym,
-            0, gdc_before_pym,
-            &impl_->cam[i].output_node, &impl_->cam[i].output_chn);
-        if(ret){
+    for(std::size_t i = 0; i < eyes; i++){
+        auto &c = impl_->cam[i];
+        if(vflow_build_main(&c.vflow_main, c.cam_fd, c.vin, c.isp, c.ynr, c.pym1) != 0){
+            deinit();
+            return Status::HwError;
+        }
+        if(native_stream.enabled &&
+           vflow_build_post(&c.vflow_post[0], c.pym[0], c.gdc[0]) != 0){
+            deinit();
+            return Status::HwError;
+        }
+        if(rectify_stream.enabled &&
+           vflow_build_post(&c.vflow_post[1], c.pym[1], c.gdc[1]) != 0){
             deinit();
             return Status::HwError;
         }
     }
 
-    impl_->inited = true;
+    if(native_stream.enabled)*native_cal = native_cal_out;
+    if(rectify_stream.enabled)*rectify_cal = rectify_cal_out;
+
     return Status::Ok;
 }
 
 void Pipeline::deinit()
 {
-    // Partial init can leave live handles even when inited is false.
-    // 初始化未完成时，即使 inited 为 false，也可能已有有效句柄。
+    if(!impl_->inited)
+        return;
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
-        // Without a flow, close the nodes here. A flow only owns nodes already added to it.
-        // 尚无 flow 时在此关闭节点。flow 只接管已加入的节点。
-        if(impl_->cam[i].vflow == 0){
-            if(impl_->cam[i].vin)hbn_vnode_close(impl_->cam[i].vin);
-            if(impl_->cam[i].isp)hbn_vnode_close(impl_->cam[i].isp);
-            if(impl_->cam[i].pym)hbn_vnode_close(impl_->cam[i].pym);
-            if(impl_->cam[i].gdc)hbn_vnode_close(impl_->cam[i].gdc);
-        }
-        teardown_cam(impl_->cam[i].vflow, impl_->cam[i].cam_fd,
-                     impl_->cam[i].vin, impl_->cam[i].isp,
-                     impl_->cam[i].pym, impl_->cam[i].gdc,
-                     &impl_->cam[i].gdc_bin, impl_->cam[i].reset_gpio);
-        impl_->cam[i].cam_fd = 0;
-        impl_->cam[i].vin = impl_->cam[i].isp = impl_->cam[i].pym = impl_->cam[i].gdc = 0;
-        impl_->cam[i].vflow = 0;
-        impl_->cam[i].output_node = 0;
-        impl_->cam[i].output_chn  = 0;
-        impl_->cam[i].native_node = 0;
+    // Stop the bridge before touching the flows it reads from.
+    // 先停桥接线程，再动它读取的 flow。
+    impl_->bridge_run.store(false);
+    if(impl_->bridge_started){
+        if(impl_->bridge.joinable())impl_->bridge.join();
+        impl_->bridge_started = false;
     }
 
-    // Reset after teardown so the sensors can be probed again.
-    // 销毁采集流后复位传感器，使其可以再次被探测。
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+    constexpr std::size_t eyes = static_cast<std::size_t>(CamIndex::Num);
+    constexpr std::size_t streams = Impl::kStreams;
+
+    for(std::size_t i = 0; i < eyes; i++){
+        auto &c = impl_->cam[i];
+
+        // Without a flow, close the nodes here. A flow only owns nodes already
+        // added to it.
+        // 尚无 flow 时在此关闭节点；flow 只接管已加入的节点。
+        if(c.vflow_main == 0){
+            if(c.vin)hbn_vnode_close(c.vin);
+            if(c.isp)hbn_vnode_close(c.isp);
+            if(c.ynr)hbn_vnode_close(c.ynr);
+            if(c.pym1)hbn_vnode_close(c.pym1);
+        }
+        teardown_cam(c.vflow_main, c.cam_fd);
+
+        for(std::size_t s = 0; s < streams; s++){
+            if(c.vflow_post[s] == 0){
+                if(c.pym[s])hbn_vnode_close(c.pym[s]);
+                if(c.gdc[s])hbn_vnode_close(c.gdc[s]);
+            }
+            teardown_flow(c.vflow_post[s]);
+            if(c.gdc_bin[s].fd != 0)
+                hb_mem_free_buf(c.gdc_bin[s].fd);
+            c.gdc_bin[s] = hb_mem_common_buf_t{};
+            c.pym[s] = 0;
+            c.gdc[s] = 0;
+            c.vflow_post[s] = 0;
+        }
+
+        c.cam_fd = 0;
+        c.vin = 0;
+        c.isp = 0;
+        c.ynr = 0;
+        c.pym1 = 0;
+        c.vflow_main = 0;
+    }
+
+    // Reset after the flows are gone so controlled sensors can be probed again.
+    // 采集流销毁后再复位，让受控传感器可再次被探测。
+    for(std::size_t i = 0; i < eyes; i++){
         if(impl_->cam[i].reset_gpio >= 0)
             sensor_power(impl_->cam[i].reset_gpio, 1);
     }
@@ -528,16 +591,37 @@ Status Pipeline::start(CamIndex first)
 {
     if(!impl_->inited)
         return Status::ParamError;
+    if(impl_->bridge_started)
+        return Status::ParamError;
 
     const std::size_t a = static_cast<std::size_t>(first);
     const std::size_t b = static_cast<std::size_t>(
         first == CamIndex::Right ? CamIndex::Left : CamIndex::Right);
+    const std::size_t native_idx = static_cast<std::size_t>(VflowType::Native);
+    const std::size_t rectify_idx = static_cast<std::size_t>(VflowType::Rectify);
 
-    if(hbn_vflow_start(impl_->cam[a].vflow) != 0){
-        deinit();
-        return Status::HwError;
+    for(std::size_t i : {a, b}){
+        if(hbn_vflow_start(impl_->cam[i].vflow_main) != 0){
+            deinit();
+            return Status::HwError;
+        }
     }
-    if(hbn_vflow_start(impl_->cam[b].vflow) != 0){
+    for(std::size_t s : {native_idx, rectify_idx}){
+        if(!impl_->stream[s].enabled)continue;
+        for(std::size_t i : {a, b}){
+            if(hbn_vflow_start(impl_->cam[i].vflow_post[s]) != 0){
+                deinit();
+                return Status::HwError;
+            }
+        }
+    }
+
+    impl_->bridge_run.store(true);
+    try{
+        impl_->bridge = std::thread(&Impl::bridge_loop, impl_.get());
+        impl_->bridge_started = true;
+    }catch(...){
+        impl_->bridge_run.store(false);
         deinit();
         return Status::HwError;
     }
@@ -549,12 +633,21 @@ void Pipeline::stop()
     if(!impl_->inited)
         return;
 
-    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++)
-        if(impl_->cam[i].vflow != 0)
-            hbn_vflow_stop(impl_->cam[i].vflow);
+    impl_->bridge_run.store(false);
+    if(impl_->bridge_started){
+        if(impl_->bridge.joinable())impl_->bridge.join();
+        impl_->bridge_started = false;
+    }
+
+    for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+        auto &c = impl_->cam[i];
+        if(c.vflow_main != 0)hbn_vflow_stop(c.vflow_main);
+        for(std::size_t s = 0; s < Impl::kStreams; s++)
+            if(c.vflow_post[s] != 0)hbn_vflow_stop(c.vflow_post[s]);
+    }
 }
 
-Status Pipeline::get_frame(CamIndex idx,
+Status Pipeline::get_frame(CamIndex idx, VflowType type,
                            uint8_t *y, uint8_t *uv,
                            uint32_t width, uint32_t height,
                            uint32_t y_stride, uint32_t uv_stride,
@@ -565,36 +658,71 @@ Status Pipeline::get_frame(CamIndex idx,
     if(y == nullptr || uv == nullptr || timestamp_ns == nullptr || trigger_ns == nullptr ||
        !impl_->inited)
         return Status::ParamError;
-
-    const std::size_t i = static_cast<std::size_t>(idx);
-    auto &c = impl_->cam[i];
-    /* The rectified output: GDC, or the PYM/ISP read of the other modes. */
-    return fetch_image(c.output_node, c.output_chn,
-                       c.output_node == c.pym || c.output_node == c.isp,
-                       y, uv, width, height, y_stride, uv_stride,
-                       timestamp_ns, trigger_ns, timeout_ms);
-}
-
-Status Pipeline::get_native_frame(CamIndex idx,
-                                  uint8_t *y, uint8_t *uv,
-                                  uint32_t width, uint32_t height,
-                                  uint32_t y_stride, uint32_t uv_stride,
-                                  uint64_t *timestamp_ns, uint64_t *trigger_ns,
-                                  uint32_t timeout_ms)
-{
-    auto &c = impl_->cam[static_cast<std::size_t>(idx)];
-    if(y == nullptr || uv == nullptr || timestamp_ns == nullptr ||
-       trigger_ns == nullptr || !impl_->inited)
+    if(type != VflowType::Native && type != VflowType::Rectify)
         return Status::ParamError;
 
-    if(c.native_node == 0)return Status::ParamError;   // no dual-read point: init() was not asked
+    const std::size_t i = static_cast<std::size_t>(idx);
+    const std::size_t s = static_cast<std::size_t>(type);
+    if(!impl_->stream[s].enabled)
+        return Status::ParamError;
 
-    /* Read point A: without a hardware factor this is the ISP intermediate the GDC
-     * consumes; with one it is the PYM output feeding the GDC. Both broadcast frame
-     * groups on S100, so the grouped getter is mandatory here too. */
-    return fetch_image(c.native_node, 0, /*grouped*/ true,
-                       y, uv, width, height, y_stride, uv_stride,
-                       timestamp_ns, trigger_ns, timeout_ms);
+    auto &c = impl_->cam[i];
+    const bool native = (type == VflowType::Native);
+    const bool from_pym = native && impl_->stream[s].pym_only;
+
+    hbn_vnode_image_t img;
+    hbn_vnode_image_group_t grp;
+    memset(&img, 0, sizeof(img));
+    memset(&grp, 0, sizeof(grp));
+
+    if(from_pym){
+        if(hbn_vnode_getframe_group(c.pym[s], 0, timeout_ms, &grp) != 0)
+            return Status::Timeout;
+    }else{
+        if(c.gdc[s] == 0 || hbn_vnode_getframe(c.gdc[s], 0, timeout_ms, &img) != 0)
+            return Status::Timeout;
+    }
+
+    const hb_mem_graphic_buf_t &buf =
+        from_pym ? grp.buf_group.graph_group[0] : img.buffer;
+
+    // Invalidate CPU cache lines before reading buffers written by hardware.
+    // 读取硬件写入的缓冲区前，先使对应的 CPU 缓存行失效。
+    if(buf.virt_addr[0] != nullptr)
+        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[0], buf.size[0]);
+    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
+        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[1], buf.size[1]);
+
+    if((uint32_t)buf.width != width || (uint32_t)buf.height != height){
+        if(from_pym)hbn_vnode_releaseframe_group(c.pym[s], 0, &grp);
+        else        hbn_vnode_releaseframe(c.gdc[s], 0, &img);
+        return Status::ParamError;
+    }
+
+    // Without an LPWM edge, the frame cannot be paired with IMU samples. Do not substitute another clock.
+    // 缺少 LPWM 触发沿就无法与 IMU 采样对齐，不能用其他时钟补时间戳。
+    const int64_t trigger_value_ns = trigger_ts_ns(from_pym ? grp.info : img.info);
+    const uint64_t ts_ns = frame_ts_ns(from_pym ? grp.info : img.info);
+    if(ts_ns == 0){
+        if(from_pym)hbn_vnode_releaseframe_group(c.pym[s], 0, &grp);
+        else        hbn_vnode_releaseframe(c.gdc[s], 0, &img);
+        return Status::HwError;
+    }
+
+    for(uint32_t r = 0; r < height; ++r)
+        memcpy(y + (std::size_t)r * y_stride,
+               buf.virt_addr[0] + (std::size_t)r * buf.stride, width);
+    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
+        for(uint32_t r = 0; r < height / 2; ++r)
+            memcpy(uv + (std::size_t)r * uv_stride,
+                   buf.virt_addr[1] + (std::size_t)r * buf.stride, width);
+
+    *timestamp_ns = ts_ns;
+    *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
+
+    if(from_pym)hbn_vnode_releaseframe_group(c.pym[s], 0, &grp);
+    else        hbn_vnode_releaseframe(c.gdc[s], 0, &img);
+    return Status::Ok;
 }
 
 } // namespace pipeline

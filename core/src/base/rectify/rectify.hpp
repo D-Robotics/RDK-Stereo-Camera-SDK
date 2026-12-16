@@ -1,7 +1,7 @@
 /**
  * @file rectify.hpp
- * @brief Binocular stereo rectification: max-frame map search + virtual calibration write-back.
- * @brief 双目立体校正：最大取景框的 map 搜索 + 虚拟标定回写。
+ * @brief Generate sampling grids for GDC without configuring hardware.
+ * @brief 生成 GDC 采样网格，不配置硬件。
  *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
@@ -19,113 +19,65 @@
 namespace dsc {
 namespace base {
 
+/* Both generators produce dst_w * dst_h samples in row-major order. Each sample
+ * points into the actual GDC input, before its half-pixel offset and upper clamp.
+ * The input dimensions describe that image after any VSE/PYM resizing and before
+ * the install rotation. Use cal->install_angle (clockwise,
+ * in degrees: 0, 90, 180 or 270). Use a separate calibration copy per stream.
+ * 两个函数均生成 dst_w * dst_h 个行主序采样点。点坐标对应 GDC 实际输入，不含半像素补偿和上界钳位。
+ * 输入尺寸对应 GDC 实际输入，即 VSE/PYM 缩放之后、安装旋转之前。
+ * 安装角取自 cal->install_angle，单位为度，顺时针 0、90、180 或 270。每路使用独立标定副本。
+ */
+
 /**
- * Binocular stereo rectification: automatically find the maximum Map + scale factor.
- * 双目立体校正：自动求出最大的 Map 与缩放系数。
+ * @brief Generate stereo rectification grids at the requested output size.
+ * @brief 生成指定输出尺寸的双目矫正网格。
  *
- * Behavior:
- * 行为：
- * - Output grid size:
- *   - 输出网格尺寸：
- *     - Undistort using the source image size (e.g. 1088x1280);
- *       - 使用源图像尺寸（如 1088x1280）做去畸变；
- *     - Use the source size as the frame, align output grid centers to the undistorted
- *       optical center, and auto-search the maximum frame;
- *       - 以源尺寸作为取景框，把输出网格中心对齐到去畸变后的光心，
- *         并自动搜索最大的取景框；
- *     - Pinhole model: output a maximum-frame grid Map at the source size (e.g. 1088x1280);
- *       - 针孔模型：在源尺寸（如 1088x1280）下输出最大取景框的网格 Map；
- *     - Fisheye model: once one side (e.g. width) is tangent to the undistorted
- *       butterfly-region boundary, grow the other side in 32-pixel steps until that side
- *       also touches the border (e.g. h); output the expanded maximum grid (e.g. 1088x1312).
- *       - 鱼眼模型：当一侧（如宽度）贴到去畸变后的蝴蝶形区域边界后，
- *         以 32 像素步长增长另一侧，直到该侧也触及边界（如 h）；
- *         输出扩展后的最大网格（如 1088x1312）。
- * - Distortion correction:
- *   - 畸变校正：
- *     - Automatically align the left/right images' fx, fy
- *       - 自动对齐左右图像的 fx、fy。
- *     - After applying the rectification Map, image optical center = image center
- *       - 应用校正 Map 后，图像光心 = 图像中心。
- *     - Correct the post-rectification intrinsics/extrinsics and automatically write the
- *       virtual intrinsics/extrinsics back to *cal
- *       - 修正校正后的内参/外参，并把虚拟内参/外参自动写回 *cal。
+ * Combines install rotation and stereo rectification in one grid per eye.
+ * Input calibration uses the installed orientation, with intrinsics scaled for
+ * the GDC input dimensions expressed in that orientation. On success, cal
+ * receives the virtual intrinsics and extrinsics for the requested output size.
+ * 每目用一张网格完成安装旋转和双目矫正。输入标定使用安装朝向，内参须换算到该朝向下的
+ * GDC 输入尺寸。成功时，cal 回写目标尺寸对应的虚拟内外参。
  *
- * @param[in,out] cal      Calibration of the stereo pair, see the parameter notes below.
- * @param[in,out] cal      双目相机的标定，参见下面的参数说明。
- * @param[in]     src_w    Width of one source image in pixels.
- * @param[in]     src_w    单幅源图像的宽度，单位像素。
- * @param[in]     src_h    Height of one source image in pixels.
- * @param[in]     src_h    单幅源图像的高度，单位像素。
- * @param[out]    grid_w   Width of the rectified grid in pixels.
- * @param[out]    grid_w   校正后网格的宽度，单位像素。
- * @param[out]    grid_h   Height of the rectified grid in pixels.
- * @param[out]    grid_h   校正后网格的高度，单位像素。
- * @param[out]    left_map Left remap table, overwritten; resized to grid_w * grid_h entries
- *                         in row-major order (row 0 = top row), each entry sampling the
- *                         source image as described by RemapPoint.
- * @param[out]    left_map 左目重映射表，会被覆盖；调整为 grid_w * grid_h 个条目，
- *                         按行主序排列（第 0 行 = 顶行），每个条目按 RemapPoint 的描述对源图像采样。
- * @param[out]    right_map Right remap table, filled like left_map.
- * @param[out]    right_map 右目重映射表，填充方式与 left_map 相同。
- * @return Status::Ok on success, Status::ParamError when a pointer is null, the source
- *         image is smaller than 32x32 pixels, a focal length is not positive, or the two
- *         cameras use different distortion models.
- * @return 成功时返回 Status::Ok；指针为空、源图像小于 32x32 像素、焦距不为正，
- *         或两个相机使用不同的畸变模型时返回 Status::ParamError。
- *
- * @note The caller owns every output: grid_w/grid_h are written but not read, the two map
- *       vectors are resized and filled, and their previous contents are discarded.
- * @note 所有输出都归调用方所有：grid_w/grid_h 只写不读，两个 map 向量会被调整大小并填充，
- *       其原有内容被丢弃。
- * @note The calibration is modified in place and only on Status::Ok: the camera intrinsics
- *       of both cameras are replaced by the virtual (rectified) ones -- zero distortion,
- *       shared focal length, principal point at the grid center -- and the extrinsic
- *       rotations are multiplied by the rectification rotation, while the translations and
- *       the IMU intrinsics are left as they were.  Pass a copy if the original calibration
- *       is still needed.
- * @note 标定只在返回 Status::Ok 时就地修改：两个相机的内参被替换为虚拟（校正后）内参——
- *       零畸变、共享焦距、主点位于网格中心——外参旋转乘以校正旋转，
- *       而平移和 IMU 内参保持原样。如果仍然需要原始标定，请传入一份拷贝。
+ * @param[in,out] cal Input stereo intrinsics and extrinsics; updated on success. 输入双目内外参，成功时回写。
+ * @param[in] src_w GDC input width per eye. GDC 单目输入宽度。
+ * @param[in] src_h GDC input height per eye. GDC 单目输入高度。
+ * @param[in] dst_w Output width per eye. 单目输出宽度。
+ * @param[in] dst_h Output height per eye. 单目输出高度。
+ * @param[out] left_map Left-eye grid. 左目网格。
+ * @param[out] right_map Right-eye grid. 右目网格。
  */
 Status stereo_rectify(StereoImuModel *cal,
                       uint32_t src_w, uint32_t src_h,
-                      uint32_t *grid_w, uint32_t *grid_h,
+                      uint32_t dst_w, uint32_t dst_h,
                       std::vector<RemapPoint> *left_map,
                       std::vector<RemapPoint> *right_map);
 
 /**
- * Binocular stereo rectification to a fixed output size.
+ * @brief Generate a shared grid for the unrectified stereo stream.
+ * @brief 为未矫正的双目流生成左右目共用的网格。
  *
- * Unlike stereo_rectify(), which searches for the maximum black-border-free grid (and
- * grows it past the source size for fisheye), this variant rectifies and scales straight
- * to a caller-chosen dst_w x dst_h grid. It is the entry point for a "terminal GDC": a
- * GDC that both undistorts and scales in one step, so no downstream PYM crop is needed.
+ * Applies install rotation and aspect-preserving resize, cropping the input
+ * symmetrically when its aspect ratio differs. It does not apply stereo
+ * rectification or distortion correction. If cal is provided, use its install
+ * angle and update it to match the output on success. With NULL, use zero rotation.
+ * 按安装角旋转并等比缩放，宽高比不同时从中间对称裁剪。不做双目矫正或去畸变。
+ * 传入 cal 时使用其中的安装角，成功后回写出图标定；传 NULL 时不旋转。
  *
- * Behavior is otherwise identical to stereo_rectify() without the frame expansion:
- * - Fisheye: the fov_scale is searched for the requested dst size so the output is the
- *   largest black-border-free frame at that size.
- * - Pinhole: alpha=0 zoom+shift as usual.
- * - Both eyes share one focal length, the principal point is centered on dst, and the
- *   virtual intrinsics/extrinsics are written back to *cal at the dst resolution.
- *
- * @param[in,out] cal      Calibration of the stereo pair; intrinsics are replaced by the
- *                         virtual ones at the dst resolution on success.
- * @param[in]     src_w    Width of one source image in pixels.
- * @param[in]     src_h    Height of one source image in pixels.
- * @param[in]     dst_w    Width of the rectified output in pixels.
- * @param[in]     dst_h    Height of the rectified output in pixels.
- * @param[out]    left_map  Left remap table, resized to dst_w * dst_h entries, row-major.
- * @param[out]    right_map Right remap table, filled like left_map.
- * @return Status::Ok on success, Status::ParamError on a null pointer, a source smaller
- *         than 32x32 pixels, a zero dst dimension, a non-positive focal length, or
- *         differing distortion models between the two cameras.
+ * @param[in,out] cal Optional input calibration, updated on success. 可选输入标定，成功时回写。
+ * @param[in] src_w GDC input width per eye. GDC 单目输入宽度。
+ * @param[in] src_h GDC input height per eye. GDC 单目输入高度。
+ * @param[in] dst_w Output width per eye. 单目输出宽度。
+ * @param[in] dst_h Output height per eye. 单目输出高度。
+ * @param[out] left_map Left-eye grid. 左目网格。
+ * @param[out] right_map Right-eye grid. 右目网格。
  */
-Status stereo_rectify_to(StereoImuModel *cal,
-                         uint32_t src_w, uint32_t src_h,
-                         uint32_t dst_w, uint32_t dst_h,
-                         std::vector<RemapPoint> *left_map,
-                         std::vector<RemapPoint> *right_map);
+Status stereo_resize(StereoImuModel *cal,
+                     uint32_t src_w, uint32_t src_h,
+                     uint32_t dst_w, uint32_t dst_h,
+                     std::vector<RemapPoint> *left_map,
+                     std::vector<RemapPoint> *right_map);
 
 } // namespace base
 } // namespace dsc

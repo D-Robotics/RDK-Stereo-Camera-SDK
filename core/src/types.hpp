@@ -36,10 +36,11 @@ enum class CamIndex {
     Num   = 2,
 };
 
-enum class OutputMode {
-    Raw,      // NV12 at sensor dimensions. 传感器原生尺寸的 NV12。
-    Resize,
-    Rect,
+// Output stream selector. 出图流选择。
+enum class VflowType {
+    Native  = 0,
+    Rectify = 1,
+    Num     = 2,
 };
 
 // The caller resolves the configuration for the target board.
@@ -57,50 +58,24 @@ struct PipelineConfig {
 
     // Frames per second; must match sensor timing. 单位为帧/秒，须与传感器时序一致。
     uint32_t fps;
-    OutputMode mode;
 
-    // Pixels; required for Resize/Rect, equal to sensor size in Raw.
-    // 单位为像素；Resize/Rect 模式必填，Raw 模式下等于传感器尺寸。
-    uint32_t output_width;
-    uint32_t output_height;
+    bool     native_enable;
+    uint32_t native_output_width, native_output_height;
 
-    /**
-     * Rect only: read the ISP output a second time, alongside the terminal GDC,
-     * and hand it out as a native (sensor-size) second stream. Backends that do
-     * not support the dual read must reject this with Status::Unsupported.
-     */
-    bool dual_stream;
+    bool     rectify_enable;
+    uint32_t rectify_output_width, rectify_output_height;
 
-    /**
-     * Rect + dual_stream only: hard downscale factor for the native stream
-     * (1 = full sensor size, 2 = half). A backend that scales in hardware runs
-     * the native stream through its scaler; ones that cannot must reject 2 with
-     * Status::Unsupported rather than emulate it on the CPU.
-     * 仅 Rect + dual_stream：native 流的硬件降采样倍数（1 为传感器全尺寸，2 为一半）。
-     * 支持硬件缩放的平台用缩放器出流；不支持的平台应拒绝 2，而不是用 CPU 模拟。
-     */
-    uint32_t native_downscale;
-
-    /**
-     * Insert the YNR (2D/3D noise reduction) node between the ISP online stream
-     * (ch1) and PYM/GDC. ynr_2d_en / ynr_3d_en select the reduction blocks and are
-     * ignored when ynr_enable is false. Raw (which reads the ISP ch0 offline YUV420
-     * directly and has no PYM) cannot take YNR and must reject it.
-     * 在 ISP 在线流（ch1）与 PYM/GDC 之间插入 YNR（2D/3D 降噪）节点。ynr_2d_en /
-     * ynr_3d_en 选择降噪模块，ynr_enable 为 false 时忽略。Raw 直接读 ISP ch0 离线
-     * YUV420 且无 PYM，无法接 YNR，应拒绝。
-     */
-    bool ynr_enable;
-    bool ynr_2d_en;
-    bool ynr_3d_en;
-
-    /** Sensor line and frame timing values passed directly to the platform driver. */
+    // Sensor timings passed unchanged to the driver. 传感器时序值原样传给驱动。
     uint32_t line_length;
     uint32_t frame_length;
 
     // ISP tuning path borrowed during Pipeline::init(); nullptr skips loading.
     // ISP 调优路径仅在 Pipeline::init() 期间借用；nullptr 表示不加载。
     const char *tuning_file;
+
+    // Hardware EEPROM I2C address exposed to the camera module; 0 = none.
+    // 提供给 camera 模块的硬件 EEPROM I2C 地址；0 表示无。
+    uint8_t eeprom_addr;
 };
 
 /**
