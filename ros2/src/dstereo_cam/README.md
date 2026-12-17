@@ -105,14 +105,18 @@ With `stitch: none`, each eye gets its own frame:
 
 The image topic names above are all parameters. The `camera_info` topic names are derived from the image topic they describe and are not parameters.
 
+With `rect_enable` the node publishes an unrectified stream next to the rectified one above: `<image_topic>_native` when stitched, or `<left_image_topic>_native` / `<right_image_topic>_native` when not. Its `camera_info` children carry the original intrinsics.
+
 Either way the node also publishes:
 
 | Topic | Type | Notes |
 | --- | --- | --- |
 | `/imu_data` | `sensor_msgs/Imu` | Angular velocity and linear acceleration; not published on devices without an IMU |
-| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_right_link`, plus `imu_link` when an IMU is present |
+| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_right_link`, plus `imu_link` when an IMU is present; with both streams and the physical extrinsics read, also `camera_link` → `camera_link_rect` → `camera_right_link_rect` |
 
 `/tf_static` is a reserved ROS topic; remap it if it needs to move.
+
+With both streams the physical and the rectified frames are kept apart. `frame_id`, `right_frame_id` and `imu_frame_id` carry the sensor geometry read before rectification, and the `_native` stream is stamped in them. The rectified stream is stamped in `rect_frame_id` / `rect_right_frame_id`, child frames of the physical ones, so a consumer that uses the rectified `CameraInfo` never mixes the two poses. If the physical extrinsics cannot be read, both streams share the rectified calibration and the `rect_*` frames are not published.
 
 ## Parameters
 
@@ -126,6 +130,8 @@ Either way the node also publishes:
 | `fps` | `30` | Camera frame rate |
 | `odr` | `200` | IMU sample rate, in Hz |
 | `publish_gray` | `false` | Also publish each image as `mono8` |
+| `rect_enable` | `false` | Force `rect` mode and additionally publish the unrectified stream on the `_native` topics; the main topics keep the rectified stream |
+| `native_downscale` | `1` | Hardware downscale factor of the `_native` stream, `1` or `2`; its `CameraInfo` intrinsics match the scaled frames |
 | `image_topic` | `image_combine` | Combined frame topic (used when `stitch` is not `none`) |
 | `left_image_topic` | `image_left` | Left eye topic (used when `stitch` is `none`) |
 | `right_image_topic` | `image_right` | Right eye topic (used when `stitch` is `none`) |
@@ -134,6 +140,9 @@ Either way the node also publishes:
 | `frame_id` | `camera_link` | Frame of the left eye and of the combined frame |
 | `right_frame_id` | `camera_right_link` | Frame of the right eye |
 | `imu_frame_id` | `imu_link` | Frame the IMU samples are stamped with |
+| `rect_frame_id` | `camera_link_rect` | Frame of the rectified left eye, used when both streams are published |
+| `rect_right_frame_id` | `camera_right_link_rect` | Frame of the rectified right eye, used when both streams are published |
+| `raw_extrinsics_prepass` | `true` | Read the physical extrinsics with a throwaway RAW initialization before the RECT one, so the `_native` stream and `imu_link` use the sensor geometry |
 | `tuning_file` | empty | ISP effect library; **empty keeps the platform preset** (`lib_sc132gs_linear.so` on S100), `disable` loads **no tuning**, any other value loads that library (resolved by name under `/usr/hobot/lib/sensor/`, no full path needed) |
 
 `output_width`, `output_height`, `fps` and `odr` must be positive integers, and `timer_period_ms` must be positive. `camera_mode` and `stitch` must be one of the values listed above; otherwise the node fails at startup.
@@ -146,7 +155,7 @@ Either way the node also publishes:
 - **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/Imu` convention (first covariance element `-1`).
 - **Ordered publishing**: a single timer emits one message per period, interleaving images and IMU samples by their SDK timestamps, which preserves sampling order and keeps a shallow subscriber queue from dropping the tail.
 - **Timestamps**: message stamps come from the SDK device clock. The first message anchors that clock to ROS time and later messages reuse the same offset, so the camera and IMU stamps keep their relative timing.
-- **QoS**: image queue depth 5 and IMU queue depth 10, matching the `hobot_mipi_cam` convention.
+- **QoS**: RELIABLE with a history of 10 images and 400 IMU samples. The history is also the retransmit window, about ten image periods and one second of IMU samples.
 
 Not implemented: zero-copy (`hbm_img_msgs` over shared memory), custom messages, IMU filtering, dynamic parameters, and multi-device synchronisation.
 

@@ -77,6 +77,28 @@ public:
                      uint64_t *trigger_ns,
                      uint32_t timeout_ms);
 
+    /**
+     * @brief Copy the next native (read point A) frame of one eye into caller-owned buffers.
+     *
+     * Only valid when the pipeline was initialized with PipelineConfig::dual_stream:
+     * the stream is the ISP output the rectification runs on, always at the sensor
+     * size. Mirror of get_frame() apart from the read node and channel, including
+     * the trigger out parameter (the same LPWM edge as the rectified stream).
+     *
+     * @retval Status::Ok Frame copied.
+     * @retval Status::ParamError A null buffer or timestamp, an uninitialized stream,
+     *         a width/height that does not match the native frame, or a pipeline
+     *         built without the native read point.
+     * @retval Status::Timeout No frame arrived within @p timeout_ms.
+     */
+    Status get_native_frame(CamIndex idx,
+                            uint8_t *y, uint8_t *uv,
+                            uint32_t width, uint32_t height,
+                            uint32_t y_stride, uint32_t uv_stride,
+                            uint64_t *timestamp_ns,
+                            uint64_t *trigger_ns,
+                            uint32_t timeout_ms);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

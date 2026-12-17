@@ -106,6 +106,7 @@ class dsc_camera_config_t(C.Structure):
         ("output_height", C.c_uint32),
         # dsc_camera_mode_t
         ("mode", C.c_int),
+        ("native_stream_enable", C.c_bool),
         # dsc_stereo_layout_t
         ("stereo_layout", C.c_int),
         ("bus_mipi_rx", C.c_uint8 * 32),  # I2C bus -> MIPI RX, 0xFF = unset

@@ -94,6 +94,39 @@ Status stereo_rectify(StereoImuModel *cal,
                       std::vector<RemapPoint> *left_map,
                       std::vector<RemapPoint> *right_map);
 
+/**
+ * Binocular stereo rectification to a fixed output size.
+ *
+ * Unlike stereo_rectify(), which searches for the maximum black-border-free grid (and
+ * grows it past the source size for fisheye), this variant rectifies and scales straight
+ * to a caller-chosen dst_w x dst_h grid. It is the entry point for a "terminal GDC": a
+ * GDC that both undistorts and scales in one step, so no downstream PYM crop is needed.
+ *
+ * Behavior is otherwise identical to stereo_rectify() without the frame expansion:
+ * - Fisheye: the fov_scale is searched for the requested dst size so the output is the
+ *   largest black-border-free frame at that size.
+ * - Pinhole: alpha=0 zoom+shift as usual.
+ * - Both eyes share one focal length, the principal point is centered on dst, and the
+ *   virtual intrinsics/extrinsics are written back to *cal at the dst resolution.
+ *
+ * @param[in,out] cal      Calibration of the stereo pair; intrinsics are replaced by the
+ *                         virtual ones at the dst resolution on success.
+ * @param[in]     src_w    Width of one source image in pixels.
+ * @param[in]     src_h    Height of one source image in pixels.
+ * @param[in]     dst_w    Width of the rectified output in pixels.
+ * @param[in]     dst_h    Height of the rectified output in pixels.
+ * @param[out]    left_map  Left remap table, resized to dst_w * dst_h entries, row-major.
+ * @param[out]    right_map Right remap table, filled like left_map.
+ * @return Status::Ok on success, Status::ParamError on a null pointer, a source smaller
+ *         than 32x32 pixels, a zero dst dimension, a non-positive focal length, or
+ *         differing distortion models between the two cameras.
+ */
+Status stereo_rectify_to(StereoImuModel *cal,
+                         uint32_t src_w, uint32_t src_h,
+                         uint32_t dst_w, uint32_t dst_h,
+                         std::vector<RemapPoint> *left_map,
+                         std::vector<RemapPoint> *right_map);
+
 } // namespace base
 } // namespace dsc
 

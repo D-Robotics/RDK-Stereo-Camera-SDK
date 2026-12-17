@@ -102,18 +102,24 @@ dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
 }
 
 int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
-             uint32_t out_w, uint32_t out_h, uint32_t hw_id, uint32_t slot_id)
+             uint32_t out_w, uint32_t out_h, uint32_t hw_id, uint32_t slot_id,
+             int ynr_enable)
 {
     pym_cfg_t cfg = { 0 };
 
-    /* Use M2M for direct binds from ISP or GDC DDR output. S600 MANUAL mode
-     * rejects the offline ISP bind with "vpf_check_allow_bind: allow_bind btype(2) failed"
-     * (board test, review/jira015-g3-plan.md v2).
-     * M2M 可直接绑定 ISP 或 GDC 的 DDR 输出。S600 的 MANUAL 模式拒绝绑定离线 ISP，
-     * 内核报错见上；板卡实测记录见 review/jira015-g3-plan.md v2。 */
+    /* Offline ISP/GDC DDR binds need M2M: S600 MANUAL mode rejects them with
+     * "vpf_check_allow_bind: allow_bind btype(2) failed" (board test,
+     * review/jira015-g3-plan.md v2). The YNR chain instead feeds the PYM from the
+     * YNR online output and must use MANUAL, as in the BSP sample
+     * single_pipe_vin_isp_ynr_pym_gdc (isp/ynr/pym all on EN_3DNR_HW_ID=3 with
+     * pym_mode = PYM_MANUAL_MODE).
+     * 离线 ISP/GDC 的 DDR 直绑须用 M2M：S600 的 MANUAL 模式会拒绝（内核报错见上）。
+     * 而 YNR 链从 YNR 在线输出喂给 PYM，必须用 MANUAL——与 BSP 示例
+     * single_pipe_vin_isp_ynr_pym_gdc 一致（isp/ynr/pym 同在 EN_3DNR_HW_ID=3，
+     * pym_mode=PYM_MANUAL_MODE）。 */
     cfg.hw_id    = hw_id;
     cfg.slot_id  = slot_id;
-    cfg.pym_mode = PYM_M2M_MODE;
+    cfg.pym_mode = ynr_enable ? PYM_MANUAL_MODE : PYM_M2M_MODE;
 
     cfg.pingpong_ring        = 0;
     cfg.output_buf_num       = DSC_PYM_OUTPUT_BUF_NUM;

@@ -26,8 +26,12 @@ namespace {
 constexpr uint16_t kChipIdReg = 0x3107;
 constexpr uint16_t kChipId    = 0x0132;
 
-constexpr uint32_t kIspHwId = 0;
-constexpr uint32_t kPymHwId = 0;
+// S100 resource identifiers. On the offline VIN->ISP->PYM path the ISP/PYM hardware
+// instance is 1, matching the platform's get_isp_channel_config_for_single_pipeline()
+// (both RX0 and RX1 map to ISP hw_id 1); hw_id 0 opens and streams but its downstream
+// output is never delivered to userspace.
+constexpr uint32_t kIspHwId = 1;
+constexpr uint32_t kPymHwId = 1;
 
 // Start at slot 4 (BSP isp0_next_slot_id); starting at 0 left the nodes unbound.
 // 从槽位 4（BSP 的 isp0_next_slot_id 起始值）分配；从 0 开始会导致节点绑定不上。
@@ -51,6 +55,73 @@ uint64_t frame_ts_ns(const hbn_frame_info_t &info)
     return static_cast<uint64_t>(trigger_ns + (frame_start_ns - trigger_ns) / 2);
 }
 
+/* Fetch one image from @p node, check the geometry and LPWM timestamp, and copy the
+ * planes into caller-owned buffers. On S100, ISP (stream_group=1) and PYM broadcast
+ * frame groups: asking either for a single image starts the flow but never returns a
+ * frame, and the requested image is entry @p chn in the group. GDC publishes one
+ * image, read with the plain getframe. */
+Status fetch_image(hbn_vnode_handle_t node, uint32_t chn, bool grouped,
+                   uint8_t *y, uint8_t *uv,
+                   uint32_t width, uint32_t height,
+                   uint32_t y_stride, uint32_t uv_stride,
+                   uint64_t *timestamp_ns, uint64_t *trigger_ns,
+                   uint32_t timeout_ms)
+{
+    hbn_vnode_image_t img;
+    hbn_vnode_image_group_t grp;
+    memset(&img, 0, sizeof(img));
+    memset(&grp, 0, sizeof(grp));
+
+    if(grouped){
+        if(hbn_vnode_getframe_group(node, chn, timeout_ms, &grp) != 0)
+            return Status::Timeout;
+    }
+    else if(hbn_vnode_getframe(node, chn, timeout_ms, &img) != 0){
+        return Status::Timeout;
+    }
+
+    const hb_mem_graphic_buf_t &buf =
+        grouped ? grp.buf_group.graph_group[chn] : img.buffer;
+
+    // Invalidate CPU cache lines before reading buffers written by hardware.
+    // 读取硬件写入的缓冲区前，先使对应的 CPU 缓存行失效。
+    if(buf.virt_addr[0] != nullptr)
+        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[0], buf.size[0]);
+    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
+        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[1], buf.size[1]);
+
+    if((uint32_t)buf.width != width || (uint32_t)buf.height != height){
+        if(grouped)hbn_vnode_releaseframe_group(node, chn, &grp);
+        else       hbn_vnode_releaseframe(node, chn, &img);
+        return Status::ParamError;
+    }
+
+    // Without an LPWM edge, the frame cannot be paired with IMU samples. Do not substitute another clock.
+    // 缺少 LPWM 触发沿就无法与 IMU 采样对齐，不能用其他时钟补时间戳。
+    const int64_t trigger_value_ns = trigger_ts_ns(grouped ? grp.info : img.info);
+    const uint64_t ts_ns = frame_ts_ns(grouped ? grp.info : img.info);
+    if(ts_ns == 0){
+        if(grouped)hbn_vnode_releaseframe_group(node, chn, &grp);
+        else       hbn_vnode_releaseframe(node, chn, &img);
+        return Status::HwError;
+    }
+
+    for(uint32_t r = 0; r < height; ++r)
+        memcpy(y + (std::size_t)r * y_stride,
+               buf.virt_addr[0] + (std::size_t)r * buf.stride, width);
+    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
+        for(uint32_t r = 0; r < height / 2; ++r)
+            memcpy(uv + (std::size_t)r * uv_stride,
+                   buf.virt_addr[1] + (std::size_t)r * buf.stride, width);
+
+    *timestamp_ns = ts_ns;
+    *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
+
+    if(grouped)hbn_vnode_releaseframe_group(node, chn, &grp);
+    else       hbn_vnode_releaseframe(node, chn, &img);
+    return Status::Ok;
+}
+
 
 } // namespace
 
@@ -65,6 +136,7 @@ struct Pipeline::Impl {
         hbn_vflow_handle_t vflow    = 0;
         hbn_vnode_handle_t output_node = 0;
         uint32_t           output_chn  = 0;
+        hbn_vnode_handle_t native_node = 0;   // ISP read point A: native frames (dual stream)
         uint32_t           isp_slot    = 0;
         hb_mem_common_buf_t gdc_bin{};
         int  mipi_rx = -1, reset_gpio = -1, i2c_bus = -1;
@@ -78,6 +150,8 @@ struct Pipeline::Impl {
     uint32_t pym_in_w = 0, pym_in_h = 0;
     dsc_rect_t output_roi{};
     int install_angle = 0;   // Degrees / 单位：度
+    bool dual_stream = false;   // Rect: also read the native ISP frames (read point A)
+    uint32_t native_downscale = 1;   // Rect + dual: hardware factor of the native stream
 };
 
 Pipeline::Pipeline(
@@ -148,6 +222,19 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
             return Status::ParamError;
         }
 
+    // The native second stream is the Rect chain's ISP read, so only Rect supports it.
+    // native 第二路流是 Rect 链上的 ISP 中间读取点，因此只有 Rect 模式支持。
+    if(cfg.dual_stream && cfg.mode != OutputMode::Rect){
+        deinit();
+        return Status::Unsupported;
+    }
+    impl_->dual_stream = cfg.dual_stream;
+    impl_->native_downscale = cfg.native_downscale > 1 ? cfg.native_downscale : 1;
+    if(impl_->native_downscale != 1 && !impl_->dual_stream){
+        deinit();
+        return Status::ParamError;
+    }
+
     for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
         const int bus = impl_->cam[i].i2c_bus;
         if(bus < 0 || bus >= 32 || cfg.bus_mipi_rx[bus] == 0xFF){
@@ -198,8 +285,23 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         }
     }
 
+    // PYM reads pym_in_* and writes mid_*; output_roi is the crop the intrinsics
+    // correction below assumes. For Rect the GDC runs first and resamples straight onto
+    // the requested output (terminal GDC), so PYM is not opened and pym_in/mid/output_roi
+    // are only filled for coherence there — except with a hardware native factor, where
+    // a PYM stage halves the ISP frame before the terminal GDC (see hw_native below).
     impl_->pym_in_w = impl_->input_w;
     impl_->pym_in_h = impl_->input_h;
+
+    // Rect + dual stream with a hardware factor: a PYM stage runs before the terminal
+    // GDC, so the GDC rectifies the half-size ISP frame and the native read point is
+    // the PYM output rather than the ISP.
+    const bool hw_native =
+        cfg.mode == OutputMode::Rect && impl_->dual_stream && impl_->native_downscale > 1;
+    if(hw_native && (impl_->input_w % 2 != 0 || impl_->input_h % 2 != 0)){
+        deinit();
+        return Status::Unsupported;
+    }
 
     if(cfg.mode == OutputMode::Raw){
         impl_->mid_w = impl_->input_w;
@@ -216,26 +318,46 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         const bool swap = (impl_->install_angle == 90 || impl_->install_angle == 270);
 
         if(cfg.mode == OutputMode::Rect){
-            const uint32_t src_w = swap ? impl_->input_h : impl_->input_w;
-            const uint32_t src_h = swap ? impl_->input_w : impl_->input_h;
-            uint32_t rect_w = 0, rect_h = 0;
+            // The GDC is the terminal node: it rectifies and scales straight to the
+            // requested output size. Without a hardware native stream it samples the ISP
+            // frame at sensor size; with one, the PYM stage has already halved it and the
+            // GDC samples that.
+            const uint32_t rect_w = impl_->output_w;
+            const uint32_t rect_h = impl_->output_h;
+            const uint32_t gdc_in_w = hw_native ? impl_->input_w / 2 : impl_->input_w;
+            const uint32_t gdc_in_h = hw_native ? impl_->input_h / 2 : impl_->input_h;
+
+            const uint32_t src_w = swap ? gdc_in_h : gdc_in_w;
+            const uint32_t src_h = swap ? gdc_in_w : gdc_in_h;
+
+            // stereo_rectify_to() reads the calibration at the source resolution. The
+            // snapshot handed here is at sensor size, so bring it down to the frame the
+            // GDC actually samples before generating the map. It writes the virtual
+            // intrinsics back at the output resolution either way.
+            if(hw_native){
+                const double scale = 1.0 / static_cast<double>(impl_->native_downscale);
+                for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
+                    k->fx *= scale; k->fy *= scale;
+                    k->cx *= scale; k->cy *= scale;
+                    k->K[0] = k->fx; k->K[2] = k->cx;
+                    k->K[4] = k->fy; k->K[5] = k->cy;
+                }
+            }
 
             std::vector<RemapPoint> map[static_cast<std::size_t>(CamIndex::Num)];
-            Status st = base::stereo_rectify(cal, src_w, src_h, &rect_w, &rect_h,
-                                             &map[static_cast<std::size_t>(CamIndex::Left)],
-                                             &map[static_cast<std::size_t>(CamIndex::Right)]);
+            Status st = base::stereo_rectify_to(
+                cal, src_w, src_h, rect_w, rect_h,
+                &map[static_cast<std::size_t>(CamIndex::Left)],
+                &map[static_cast<std::size_t>(CamIndex::Right)]);
             if(st != Status::Ok){
                 deinit();
                 return Status::Unsupported;
             }
 
-            // Rect feeds PYM from the full rectification grid, which can exceed the
-            // sensor size (e.g. 1088x1280 -> 1088x1536).
-            // Rect 将完整校正网格交给 PYM，网格可能大于传感器画幅（如 1088x1280 -> 1088x1536）。
             for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
                 int ret = gdc_open(
                     &impl_->cam[i].gdc, &impl_->cam[i].gdc_bin,
-                    map[i].data(), impl_->input_w, impl_->input_h,
+                    map[i].data(), gdc_in_w, gdc_in_h,
                     rect_w, rect_h, impl_->install_angle);
                 if(ret){
                     deinit();
@@ -243,12 +365,21 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                 }
             }
 
-            impl_->pym_in_w = rect_w;
-            impl_->pym_in_h = rect_h;
-            impl_->mid_w    = impl_->output_w;
-            impl_->mid_h    = impl_->output_h;
-            impl_->output_roi = aspect_roi(rect_w, rect_h,
-                                           impl_->output_w, impl_->output_h);
+            // Terminal GDC: the rectified frame already has the requested size, the whole
+            // frame is handed to the caller, and the calibration is already at that size.
+            impl_->pym_in_w = impl_->input_w;
+            impl_->pym_in_h = impl_->input_h;
+            impl_->mid_w    = gdc_in_w;
+            impl_->mid_h    = gdc_in_h;
+            impl_->output_roi = dsc_rect_t{0, 0, rect_w, rect_h};
+
+            // Dual read: without a hardware factor the native stream re-reads the ISP
+            // frames the GDC consumes. With one, it reads the PYM stage that feeds the
+            // GDC; that handle is only valid after pym_open() below, so it is recorded
+            // there.
+            if(impl_->dual_stream && !hw_native)
+                for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++)
+                    impl_->cam[i].native_node = impl_->cam[i].isp;
         }
         else if(impl_->install_angle != 0){
             impl_->mid_w = swap ? impl_->output_h : impl_->output_w;
@@ -287,15 +418,17 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                                            impl_->mid_w, impl_->mid_h);
     }
 
-    if(cfg.mode != OutputMode::Raw){
-        // Check the crop ratio here; the PYM driver validates the requested size.
-        // 这里只检查裁剪比例，输出尺寸是否支持由 PYM 驱动校验。
-        if(roi_ratio_exact(impl_->pym_in_w, impl_->pym_in_h,
-                           impl_->mid_w, impl_->mid_h) != 0){
-            deinit();
-            return Status::Unsupported;
-        }
-
+    // PYM node: reads pym_in_w x pym_in_h and writes mid_w x mid_h. Plain Rect has no
+    // PYM stage: the GDC is the terminal node and already rectified+scaled to the output,
+    // with the calibration written at that resolution by stereo_rectify_to(). Rect with a
+    // hardware native factor only halves the sensor frame, since the GDC does the
+    // rectified resize.
+    if(cfg.mode == OutputMode::Resize || hw_native){
+        // pym_open per camera. The caller chooses the output size; there is no supported-
+        // size table here. aspect_roi() may round the crop by up to one pixel for an
+        // arbitrary output size, which only makes the horizontal and vertical scale differ
+        // by that same sub-pixel amount and is recorded by the intrinsics write-back below.
+        // Any size the hardware truly cannot serve fails in pym_open(), which fails init.
         for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
             int ret = pym_open(
                 &impl_->cam[i].pym, impl_->pym_in_w, impl_->pym_in_h,
@@ -305,26 +438,35 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
                 deinit();
                 return Status::HwError;
             }
+            // Hardware native stream: the PYM output is the read point, and only now is
+            // the handle valid.
+            if(hw_native && impl_->dual_stream)
+                impl_->cam[i].native_node = impl_->cam[i].pym;
         }
 
-        const dsc_rect_t roi = impl_->output_roi;
-        const double sfx = static_cast<double>(impl_->output_w) / roi.w;
-        const double sfy = static_cast<double>(impl_->output_h) / roi.h;
-        for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
-            k->fx = k->fx * sfx;
-            k->fy = k->fy * sfy;
-            k->cx = (k->cx - roi.x) * sfx;
-            k->cy = (k->cy - roi.y) * sfy;
-            k->K[0] = k->fx; k->K[2] = k->cx;
-            k->K[4] = k->fy; k->K[5] = k->cy;
+        // Rect's PYM is an exact halving: the GDC intrinsics and map were built for
+        // mid_* already, so only Resize needs the ROI-based write-back here.
+        if(cfg.mode == OutputMode::Resize){
+            const dsc_rect_t roi = impl_->output_roi;
+            const double sfx = static_cast<double>(impl_->output_w) / roi.w;
+            const double sfy = static_cast<double>(impl_->output_h) / roi.h;
+            for(CameraIntrinsics *k : {&cal->cam_left, &cal->cam_right}){
+                k->fx = k->fx * sfx;
+                k->fy = k->fy * sfy;
+                k->cx = (k->cx - roi.x) * sfx;
+                k->cy = (k->cy - roi.y) * sfy;
+                k->K[0] = k->fx; k->K[2] = k->cx;
+                k->K[4] = k->fy; k->K[5] = k->cy;
+            }
         }
     }
 
-    // After VIN -> ISP: Raw reads ISP; Resize reads PYM (GDC if rotated);
-    // Rect reads PYM after GDC.
-    // VIN -> ISP 之后：Raw 从 ISP 取帧；Resize 从 PYM 取帧，旋转时改从 GDC 取帧；
-    // Rect 先经 GDC，再从 PYM 取帧。
-    const int gdc_before_pym = (cfg.mode == OutputMode::Rect) ? 1 : 0;
+    // Bind each eye's nodes into its own flow and remember the node/channel to fetch frames
+    // from (Raw: ISP, Resize: PYM, Rect: GDC, which rectifies+scales to the output).
+    // Rect normally rectifies straight from the ISP (GDC first). With a hardware native
+    // stream the PYM comes first, so the GDC rectifies the half-size frame.
+    const int gdc_before_pym =
+        (cfg.mode == OutputMode::Rect && !hw_native) ? 1 : 0;
     for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
         int ret = vflow_build(
             &impl_->cam[i].vflow, impl_->cam[i].cam_fd,
@@ -365,6 +507,7 @@ void Pipeline::deinit()
         impl_->cam[i].vflow = 0;
         impl_->cam[i].output_node = 0;
         impl_->cam[i].output_chn  = 0;
+        impl_->cam[i].native_node = 0;
     }
 
     // Reset after teardown so the sensors can be probed again.
@@ -425,64 +568,33 @@ Status Pipeline::get_frame(CamIndex idx,
 
     const std::size_t i = static_cast<std::size_t>(idx);
     auto &c = impl_->cam[i];
+    /* The rectified output: GDC, or the PYM/ISP read of the other modes. */
+    return fetch_image(c.output_node, c.output_chn,
+                       c.output_node == c.pym || c.output_node == c.isp,
+                       y, uv, width, height, y_stride, uv_stride,
+                       timestamp_ns, trigger_ns, timeout_ms);
+}
 
-    // On S100, ISP (stream_group=1) and PYM require group fetches; single-image
-    // fetches time out. GDC delivers single images.
-    // S100 的 ISP（stream_group=1）和 PYM 必须按组取帧，单帧接口会超时。GDC 按单帧输出。
-    hbn_vnode_image_t img;
-    hbn_vnode_image_group_t grp;
-    memset(&img, 0, sizeof(img));
-    memset(&grp, 0, sizeof(grp));
-
-    const bool grouped = (c.output_node == c.pym || c.output_node == c.isp);
-    if(grouped){
-        if(hbn_vnode_getframe_group(c.output_node, c.output_chn, timeout_ms, &grp) != 0)
-            return Status::Timeout;
-    }
-    else if(hbn_vnode_getframe(c.output_node, c.output_chn, timeout_ms, &img) != 0){
-        return Status::Timeout;
-    }
-
-    const hb_mem_graphic_buf_t &buf =
-        grouped ? grp.buf_group.graph_group[c.output_chn] : img.buffer;
-
-    // Invalidate CPU cache lines before reading buffers written by hardware.
-    // 读取硬件写入的缓冲区前，先使对应的 CPU 缓存行失效。
-    if(buf.virt_addr[0] != nullptr)
-        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[0], buf.size[0]);
-    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
-        hb_mem_invalidate_buf_with_vaddr((uint64_t)buf.virt_addr[1], buf.size[1]);
-
-    if((uint32_t)buf.width != width || (uint32_t)buf.height != height){
-        if(grouped)hbn_vnode_releaseframe_group(c.output_node, c.output_chn, &grp);
-        else       hbn_vnode_releaseframe(c.output_node, c.output_chn, &img);
+Status Pipeline::get_native_frame(CamIndex idx,
+                                  uint8_t *y, uint8_t *uv,
+                                  uint32_t width, uint32_t height,
+                                  uint32_t y_stride, uint32_t uv_stride,
+                                  uint64_t *timestamp_ns, uint64_t *trigger_ns,
+                                  uint32_t timeout_ms)
+{
+    auto &c = impl_->cam[static_cast<std::size_t>(idx)];
+    if(y == nullptr || uv == nullptr || timestamp_ns == nullptr ||
+       trigger_ns == nullptr || !impl_->inited)
         return Status::ParamError;
-    }
 
-    // Without an LPWM edge, the frame cannot be paired with IMU samples. Do not substitute another clock.
-    // 缺少 LPWM 触发沿就无法与 IMU 采样对齐，不能用其他时钟补时间戳。
-    const int64_t trigger_value_ns = trigger_ts_ns(grouped ? grp.info : img.info);
-    const uint64_t ts_ns = frame_ts_ns(grouped ? grp.info : img.info);
-    if(ts_ns == 0){
-        if(grouped)hbn_vnode_releaseframe_group(c.output_node, c.output_chn, &grp);
-        else       hbn_vnode_releaseframe(c.output_node, c.output_chn, &img);
-        return Status::HwError;
-    }
+    if(c.native_node == 0)return Status::ParamError;   // no dual-read point: init() was not asked
 
-    for(uint32_t r = 0; r < height; ++r)
-        memcpy(y + (std::size_t)r * y_stride,
-               buf.virt_addr[0] + (std::size_t)r * buf.stride, width);
-    if(buf.plane_cnt > 1 && buf.virt_addr[1] != nullptr)
-        for(uint32_t r = 0; r < height / 2; ++r)
-            memcpy(uv + (std::size_t)r * uv_stride,
-                   buf.virt_addr[1] + (std::size_t)r * buf.stride, width);
-
-    *timestamp_ns = ts_ns;
-    *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
-
-    if(grouped)hbn_vnode_releaseframe_group(c.output_node, c.output_chn, &grp);
-    else       hbn_vnode_releaseframe(c.output_node, c.output_chn, &img);
-    return Status::Ok;
+    /* Read point A: without a hardware factor this is the ISP intermediate the GDC
+     * consumes; with one it is the PYM output feeding the GDC. Both broadcast frame
+     * groups on S100, so the grouped getter is mandatory here too. */
+    return fetch_image(c.native_node, 0, /*grouped*/ true,
+                       y, uv, width, height, y_stride, uv_stride,
+                       timestamp_ns, trigger_ns, timeout_ms);
 }
 
 } // namespace pipeline
