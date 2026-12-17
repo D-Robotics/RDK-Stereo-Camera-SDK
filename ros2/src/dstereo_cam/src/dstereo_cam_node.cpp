@@ -340,6 +340,24 @@ void DstereoCamNode::open_device()
     fps_, odr_,
     static_cast<int>(native_layout_), static_cast<int>(rectify_layout_));
 
+  if (!streams_[0].enabled) {
+    dsc_config_t raw_config = dstereo_cam_config_from_define(
+      device_model_.c_str(), eeprom_file_.empty() ? nullptr : eeprom_file_.c_str(),
+      true, streams_[0].width, streams_[0].height,
+      false, 0, 0, fps_, odr_,
+      static_cast<int>(DSC_STEREO_LAYOUT_NONE),
+      static_cast<int>(DSC_STEREO_LAYOUT_NONE));
+    dsc_device_t * raw_device = dsc_create();
+    if (raw_device != nullptr) {
+      if (dsc_init(raw_device, &raw_config) == DSC_OK) {
+        native_calibration_valid_ =
+          dsc_get_calibration(raw_device, DSC_VFLOW_TYPE_NATIVE, &native_calibration_) == DSC_OK;
+        dsc_deinit(raw_device);
+      }
+      dsc_destroy(raw_device);
+    }
+  }
+
   device_ = dsc_create();
   if (device_ == nullptr) {
     throw std::runtime_error("dsc_create failed");
@@ -428,84 +446,63 @@ void DstereoCamNode::publish_static_transforms()
 
   const double identity[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   const double zero[3] = {0.0, 0.0, 0.0};
+  auto add_transform = [&](const char * parent, const char * child,
+      const double parent_R[9], const double parent_T[3],
+      const double child_R[9], const double child_T[3]) {
+      double parent_Rt[9];
+      double R[9];
+      double T[3];
+      double delta[3];
+      transpose(parent_R, parent_Rt);
+      multiply(parent_Rt, child_R, R);
+      for (int i = 0; i < 3; ++i) {
+        delta[i] = child_T[i] - parent_T[i];
+      }
+      rotate(parent_Rt, delta, T);
 
-  geometry_msgs::msg::TransformStamped transform;
-  transform.header.stamp = stamp;
-  transform.header.frame_id = kRootFrame;
-  transform.child_frame_id = kNativeLeftFrame;
-  transform.transform.translation.x = zero[0];
-  transform.transform.translation.y = zero[1];
-  transform.transform.translation.z = zero[2];
-  transform.transform.rotation = quaternion_from_R(identity);
-  transforms.push_back(transform);
+      geometry_msgs::msg::TransformStamped transform;
+      transform.header.stamp = stamp;
+      transform.header.frame_id = parent;
+      transform.child_frame_id = child;
+      transform.transform.translation.x = T[0];
+      transform.transform.translation.y = T[1];
+      transform.transform.translation.z = T[2];
+      transform.transform.rotation = quaternion_from_R(R);
+      transforms.push_back(transform);
+    };
 
-  if (calibrated_ && native_calibration_valid_) {
-    double R[9];
-    double T[3];
-    dsc_get_relative_R(
-      device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, R);
-    dsc_get_relative_T(
-      device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, T);
-    transform.header.frame_id = kNativeLeftFrame;
-    transform.child_frame_id = kNativeRightFrame;
-    transform.transform.translation.x = T[0];
-    transform.transform.translation.y = T[1];
-    transform.transform.translation.z = T[2];
-    transform.transform.rotation = quaternion_from_R(R);
-    transforms.push_back(transform);
-  }
-
-  if (imu_present_) {
-    // The SDK reports IMU -> left camera; the link stores the reverse transform.
-    double R_imu_left[9];
-    double T_imu_left[3];
-    double R[9];
-    double T[3];
-    dsc_get_relative_R(device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, R_imu_left);
-    dsc_get_relative_T(device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, T_imu_left);
-    transpose(R_imu_left, R);
-    rotate(R, T_imu_left, T);
+  if (streams_[0].enabled) {
+    geometry_msgs::msg::TransformStamped transform;
+    transform.header.stamp = stamp;
     transform.header.frame_id = kRootFrame;
-    transform.child_frame_id = kImuFrame;
-    transform.transform.translation.x = -T[0];
-    transform.transform.translation.y = -T[1];
-    transform.transform.translation.z = -T[2];
-    transform.transform.rotation = quaternion_from_R(R);
+    transform.child_frame_id = kNativeLeftFrame;
+    transform.transform.translation.x = zero[0];
+    transform.transform.translation.y = zero[1];
+    transform.transform.translation.z = zero[2];
+    transform.transform.rotation = quaternion_from_R(identity);
     transforms.push_back(transform);
   }
 
-  if (native_calibration_valid_ && rectify_calibration_valid_) {
-    // R_rect_left^T * R_native_left maps native left coordinates to rectified left ones.
-    double R_rect_left_t[9];
-    double R[9];
-    double T[3];
-    transpose(rectify_calibration_.camera_left_R, R_rect_left_t);
-    multiply(R_rect_left_t, native_calibration_.camera_left_R, R);
-    for (int row = 0; row < 3; ++row) {
-      T[row] = native_calibration_.camera_left_T[row] - rectify_calibration_.camera_left_T[row];
+  if (native_calibration_valid_) {
+    const dsc_calibration_t & left = native_calibration_;
+    if (streams_[0].enabled) {
+      add_transform(kNativeLeftFrame, kNativeRightFrame,
+        left.camera_left_R, left.camera_left_T,
+        left.camera_right_R, left.camera_right_T);
     }
-    double T_rotated[3];
-    rotate(R_rect_left_t, T, T_rotated);
-
-    transform.header.frame_id = kNativeLeftFrame;
-    transform.child_frame_id = kRectifyLeftFrame;
-    transform.transform.translation.x = T_rotated[0];
-    transform.transform.translation.y = T_rotated[1];
-    transform.transform.translation.z = T_rotated[2];
-    transform.transform.rotation = quaternion_from_R(R);
-    transforms.push_back(transform);
-
-    dsc_get_relative_R(
-      device_, DSC_VFLOW_TYPE_RECTIFY, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, R);
-    dsc_get_relative_T(
-      device_, DSC_VFLOW_TYPE_RECTIFY, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, T);
-    transform.header.frame_id = kRectifyLeftFrame;
-    transform.child_frame_id = kRectifyRightFrame;
-    transform.transform.translation.x = T[0];
-    transform.transform.translation.y = T[1];
-    transform.transform.translation.z = T[2];
-    transform.transform.rotation = quaternion_from_R(R);
-    transforms.push_back(transform);
+    if (streams_[1].enabled && rectify_calibration_valid_) {
+      add_transform(kRootFrame, kRectifyLeftFrame,
+        left.camera_left_R, left.camera_left_T,
+        rectify_calibration_.camera_left_R, rectify_calibration_.camera_left_T);
+      add_transform(kRectifyLeftFrame, kRectifyRightFrame,
+        rectify_calibration_.camera_left_R, rectify_calibration_.camera_left_T,
+        rectify_calibration_.camera_right_R, rectify_calibration_.camera_right_T);
+    }
+    if (imu_present_) {
+      add_transform(kRootFrame, kImuFrame,
+        left.camera_left_R, left.camera_left_T,
+        left.imu_R, left.imu_T);
+    }
   }
 
   tf_broadcaster_->sendTransform(transforms);

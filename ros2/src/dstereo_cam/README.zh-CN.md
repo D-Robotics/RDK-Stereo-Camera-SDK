@@ -101,7 +101,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
 | `/imu` | `sensor_msgs/Imu` | 角速度与线加速度；无 IMU 的设备不发布 |
-| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_left_link`；有标定时还有 `camera_left_link` → `camera_right_link` 和 `camera_left_link` → `camera_rectify_left` → `camera_rectify_right`；有 IMU 时还有 `camera_link` → `imu_link` |
+| `/tf_static` | `tf2_msgs/TFMessage` | Native：`camera_link` → `camera_left_link` → `camera_right_link`；Rectify：`camera_link` → `camera_rectify_left` → `camera_rectify_right`；各分支只在对应流启用且有标定时发布；有 IMU 时还有 `camera_link` → `imu_link` |
 
 ## 参数
 

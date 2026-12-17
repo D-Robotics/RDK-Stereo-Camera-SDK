@@ -102,7 +102,7 @@ The node also publishes:
 | Topic | Type | Notes |
 | --- | --- | --- |
 | `/imu` | `sensor_msgs/Imu` | Angular velocity and linear acceleration; not published on devices without an IMU |
-| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_left_link`; `camera_left_link` → `camera_right_link` and `camera_left_link` → `camera_rectify_left` → `camera_rectify_right` when calibration is available; `camera_link` → `imu_link` when an IMU is present |
+| `/tf_static` | `tf2_msgs/TFMessage` | Native: `camera_link` → `camera_left_link` → `camera_right_link`; Rectify: `camera_link` → `camera_rectify_left` → `camera_rectify_right`; each branch is published only when its stream is enabled and calibrated; `camera_link` → `imu_link` when an IMU is present |
 
 ## Parameters
 
