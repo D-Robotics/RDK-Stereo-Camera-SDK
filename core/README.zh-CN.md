@@ -184,7 +184,7 @@ shell 中每条命令的源码都在 `samples/` 下，既可以由 `dsc shell` �
 
 **calib-export &lt;dir&gt;**
 
-把 shell 中每个启用流的标定导出为 Kalibr `camchain.yaml` 与 `imu.yaml`，放在 `<dir>/<stream>/` 下。native 标定是 EEPROM 的真实标定；rectify 标定给出虚拟的平行立体外参。
+把 shell 中每个启用流的标定导出为 Kalibr `camchain.yaml` 与 `imu.yaml`，放在 `<dir>/<stream>/` 下。导出的标定对应各路输出图像，不是原始物理标定。
 
 **run**
 
@@ -262,7 +262,7 @@ if (err == DSC_OK) {
 dsc_destroy(dev);
 ```
 
-- `dsc_init()` 沿配置的总线探测 EEPROM 与 IMU，加载标定，并配置相机和 IMU；此时不启动数据流。初始化需要 EEPROM 标定；IMU 探测可选。
+- `dsc_init()` 需要从硬件 EEPROM 或指定的 EEPROM 镜像读取标定。它配置相机和检测到的 IMU，但不启动采集；IMU 探测可选。
 - `dsc_start()` 启动采集。检测到 IMU 时会先等待 IMU FSYNC 握手；没有 IMU 时立即启动。重复调用返回 `DSC_PARAM_ERROR`。
 - `dsc_stop()` 停止采集并等待后台线程退出；未运行时为空操作，之后可再次调用 `dsc_start()`。
 - `dsc_deinit()` 释放所有设备资源，必要时先调用 `dsc_stop()`；句柄仍然有效，可再次初始化。
@@ -419,7 +419,10 @@ typedef struct dsc_calibration_s{
 }dsc_calibration_t;
 ```
 
-矩阵均按行主序存储。外参是以传感器到参考系变换表示的绝对位姿：`p_reference = R * p_sensor + T`。EEPROM 选择初始参考系。矫正会保留该参考系，但把相机位姿替换为虚拟的平行立体位姿；请使用与所读图像一致的流（`NATIVE` 或 `RECTIFY`）的标定。
+矩阵均按行主序存储。外参把传感器坐标变换到参考系：`p_reference = R * p_sensor + T`。初始参考系由 EEPROM 格式决定。
+
+- `dsc_get_physical_calibration()` 返回物理双目和 IMU 的原始标定副本。标定在初始化时从硬件 EEPROM 或 `eeprom_config.from_file` 指定的原始镜像读取，与启用哪路流无关，也不受 `dsc_convert_calibration()` 影响。
+- 处理输出图像时，用 `dsc_get_calibration()` 查询对应流的标定。`NATIVE` 内参对应裁剪、缩放后的输出；`RECTIFY` 给出同一参考系下虚拟平行双目的内外参。查询未启用的流会返回 `DSC_PARAM_ERROR`。
 
 ```c
 dsc_err_t dsc_get_camera_intrinsics(
@@ -430,6 +433,8 @@ dsc_err_t dsc_get_imu_intrinsics(
 dsc_err_t dsc_get_calibration(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type,
     dsc_calibration_t *calibration);
+dsc_err_t dsc_get_physical_calibration(
+    dsc_device_t *dev, dsc_calibration_t *calibration);
 dsc_err_t dsc_get_relative_R(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type,
     dsc_reference_frame_t from_frame, dsc_reference_frame_t to_frame, double *R);

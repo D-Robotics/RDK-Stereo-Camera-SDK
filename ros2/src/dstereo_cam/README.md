@@ -102,7 +102,13 @@ The node also publishes:
 | Topic | Type | Notes |
 | --- | --- | --- |
 | `/imu` | `sensor_msgs/Imu` | Angular velocity and linear acceleration; not published on devices without an IMU |
-| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_left_link`; `camera_left_link` → `camera_right_link` and `camera_left_link` → `camera_rectify_left` → `camera_rectify_right` when calibration is available; `camera_link` → `imu_link` when an IMU is present |
+| `/tf_static` | `tf2_msgs/TFMessage` | Static transforms rooted at the physical left camera (`camera_link`) |
+
+Physical calibration comes from the hardware EEPROM or the raw image supplied via `eeprom_file`. Each arrow below points from parent to child; the transform gives the child's pose in its parent.
+
+- `camera_link` → `camera_left_link` (identity) → `camera_right_link`: only published with Native enabled; the right-eye pose uses valid physical stereo extrinsics. A Rectify-only node publishes neither Native frame. The root still represents the physical left camera.
+- `camera_link` → `camera_rectify_left` → `camera_rectify_right`: published when Rectify is enabled and calibrated, even if Native is off.
+- `camera_link` → `imu_link`: published only when an IMU is detected and its physical extrinsics are valid.
 
 ## Parameters
 
@@ -129,7 +135,7 @@ When the node is run directly, its own defaults are the same except for the stit
 
 - **Hardware rectification**: the rectify stream is undistorted and rectified by the SDK on the GDC hardware; the node itself does no image processing.
 - **Dual streams**: native and rectify streams can be enabled and sized independently, each with its own stitch layout (separate eyes or 4 stitched layouts).
-- **Calibration output**: when an EEPROM is present and the stream is calibrated, the node publishes both eyes' `CameraInfo` (the right eye carries the baseline in `P[3]`) and static transforms.
+- **CameraInfo**: each calibrated output stream uses its own per-eye intrinsics and image size (`R` is identity). The left eye has `P[3] = 0`; the right eye uses `P[3] = fx * Tx + cx * Tz`, where `T` is the translation of that stream's left-to-right coordinate transform.
 - **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/Imu` convention.
 - **Standard interfaces**: images, camera information, inertial data and static transforms are published as standard messages; no custom message types are used.
 - **QoS**: RELIABLE with a history of 10 images and 400 IMU samples. The history is also the retransmit window, about ten image periods and one second of IMU samples.

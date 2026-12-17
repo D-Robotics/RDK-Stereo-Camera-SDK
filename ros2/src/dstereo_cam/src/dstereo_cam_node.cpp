@@ -27,6 +27,7 @@
 
 #include "dstereo_cam.h"
 #include "config.h"
+#include "static_tf.hpp"
 
 namespace dstereo_cam
 {
@@ -42,15 +43,6 @@ constexpr std::chrono::milliseconds kCameraPeriod(1);
 constexpr std::chrono::milliseconds kImuPeriod(2);
 
 const char kNodeName[] = "dstereo_cam";
-
-// Fixed frame names: the root, the two native cameras, the two rectified virtual
-// cameras, and the IMU.
-const char kRootFrame[] = "camera_link";
-const char kNativeLeftFrame[] = "camera_left_link";
-const char kNativeRightFrame[] = "camera_right_link";
-const char kRectifyLeftFrame[] = "camera_rectify_left";
-const char kRectifyRightFrame[] = "camera_rectify_right";
-const char kImuFrame[] = "imu_link";
 
 constexpr dsc_vflow_type_t kStreamTypes[kStreams] = {
   DSC_VFLOW_TYPE_NATIVE, DSC_VFLOW_TYPE_RECTIFY,
@@ -123,35 +115,6 @@ geometry_msgs::msg::Quaternion quaternion_from_R(const double R[9])
   quaternion.y = y;
   quaternion.z = z;
   return quaternion;
-}
-
-void transpose(const double R[9], double out[9])
-{
-  for (int row = 0; row < 3; ++row) {
-    for (int col = 0; col < 3; ++col) {
-      out[row * 3 + col] = R[col * 3 + row];
-    }
-  }
-}
-
-void multiply(const double A[9], const double B[9], double out[9])
-{
-  for (int row = 0; row < 3; ++row) {
-    for (int col = 0; col < 3; ++col) {
-      double sum = 0.0;
-      for (int k = 0; k < 3; ++k) {
-        sum += A[row * 3 + k] * B[k * 3 + col];
-      }
-      out[row * 3 + col] = sum;
-    }
-  }
-}
-
-void rotate(const double R[9], const double v[3], double out[3])
-{
-  for (int row = 0; row < 3; ++row) {
-    out[row] = R[row * 3] * v[0] + R[row * 3 + 1] * v[1] + R[row * 3 + 2] * v[2];
-  }
 }
 
 dsc_stereo_layout_t stitch_of(const std::string & stitch)
@@ -240,11 +203,6 @@ private:
   bool imu_present_ = false;
   bool calibrated_ = false;
 
-  dsc_calibration_t native_calibration_ = {};
-  dsc_calibration_t rectify_calibration_ = {};
-  bool native_calibration_valid_ = false;
-  bool rectify_calibration_valid_ = false;
-
   bool stamp_offset_valid_ = false;
   int64_t stamp_offset_ns_ = 0;
 
@@ -295,16 +253,16 @@ void DstereoCamNode::read_parameters()
   native.enabled = declare_parameter<bool>("native_enable", true);
   native.width = static_cast<uint32_t>(declare_parameter<int64_t>("native_width", 1088));
   native.height = static_cast<uint32_t>(declare_parameter<int64_t>("native_height", 1280));
-  native.left_frame = kNativeLeftFrame;
-  native.right_frame = kNativeRightFrame;
+  native.left_frame = static_tf::kLeft;
+  native.right_frame = static_tf::kRight;
 
   Stream & rectify = streams_[1];
   rectify.type = kStreamTypes[1];
   rectify.enabled = declare_parameter<bool>("rectify_enable", true);
   rectify.width = static_cast<uint32_t>(declare_parameter<int64_t>("rectify_width", 1088));
   rectify.height = static_cast<uint32_t>(declare_parameter<int64_t>("rectify_height", 1280));
-  rectify.left_frame = kRectifyLeftFrame;
-  rectify.right_frame = kRectifyRightFrame;
+  rectify.left_frame = static_tf::kRectLeft;
+  rectify.right_frame = static_tf::kRectRight;
 
   for (auto & stream : streams_) {
     stream.stitched = (stream.type == DSC_VFLOW_TYPE_NATIVE)
@@ -364,17 +322,6 @@ void DstereoCamNode::read_calibration()
     return;
   }
 
-  if (streams_[0].enabled &&
-    dsc_get_calibration(device_, DSC_VFLOW_TYPE_NATIVE, &native_calibration_) == DSC_OK)
-  {
-    native_calibration_valid_ = true;
-  }
-  if (streams_[1].enabled &&
-    dsc_get_calibration(device_, DSC_VFLOW_TYPE_RECTIFY, &rectify_calibration_) == DSC_OK)
-  {
-    rectify_calibration_valid_ = true;
-  }
-
   for (auto & stream : streams_) {
     if (!stream.enabled) {
       continue;
@@ -423,91 +370,33 @@ void DstereoCamNode::publish_static_transforms()
 {
   tf_broadcaster_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
 
+  dsc_calibration_t physical{}, rect{};
+  const bool have_physical = dsc_get_physical_calibration(device_, &physical) == DSC_OK;
+  const bool want_native = streams_[DSC_VFLOW_TYPE_NATIVE].enabled;
+  const bool want_rect = streams_[DSC_VFLOW_TYPE_RECTIFY].enabled;
+  const bool have_rect = want_rect &&
+    dsc_get_calibration(device_, DSC_VFLOW_TYPE_RECTIFY, &rect) == DSC_OK;
+  const auto edges = static_tf::build(
+    have_physical ? &physical : nullptr, have_rect ? &rect : nullptr, want_native, imu_present_);
+  const std::size_t expected = (want_native ? 2u : 0u) + (want_rect ? 2u : 0u) + (imu_present_ ? 1u : 0u);
+  if (edges.size() != expected) {
+    RCLCPP_WARN(get_logger(), "Omitting static TFs with missing or invalid extrinsics (%zu/%zu published)",
+      edges.size(), expected);
+  }
+
   const rclcpp::Time stamp = now();
   std::vector<geometry_msgs::msg::TransformStamped> transforms;
-
-  const double identity[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-  const double zero[3] = {0.0, 0.0, 0.0};
-
-  geometry_msgs::msg::TransformStamped transform;
-  transform.header.stamp = stamp;
-  transform.header.frame_id = kRootFrame;
-  transform.child_frame_id = kNativeLeftFrame;
-  transform.transform.translation.x = zero[0];
-  transform.transform.translation.y = zero[1];
-  transform.transform.translation.z = zero[2];
-  transform.transform.rotation = quaternion_from_R(identity);
-  transforms.push_back(transform);
-
-  if (calibrated_ && native_calibration_valid_) {
-    double R[9];
-    double T[3];
-    dsc_get_relative_R(
-      device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, R);
-    dsc_get_relative_T(
-      device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, T);
-    transform.header.frame_id = kNativeLeftFrame;
-    transform.child_frame_id = kNativeRightFrame;
-    transform.transform.translation.x = T[0];
-    transform.transform.translation.y = T[1];
-    transform.transform.translation.z = T[2];
-    transform.transform.rotation = quaternion_from_R(R);
+  for (const auto & edge : edges) {
+    geometry_msgs::msg::TransformStamped transform;
+    transform.header.stamp = stamp;
+    transform.header.frame_id = edge.parent;
+    transform.child_frame_id = edge.child;
+    transform.transform.translation.x = edge.T[0];
+    transform.transform.translation.y = edge.T[1];
+    transform.transform.translation.z = edge.T[2];
+    transform.transform.rotation = quaternion_from_R(edge.R);
     transforms.push_back(transform);
   }
-
-  if (imu_present_) {
-    // The SDK reports IMU -> left camera; the link stores the reverse transform.
-    double R_imu_left[9];
-    double T_imu_left[3];
-    double R[9];
-    double T[3];
-    dsc_get_relative_R(device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, R_imu_left);
-    dsc_get_relative_T(device_, DSC_VFLOW_TYPE_NATIVE, DSC_REF_IMU, DSC_REF_CAMERA_LEFT, T_imu_left);
-    transpose(R_imu_left, R);
-    rotate(R, T_imu_left, T);
-    transform.header.frame_id = kRootFrame;
-    transform.child_frame_id = kImuFrame;
-    transform.transform.translation.x = -T[0];
-    transform.transform.translation.y = -T[1];
-    transform.transform.translation.z = -T[2];
-    transform.transform.rotation = quaternion_from_R(R);
-    transforms.push_back(transform);
-  }
-
-  if (native_calibration_valid_ && rectify_calibration_valid_) {
-    // R_rect_left^T * R_native_left maps native left coordinates to rectified left ones.
-    double R_rect_left_t[9];
-    double R[9];
-    double T[3];
-    transpose(rectify_calibration_.camera_left_R, R_rect_left_t);
-    multiply(R_rect_left_t, native_calibration_.camera_left_R, R);
-    for (int row = 0; row < 3; ++row) {
-      T[row] = native_calibration_.camera_left_T[row] - rectify_calibration_.camera_left_T[row];
-    }
-    double T_rotated[3];
-    rotate(R_rect_left_t, T, T_rotated);
-
-    transform.header.frame_id = kNativeLeftFrame;
-    transform.child_frame_id = kRectifyLeftFrame;
-    transform.transform.translation.x = T_rotated[0];
-    transform.transform.translation.y = T_rotated[1];
-    transform.transform.translation.z = T_rotated[2];
-    transform.transform.rotation = quaternion_from_R(R);
-    transforms.push_back(transform);
-
-    dsc_get_relative_R(
-      device_, DSC_VFLOW_TYPE_RECTIFY, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, R);
-    dsc_get_relative_T(
-      device_, DSC_VFLOW_TYPE_RECTIFY, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, T);
-    transform.header.frame_id = kRectifyLeftFrame;
-    transform.child_frame_id = kRectifyRightFrame;
-    transform.transform.translation.x = T[0];
-    transform.transform.translation.y = T[1];
-    transform.transform.translation.z = T[2];
-    transform.transform.rotation = quaternion_from_R(R);
-    transforms.push_back(transform);
-  }
-
   tf_broadcaster_->sendTransform(transforms);
 }
 
@@ -620,7 +509,7 @@ void DstereoCamNode::imu_callback()
 
   sensor_msgs::msg::Imu message;
   message.header.stamp = device_stamp(packet.timestamp_ns);
-  message.header.frame_id = kImuFrame;
+  message.header.frame_id = static_tf::kImu;
   message.orientation.w = 1.0;
   message.orientation_covariance[0] = -1.0;
   message.angular_velocity.x = packet.gyro[0];

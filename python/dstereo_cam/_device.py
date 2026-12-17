@@ -360,8 +360,8 @@ class Device:
     def calibration(self, vflow_type=VflowType.NATIVE):
         """The full stereo and IMU calibration of one flow.
 
-        The rectified flow reports virtual (parallel stereo) intrinsics and
-        extrinsics, so the two flows differ.
+        Native intrinsics match the output crop and size. The rectified flow
+        reports the intrinsics and extrinsics of a virtual parallel stereo pair.
         """
         raw = _abi.dsc_calibration_t()
         _check(
@@ -370,6 +370,19 @@ class Device:
             ),
             "dsc_get_calibration",
         )
+        return _calibration(raw)
+
+    def physical_calibration(self):
+        """Return the calibration loaded from the EEPROM or its image file at init.
+
+        Output geometry and per-flow reference-frame conversions do not affect it.
+        """
+        device = self._device()
+        getter = getattr(self._lib, "dsc_get_physical_calibration", None)
+        if getter is None:
+            raise DSCError(ErrorCode.UNSUPPORTED, "dsc_get_physical_calibration")
+        raw = _abi.dsc_calibration_t()
+        _check(getter(device, ctypes.byref(raw)), "dsc_get_physical_calibration")
         return _calibration(raw)
 
     def camera_intrinsics(self, camera, vflow_type=VflowType.NATIVE):

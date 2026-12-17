@@ -25,6 +25,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -51,6 +52,7 @@ struct dsc_device_s {
     std::unique_ptr<eeprom::Eeprom>     eeprom;
     std::unique_ptr<imu::Imu>           imu;
     std::unique_ptr<pipeline::Pipeline> pipeline;
+    std::optional<const StereoImuModel> physical_cal;
 
     // Structured stream encapsulation 结构化的流封装
     struct CameraStream {
@@ -99,6 +101,13 @@ struct dsc_device_s {
 };
 
 /* ---- Calibration helpers (3x3 row-major) 标定辅助函数（3x3 行主序） ---- */
+
+static void copy_calibration(dsc_calibration_t *out, const StereoImuModel &cal)
+{
+    static_assert(sizeof(dsc_calibration_t) == sizeof(StereoImuModel),
+                  "C calibration struct and internal StereoImuModel must be layout-compatible");
+    memcpy(out, &cal, sizeof(*out));
+}
 
 static void mat33_mul(const double *A, const double *B, double *C)   // C = A * B（矩阵相乘）
 {
@@ -607,6 +616,7 @@ dsc_err_t dsc_init(
         if(st != Status::Ok)return to_err(st);
     }
 
+    dev->physical_cal.emplace(raw);
     return DSC_OK;
 }
 
@@ -622,6 +632,7 @@ dsc_err_t dsc_deinit(
     dev->pipeline.reset();
     dev->imu.reset();
     dev->eeprom.reset();
+    dev->physical_cal.reset();
     for(auto &stream : dev->stream){
         stream.enabled = false;
         stream.frames.reset();
@@ -898,9 +909,21 @@ dsc_err_t dsc_get_calibration(
     if(st != Status::Ok && st != Status::ThreadClosed)return to_err(st);
     if(!dev->eeprom)return DSC_NOT_FOUND;
 
-    static_assert(sizeof(dsc_calibration_t) == sizeof(StereoImuModel),
-                  "C calibration struct and internal StereoImuModel must be layout-compatible");
-    memcpy(calibration, &dev->stream[vflow_type].cal, sizeof(*calibration));
+    copy_calibration(calibration, dev->stream[vflow_type].cal);
+    return DSC_OK;
+}
+
+dsc_err_t dsc_get_physical_calibration(
+    dsc_device_t *dev,
+    dsc_calibration_t *calibration)
+{
+    if(dev == nullptr || calibration == nullptr)return DSC_PARAM_ERROR;
+    std::lock_guard<std::mutex> lock(dev->mtx);
+    const Status st = dev->state.load();
+    if(st != Status::Ok && st != Status::ThreadClosed)return to_err(st);
+    if(!dev->physical_cal)return DSC_NOT_FOUND;
+
+    copy_calibration(calibration, *dev->physical_cal);
     return DSC_OK;
 }
 

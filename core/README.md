@@ -184,7 +184,7 @@ Prints the calibration model in the EEPROM and its contents.
 
 **calib-export &lt;dir&gt;**
 
-Exports the calibration as Kalibr `camchain.yaml` and `imu.yaml` into `<dir>/<stream>/` for every stream enabled in the shell. The native calibration is the EEPROM's real calibration; the rectify calibration reports virtual (parallel) extrinsics.
+Exports the calibration as Kalibr `camchain.yaml` and `imu.yaml` into `<dir>/<stream>/` for every stream enabled in the shell. These files describe each stream's output images, not the original physical calibration.
 
 **run**
 
@@ -262,7 +262,7 @@ if (err == DSC_OK) {
 dsc_destroy(dev);
 ```
 
-- `dsc_init()` probes the EEPROM and IMU along the configured buses, loads the calibration, and configures the camera and IMU; streaming stays off. An EEPROM calibration is required for initialization; IMU probing is optional.
+- `dsc_init()` requires calibration from the hardware EEPROM or the supplied EEPROM image. It configures the camera and any detected IMU without starting capture; IMU probing is optional.
 - `dsc_start()` starts capture. When an IMU was detected, it first waits for the IMU FSYNC handshake; without an IMU it starts immediately. A repeated call returns `DSC_PARAM_ERROR`.
 - `dsc_stop()` stops capture and waits for the background threads to exit. It is a no-op when not running, and `dsc_start()` may be called again afterwards.
 - `dsc_deinit()` releases all device resources and calls `dsc_stop()` first if needed. The handle remains valid and can be initialized again.
@@ -419,7 +419,10 @@ typedef struct dsc_calibration_s{
 }dsc_calibration_t;
 ```
 
-All matrices are row-major. Extrinsics are absolute sensor-to-reference transforms: `p_reference = R * p_sensor + T`. The EEPROM selects the initial reference frame. Rectification keeps that reference but replaces the camera poses with virtual parallel-stereo poses; use the calibration of the stream (`NATIVE` or `RECTIFY`) that matches the images you consume.
+All matrices are row-major. Extrinsics map sensor coordinates into the reference frame: `p_reference = R * p_sensor + T`. The EEPROM format determines the initial reference frame.
+
+- `dsc_get_physical_calibration()` copies the original stereo and IMU calibration loaded at initialization from the hardware EEPROM or the raw image in `eeprom_config.from_file`. It is independent of stream selection and unaffected by `dsc_convert_calibration()`.
+- For output images, use `dsc_get_calibration()` with the matching stream. `NATIVE` intrinsics reflect the output crop and size. `RECTIFY` reports a virtual parallel stereo pair in the same reference frame. Querying a disabled stream returns `DSC_PARAM_ERROR`.
 
 ```c
 dsc_err_t dsc_get_camera_intrinsics(
@@ -430,6 +433,8 @@ dsc_err_t dsc_get_imu_intrinsics(
 dsc_err_t dsc_get_calibration(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type,
     dsc_calibration_t *calibration);
+dsc_err_t dsc_get_physical_calibration(
+    dsc_device_t *dev, dsc_calibration_t *calibration);
 dsc_err_t dsc_get_relative_R(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type,
     dsc_reference_frame_t from_frame, dsc_reference_frame_t to_frame, double *R);

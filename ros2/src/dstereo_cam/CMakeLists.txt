@@ -58,4 +58,11 @@ ament_target_dependencies(dstereo_cam_node
 install(TARGETS dstereo_cam_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_static_tf test/test_static_tf.cpp)
+  target_include_directories(test_static_tf PRIVATE src ${DSC_INCLUDE_DIR})
+  add_test(NAME static_tf_tree COMMAND test_static_tf)
+endif()
+
 ament_package()
