@@ -30,6 +30,7 @@ namespace base {
  */
 class I2cDevice {
 public:
+    I2cDevice() = default;
     /**
      * Open /dev/i2c-<bus> and select the slave address.
      * 打开 /dev/i2c-<bus> 并选中从机地址。

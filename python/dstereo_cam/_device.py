@@ -23,6 +23,7 @@ from ._types import (
     ImuIntrinsics,
     ImuPacket,
     StereoLayout,
+    VflowType,
 )
 
 
@@ -157,9 +158,10 @@ class Device:
         # Only dsc_init reads the configuration, and it copies what it needs
         # (the tuning file path included), so this stays a local.
         c_config = to_c(config)
-        self._stitched = (
-            c_config.camera_config.stereo_layout != StereoLayout.NONE
-        )
+        self._layouts = {
+            VflowType.NATIVE: StereoLayout(c_config.camera_config.native_stereo_layout),
+            VflowType.RECTIFY: StereoLayout(c_config.camera_config.rectify_stereo_layout),
+        }
         self._lib = _abi.load()
         self._dev = self._lib.dsc_create()
         if not self._dev:
@@ -254,10 +256,9 @@ class Device:
         """Whether the camera has been released."""
         return self._dev is None
 
-    @property
-    def stitched(self):
-        """Whether :meth:`read_image` returns one stitched frame or two eyes."""
-        return self._stitched
+    def layout(self, vflow_type=VflowType.NATIVE):
+        """Stitch layout configured for one flow; ``StereoLayout.NONE`` means two eyes."""
+        return self._layouts[VflowType(vflow_type)]
 
     @property
     def imu_name(self):
@@ -281,12 +282,22 @@ class Device:
 
     # -- queue depth -------------------------------------------------------
 
-    def available_camera(self):
-        """How many synchronized frame pairs are queued right now.
+    def available_frames(self, vflow_type=VflowType.NATIVE):
+        """How many left/right frame pairs of one flow are queued right now.
 
-        ``0`` while capture is not running.
+        ``0`` while capture is not running, or for a disabled flow.
         """
-        return self._lib.dsc_available_camera(self._device())
+        return self._lib.dsc_available_frames(self._device(), VflowType(vflow_type))
+
+    def available_stereo_frames(self, vflow_type=VflowType.NATIVE):
+        """How many stitched frames of one flow are queued right now.
+
+        ``0`` while capture is not running, or when that flow has no stitch
+        layout.
+        """
+        return self._lib.dsc_available_stereo_frames(
+            self._device(), VflowType(vflow_type)
+        )
 
     def available_imu(self):
         """How many IMU packets are queued right now.
@@ -297,23 +308,24 @@ class Device:
 
     # -- reads -------------------------------------------------------------
 
-    def read_image(self):
-        """Pop one synchronized frame, or ``None`` when there is none.
+    def read_image(self, vflow_type=VflowType.NATIVE):
+        """Pop one frame of one flow, or ``None`` when there is none.
 
-        Returns ``{"stitched": Image}`` when a stereo layout is configured and
+        Returns ``{"stitched": Image}`` when that flow has a stitch layout and
         ``{"left": Image, "right": Image}`` otherwise.  Each :class:`Image`
         owns its buffer and frees it when dropped.
 
         Any non-OK code becomes ``None``, so a hardware fault looks the same as
         an empty queue here; this is the loop-friendly contract, and
-        :meth:`available_camera` tells the two apart by reporting ``0`` while
-        the stream is not running.
+        :meth:`available_frames` / :meth:`available_stereo_frames` tell the two
+        apart by reporting ``0`` while the stream is not running.
         """
         device = self._device()
-        if self._stitched:
+        vflow_type = VflowType(vflow_type)
+        if self._layouts[vflow_type] != StereoLayout.NONE:
             raw = _abi.dsc_image_nv12_t()
-            code = self._lib.dsc_get_stereo_nv12_frame(
-                device, ctypes.byref(raw)
+            code = self._lib.dsc_get_stereo_frame_nv12(
+                device, vflow_type, ctypes.byref(raw)
             )
             if code != ErrorCode.OK:
                 return None
@@ -321,8 +333,8 @@ class Device:
 
         left = _abi.dsc_image_nv12_t()
         right = _abi.dsc_image_nv12_t()
-        code = self._lib.dsc_get_nv12_frame(
-            device, ctypes.byref(left), ctypes.byref(right)
+        code = self._lib.dsc_get_frame_nv12(
+            device, vflow_type, ctypes.byref(left), ctypes.byref(right)
         )
         if code != ErrorCode.OK:
             return None
@@ -345,21 +357,27 @@ class Device:
 
     # -- calibration -------------------------------------------------------
 
-    def calibration(self):
-        """The full stereo and IMU calibration loaded from the EEPROM."""
+    def calibration(self, vflow_type=VflowType.NATIVE):
+        """The full stereo and IMU calibration of one flow.
+
+        The rectified flow reports virtual (parallel stereo) intrinsics and
+        extrinsics, so the two flows differ.
+        """
         raw = _abi.dsc_calibration_t()
         _check(
-            self._lib.dsc_get_calibration(self._device(), ctypes.byref(raw)),
+            self._lib.dsc_get_calibration(
+                self._device(), VflowType(vflow_type), ctypes.byref(raw)
+            ),
             "dsc_get_calibration",
         )
         return _calibration(raw)
 
-    def camera_intrinsics(self, camera):
-        """Intrinsics of one eye; ``camera`` is a :class:`CameraIndex`."""
+    def camera_intrinsics(self, camera, vflow_type=VflowType.NATIVE):
+        """Intrinsics of one eye of one flow; ``camera`` is a :class:`CameraIndex`."""
         raw = _abi.dsc_camera_intrinsics_t()
         _check(
             self._lib.dsc_get_camera_intrinsics(
-                self._device(), camera, ctypes.byref(raw)
+                self._device(), VflowType(vflow_type), camera, ctypes.byref(raw)
             ),
             "dsc_get_camera_intrinsics",
         )
@@ -374,29 +392,29 @@ class Device:
         )
         return _imu_intrinsics(raw)
 
-    def relative_R(self, from_frame, to_frame):
+    def relative_R(self, from_frame, to_frame, vflow_type=VflowType.NATIVE):
         """Rotation taking a point from ``from_frame`` into ``to_frame``, (3, 3)."""
         values = (ctypes.c_double * 9)()
         _check(
             self._lib.dsc_get_relative_R(
-                self._device(), from_frame, to_frame, values
+                self._device(), VflowType(vflow_type), from_frame, to_frame, values
             ),
             "dsc_get_relative_R",
         )
         return np.ctypeslib.as_array(values).copy().reshape(3, 3)
 
-    def relative_T(self, from_frame, to_frame):
+    def relative_T(self, from_frame, to_frame, vflow_type=VflowType.NATIVE):
         """Translation taking ``from_frame`` into ``to_frame``, (3,)."""
         values = (ctypes.c_double * 3)()
         _check(
             self._lib.dsc_get_relative_T(
-                self._device(), from_frame, to_frame, values
+                self._device(), VflowType(vflow_type), from_frame, to_frame, values
             ),
             "dsc_get_relative_T",
         )
         return np.ctypeslib.as_array(values).copy()
 
-    def convert_calibration(self, ref_frame, R, T):
+    def convert_calibration(self, ref_frame, R, T, vflow_type=VflowType.NATIVE):
         """Move the reference frame while keeping every device pose fixed.
 
         ``R`` is the reference rotation in row-major order (9 values, so a 3x3
@@ -420,6 +438,7 @@ class Device:
         _check(
             self._lib.dsc_convert_calibration(
                 self._device(),
+                VflowType(vflow_type),
                 ref_frame,
                 (ctypes.c_double * 9)(*rotation),
                 (ctypes.c_double * 3)(*translation),
