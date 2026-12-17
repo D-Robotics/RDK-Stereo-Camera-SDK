@@ -36,7 +36,7 @@
   2. `ldconfig`（通过 `ctypes.util.find_library`）
   3. 默认搜索路径上的 `libdstereocam.so`
 
-  首次加载时会比较包版本与原生库版本。库比包旧时会告警，库比包新时则拒绝加载。`library_version()` 与 `library_platform()` 返回实际加载到的版本与平台。
+  首次加载库时会比较包内记录的版本与库自报的版本：库更旧则拒绝加载，更新则只告警。`library_version()` 与 `library_platform()` 返回实际加载到的版本与平台。
 
 ## 安装
 
@@ -132,13 +132,10 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 | `available_frames(vflow_type)`、`available_stereo_frames(vflow_type)`、`available_imu()` | 队列深度；未开流时为 `0` |
 | `read_image(vflow_type)` | 返回 `{"stitched": Image}` 或 `{"left": Image, "right": Image}`，无数据时为 `None` |
 | `read_imu()` | 返回一个 `ImuPacket`，无数据时为 `None` |
-| `calibration(vflow_type)` | 已启用流的输出标定；native 内参对应裁剪、缩放后的图像，rectify 使用虚拟相机位姿 |
-| `physical_calibration()` | EEPROM 或 `from_file` 镜像中的原始双目与 IMU 标定，不受流设置或 `convert_calibration()` 影响 |
+| `calibration(vflow_type)` | 某一路流的完整双目与 IMU 标定 |
 | `camera_intrinsics(camera, vflow_type)`、`imu_intrinsics()` | 某一路流的单目内参，或 IMU 内参 |
 | `relative_R(from, to, vflow_type)`、`relative_T(from, to, vflow_type)` | 两个参考坐标系之间的旋转 `(3, 3)` 与平移 `(3,)` |
 | `convert_calibration(ref_frame, R, T, vflow_type)` | 切换参考坐标系，保持各设备位姿不变 |
-
-如果旧版原生库没有 `dsc_get_physical_calibration`，调用 `physical_calibration()` 会抛出 `DSCError`，错误码为 `ErrorCode.UNSUPPORTED`；其余接口不受此影响。
 
 `relative_R`/`relative_T`/`convert_calibration` 接受 `ReferenceFrame`；`R` 必须 9 个值、`T` 必须 3 个值，长度不对会在调用 C 之前抛 `ValueError`。可选的 `vflow_type` 默认都是 `VflowType.NATIVE`。
 

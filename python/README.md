@@ -36,7 +36,7 @@
   2. `ldconfig` (via `ctypes.util.find_library`),
   3. `libdstereocam.so` on the default search path.
 
-  The version recorded in the package and the one the library reports are compared on first use. An older library triggers a warning; a library newer than the package is refused. `library_version()` and `library_platform()` report what was actually loaded.
+  The version recorded in the package and the one the library reports are compared the first time the library is loaded: an older library refuses to load, a newer one only warns. `library_version()` and `library_platform()` report what was actually loaded.
 
 ## Install
 
@@ -132,13 +132,10 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `available_frames(vflow_type)`, `available_stereo_frames(vflow_type)`, `available_imu()` | Queue depths; `0` while capture is not running |
 | `read_image(vflow_type)` | `{"stitched": Image}` or `{"left": Image, "right": Image}`, else `None` |
 | `read_imu()` | One `ImuPacket`, else `None` |
-| `calibration(vflow_type)` | Calibration for an enabled output flow; native intrinsics include crop and resize, rectify uses virtual camera poses |
-| `physical_calibration()` | Original stereo and IMU calibration from the EEPROM or `from_file`, independent of stream settings and `convert_calibration()` |
+| `calibration(vflow_type)` | Full stereo and IMU calibration of one flow |
 | `camera_intrinsics(camera, vflow_type)`, `imu_intrinsics()` | One eye's intrinsics of one flow, or the IMU's |
 | `relative_R(from, to, vflow_type)`, `relative_T(from, to, vflow_type)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
 | `convert_calibration(ref_frame, R, T, vflow_type)` | Move the reference frame, keeping every device pose fixed |
-
-If an older native library lacks `dsc_get_physical_calibration`, calling `physical_calibration()` raises `DSCError` with `ErrorCode.UNSUPPORTED`. The missing symbol does not affect other methods.
 
 `relative_R`/`relative_T`/`convert_calibration` take a `ReferenceFrame`; `R` must hold 9 values and `T` three, and a wrong length raises `ValueError` before the C call. `vflow_type` defaults to `VflowType.NATIVE` everywhere it is optional.
 

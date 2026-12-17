@@ -101,13 +101,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
 | `/imu` | `sensor_msgs/Imu` | 角速度与线加速度；无 IMU 的设备不发布 |
-| `/tf_static` | `tf2_msgs/TFMessage` | 以物理左目（`camera_link`）为根的静态变换 |
-
-节点从硬件 EEPROM 或 `eeprom_file` 指定的原始镜像读取物理标定。以下箭头从父坐标系指向子坐标系，变换表示子坐标系在父坐标系中的位姿。
-
-- `camera_link` → `camera_left_link`（恒等变换）→ `camera_right_link`：仅启用 Native 时发布，右目需有效的双目物理外参。只开 Rectify 时不发布这两个 Native 坐标系，根仍代表物理左目。
-- `camera_link` → `camera_rectify_left` → `camera_rectify_right`：启用 Rectify 且有矫正标定时发布，即使关闭 Native 也一样。
-- `camera_link` → `imu_link`：仅在检测到 IMU 且其物理外参有效时发布。
+| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_left_link`；有标定时还有 `camera_left_link` → `camera_right_link` 和 `camera_left_link` → `camera_rectify_left` → `camera_rectify_right`；有 IMU 时还有 `camera_link` → `imu_link` |
 
 ## 参数
 
@@ -134,7 +128,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 
 - **硬件矫正**：rectify 流由 SDK 在 GDC 硬件上完成去畸变与立体矫正，节点自身不做图像处理。
 - **双流输出**：native 与 rectify 流可独立启用和设置尺寸，各自拥有独立的 stitch 布局（左右目分开，或 4 种拼接布局）。
-- **CameraInfo**：每路有标定的输出流都使用对应的单目内参和图像尺寸，`R` 为单位矩阵。左目 `P[3] = 0`；右目 `P[3] = fx * Tx + cx * Tz`，其中 `T` 是该流从左目到右目的坐标变换中的平移。
+- **输出标定**：存在 EEPROM 且该流已标定时，节点发布两目的 `CameraInfo`（右目的 `P[3]` 携带基线）与静态变换。
 - **可选 IMU**：设备带 IMU 时发布角速度与线加速度；按 `sensor_msgs/Imu` 惯例把 `orientation` 标为不可用。
 - **标准接口**：图像、相机信息、惯导数据与静态变换都使用标准消息，不引入自定义消息。
 - **QoS**：RELIABLE，历史深度为 10 帧图像与 400 个 IMU 采样。历史深度即重传窗口，约为十个图像周期与 1 秒的 IMU 采样。

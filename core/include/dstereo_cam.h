@@ -593,30 +593,6 @@ dsc_err_t dsc_get_calibration(
     dsc_calibration_t *calibration);
 
 /**
- * @brief Copy the physical camera and IMU calibration loaded by dsc_init().
- * @brief 获取 dsc_init() 加载的物理相机和 IMU 标定副本。
- *
- * Returns the original intrinsics and sensor poses in the EEPROM driver's reference frame,
- * without rereading the hardware EEPROM or its configured .bin image. Stream selection,
- * resizing, rectification and dsc_convert_calibration() do not affect this snapshot.
- * 返回原始内参和 EEPROM 驱动参考系下的传感器位姿，不重新读取硬件 EEPROM 或配置的 .bin 镜像。
- * 流选择、图像缩放、立体校正和 dsc_convert_calibration() 均不影响此副本。
- *
- * Available after successful dsc_init(), including after dsc_stop(); dsc_deinit() discards it.
- * dsc_init() 成功后即可查询，dsc_stop() 后仍可查询；dsc_deinit() 会清除此标定。
- *
- * @param[in]  dev         Initialized device handle. 已初始化的设备句柄。
- * @param[out] calibration Caller-owned output, written only on success. 调用方提供的输出，仅在成功时写入。
- * @retval DSC_OK The calibration was copied. 已复制标定。
- * @retval DSC_PARAM_ERROR Either argument is NULL. 任一参数为 NULL。
- * @retval DSC_NOT_FOUND No calibration from a successful initialization. 没有成功初始化时保存的标定。
- * @return A latched capture error is returned as in dsc_get_calibration(). 若采集已发生故障，与 dsc_get_calibration() 一样返回对应错误码。
- */
-dsc_err_t dsc_get_physical_calibration(
-    dsc_device_t *dev,
-    dsc_calibration_t *calibration);
-
-/**
  * @brief Change the calibration reference coordinate system.
  * @brief 更改标定参考坐标系。
  *

@@ -340,12 +340,6 @@ def bind(lib):
     ]
     lib.dsc_get_calibration.restype = C.c_int
 
-    # Older libraries can still serve the per-flow APIs without this getter.
-    physical = getattr(lib, "dsc_get_physical_calibration", None)
-    if physical is not None:
-        physical.argtypes = [dsc_device_p, C.POINTER(dsc_calibration_t)]
-        physical.restype = C.c_int
-
     lib.dsc_convert_calibration.argtypes = [
         dsc_device_p,
         C.c_int,  # dsc_vflow_type_t
