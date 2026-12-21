@@ -108,17 +108,6 @@ Status fetch_image(hbn_vnode_handle_t node, uint32_t chn,
     return Status::Ok;
 }
 
-// Approximate mid-exposure from the trigger edge and frame start; fall back to the trigger.
-// 用触发沿与帧起点估算曝光中点；无法估算时退回触发时间。
-uint64_t frame_ts_ns(const hbn_frame_info_t &info)
-{
-    const int64_t trigger_ns = trigger_ts_ns(info);
-    const int64_t frame_start_ns = static_cast<int64_t>(info.tv.tv_sec) * 1000000000LL +
-                                   static_cast<int64_t>(info.tv.tv_usec) * 1000LL;
-    if(trigger_ns <= 0 || frame_start_ns <= trigger_ns)return static_cast<uint64_t>(trigger_ns > 0 ? trigger_ns : 0);
-    return static_cast<uint64_t>(trigger_ns + (frame_start_ns - trigger_ns) / 2);
-}
-
 }
 
 struct Pipeline::Impl {
@@ -143,6 +132,7 @@ struct Pipeline::Impl {
     uint32_t input_w = 0, input_h = 0, output_w = 0, output_h = 0;
     uint32_t mid_w = 0, mid_h = 0, vse_chn = 0;
     int install_angle = 0;
+    bool dual_stream = false;   // Rect: also read the native ISP frames (read point A)
 };
 
 Pipeline::Pipeline(
