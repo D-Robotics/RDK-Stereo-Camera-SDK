@@ -6,7 +6,7 @@
 
 ## Overview
 
-`dstereo_cam` publishes the RDK stereo camera and its IMU as **standard ROS 2 messages**. The node calls the SDK C API directly (linking `libdstereocam.so`) and performs no image processing, stereo matching or filtering of its own; in `rect` mode the undistortion and rectification are done by the SDK on the GDC hardware.
+`dstereo_cam` publishes the RDK stereo camera and its IMU as **standard ROS 2 messages**. The node calls the SDK C API directly (linking `libdstereocam.so`) and performs no image processing, stereo matching or filtering of its own; the SDK uses the GDC hardware to undistort and rectify the `rectify` stream.
 
 | Item | Description |
 | --- | --- |
@@ -50,8 +50,8 @@ All listed camera models are supported on all three platforms.
 # Check whether it is already installed
 dpkg -s dstereo-cam
 
-# If not, install the deb built from core/ (`make deb` in the SDK checkout)
-sudo dpkg -i dstereo-cam_<version>+<platform>_<arch>.deb
+# If not installed, run from the repository root after building core (S100 example)
+sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-architecture).deb"
 ```
 
 **2. Build the ROS 2 package**
@@ -89,11 +89,11 @@ Each enabled stream (`native`, `rectify`) publishes under `/camera/<stream>`:
 
 | Topic | Type | Notes |
 | --- | --- | --- |
-| `/camera/<stream>/left` | `sensor_msgs/Image` | Left eye, `nv12` |
-| `/camera/<stream>/right` | `sensor_msgs/Image` | Right eye, `nv12` |
-| `/camera/<stream>/combined` | `sensor_msgs/Image` | Only when that stream's stitch layout is not `none` |
-| `/camera/<stream>/left/camera_info` | `sensor_msgs/CameraInfo` | Left eye intrinsics, sized for one eye; only when the stream has calibration |
-| `/camera/<stream>/right/camera_info` | `sensor_msgs/CameraInfo` | Right eye intrinsics; `P[3]` carries the baseline; only when the stream has calibration |
+| `/camera/<stream>/left` | `sensor_msgs/msg/Image` | Left eye, `nv12` |
+| `/camera/<stream>/right` | `sensor_msgs/msg/Image` | Right eye, `nv12` |
+| `/camera/<stream>/combined` | `sensor_msgs/msg/Image` | Only when that stream's stitch layout is not `none` |
+| `/camera/<stream>/left/camera_info` | `sensor_msgs/msg/CameraInfo` | Left eye intrinsics, sized for one eye; only when the stream has calibration |
+| `/camera/<stream>/right/camera_info` | `sensor_msgs/msg/CameraInfo` | Right eye intrinsics; `p[3] = fx * Tx + cx * Tz` in the projection matrix, where `T` is the left-to-right translation; only when the stream has calibration |
 
 For example, with both streams enabled and a stitch layout set, the names are `/camera/native/left`, `/camera/native/right`, `/camera/native/combined`, `/camera/rectify/left`, `/camera/rectify/right`, `/camera/rectify/combined`, and the two `camera_info` topics per stream. There is no `camera_info` topic for a combined image.
 
@@ -101,8 +101,8 @@ The node also publishes:
 
 | Topic | Type | Notes |
 | --- | --- | --- |
-| `/imu` | `sensor_msgs/Imu` | Angular velocity and linear acceleration; not published on devices without an IMU |
-| `/tf_static` | `tf2_msgs/TFMessage` | Native: `camera_link` → `camera_left_link` → `camera_right_link`; Rectify: `camera_link` → `camera_rectify_left` → `camera_rectify_right`; each branch is published only when its stream is enabled and calibrated; `camera_link` → `imu_link` when an IMU is present |
+| `/imu` | `sensor_msgs/msg/Imu` | Angular velocity and linear acceleration; not published on devices without an IMU |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | Native: `camera_link` → `camera_left_link` → `camera_right_link`; Rectify: `camera_link` → `camera_rectify_left` → `camera_rectify_right`; only enabled streams publish branches. Rectify requires both native and rectified calibration; `camera_link` → `imu_link` requires a detected IMU and native calibration |
 
 ## Parameters
 
@@ -123,16 +123,16 @@ The base launch accepts the following arguments; each maps one-to-one to a node 
 | `rectify_height` | empty (1280 portrait / 1088 landscape) | Rectify output height per eye |
 | `rectify_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
 
-When the node is run directly, its own defaults are the same except for the stitch layouts (`none`) and the empty sizes (1088×1280). Width and height must be even positive integers; the SDK validates the model-specific limits and fails initialization otherwise.
+When run directly, the node defaults to `device:=GS130WI`, with `none` for both stitch layouts and 1088×1280 per eye for both streams. Width and height must be even positive integers; the SDK validates the model-specific limits and fails initialization otherwise.
 
 ## Features
 
 - **Hardware rectification**: the rectify stream is undistorted and rectified by the SDK on the GDC hardware; the node itself does no image processing.
 - **Dual streams**: native and rectify streams can be enabled and sized independently, each with its own stitch layout (separate eyes or 4 stitched layouts).
-- **Calibration output**: when an EEPROM is present and the stream is calibrated, the node publishes both eyes' `CameraInfo` (the right eye carries the baseline in `P[3]`) and static transforms.
-- **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/Imu` convention.
+- **Calibration output**: after loading calibration from the EEPROM or a `.bin` image, the node publishes both eyes' `CameraInfo` and static transforms.
+- **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/msg/Imu` convention.
 - **Standard interfaces**: images, camera information, inertial data and static transforms are published as standard messages; no custom message types are used.
-- **QoS**: RELIABLE with a history of 10 images and 400 IMU samples. The history is also the retransmit window, about ten image periods and one second of IMU samples.
+- **QoS**: images and `CameraInfo` use RELIABLE with a history depth of 10. The IMU uses RELIABLE with a depth of 400 samples (about 2 seconds at the default 200 Hz).
 
 Not implemented: zero-copy (`hbm_img_msgs` over shared memory), custom messages, IMU filtering, dynamic parameters, and multi-device synchronisation.
 
@@ -146,7 +146,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P native_width:=544 nati
 ros2 launch dstereo_cam dstereo_cam.launch.py --show-args      # list every argument and default
 ```
 
-The launch file declares the target type of every argument (integer or boolean), so a value typed on the command line is converted to the type the node expects before it is passed down.
+The launch file converts each command-line argument to the type the node expects (string, integer or boolean).
 
 ### 2. `dstereo_cam_websocket.launch.py` — web preview
 
@@ -172,10 +172,10 @@ The only launch arguments of its own are `device` and `view`; the camera argumen
 ### 3. `dstereo_cam_stereonet.launch.py` — stereo depth
 
 ```bash
-ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py
+ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py device:=A1P
 ```
 
-This includes the base launch (with `stitch` pinned to `top_bottom`, because `hobot_stereonet` requires the left eye in the top half) and starts the `hobot_stereonet` depth model and its visualisation node. The coloured depth view is likewise watched in the browser:
+This includes the base launch (with `native_enable:=false` and `rectify_stitch:=top_bottom`, because `hobot_stereonet` requires the left eye in the top half) and starts the `hobot_stereonet` depth model and its visualisation node. The coloured depth view is likewise watched in the browser:
 
 ```text
 http://<board-ip>:8000

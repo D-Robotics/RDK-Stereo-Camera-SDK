@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> A `ctypes` binding that exposes the RDK stereo camera, its IMU and its calibration as ordinary numpy arrays.
+> A `ctypes` binding that returns images as NumPy arrays, IMU samples as `ImuPacket` objects and calibration data as `Calibration` objects.
 
 ## Overview
 
@@ -36,7 +36,7 @@
   2. `ldconfig` (via `ctypes.util.find_library`),
   3. `libdstereocam.so` on the default search path.
 
-  The version recorded in the package and the one the library reports are compared the first time the library is loaded: an older library refuses to load, a newer one only warns. `library_version()` and `library_platform()` report what was actually loaded.
+  On first load, if the installed Python package version is available, the binding warns when the native library is older than the package and refuses to load it when it is newer. `library_version()` and `library_platform()` report what was actually loaded.
 
 ## Install
 
@@ -46,21 +46,21 @@
 # Check whether it is already installed
 dpkg -s dstereo-cam
 
-# If not, install the deb built from core/ (`make deb` in the SDK checkout)
-sudo dpkg -i dstereo-cam_<version>+<platform>_<arch>.deb
+# If not installed, run from the repository root after building core (S100 example)
+sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-architecture).deb"
 ```
 
 **2. Build and install the binding**
 
 ```bash
 # Build on the board (needs setuptools and wheel installed)
-cd python && ./build-wheel.sh
+cd python && bash build-wheel.sh
 
 # Install the wheel just built
 python3 -m pip install dist/dstereo_cam-*.whl
 ```
 
-The script builds with `pip wheel --no-deps --no-build-isolation`, so it uses the `setuptools` and `wheel` already on the board and fetches nothing from the network. The version comes from the repository-level `VERSION` file, so build from the checkout. `./build-wheel.sh clean` removes `build/`, `dist/` and `*.egg-info`.
+The script builds with `pip wheel --no-deps --no-build-isolation`, using the `setuptools` and `wheel` already on the board. The version comes from the repository-level `VERSION` file, so build from the checkout. The script removes `build/`, `dist/` and `dstereo_cam.egg-info/` before each build or when you run `bash build-wheel.sh clean`.
 
 ## Quick start
 
@@ -76,9 +76,12 @@ config["camera_config"].update(
 with dstereo_cam.Device(config) as device:
     device.start()
 
+    calibration = device.calibration(dstereo_cam.VflowType.NATIVE)
     while device.available_frames(dstereo_cam.VflowType.NATIVE) == 0:
         pass
     images = device.read_image(dstereo_cam.VflowType.NATIVE)
+    if images is None:
+        raise RuntimeError("Failed to read the native frame pair")
     print(images["left"].shape, images["left"].timestamp_ns)
 
     packet = device.read_imu()
@@ -95,10 +98,9 @@ config["camera_config"]["native_stereo_layout"] = dstereo_cam.StereoLayout.TOP_B
 
 Each flow has its own size and stitch layout: `native_*` and `rectify_*`. `read_image(VflowType.RECTIFY)` returns the rectified frames, and `calibration(VflowType.RECTIFY)` the matching virtual intrinsics and extrinsics.
 
-Reading calibration and converting a frame with OpenCV:
+Use the calibration and left image from the unstitched example above:
 
 ```python
-calibration = device.calibration()
 print(calibration.camera_left.K, calibration.install_angle)
 
 import cv2
@@ -109,7 +111,7 @@ The model name is not a platform argument: `preset()` reads the platform from th
 
 ## API
 
-`read_image()` and `read_imu()` return `None` only when there is nothing to hand back, so a capture loop just has to test for that. Everything else raises `DSCError`.
+`read_image()` and `read_imu()` return `None` for any C read result other than `DSC_OK`. `None` alone cannot distinguish an empty queue from a hardware fault. SDK errors during initialization, startup or calibration queries raise `DSCError`.
 
 ### Module
 
@@ -134,8 +136,8 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `read_imu()` | One `ImuPacket`, else `None` |
 | `calibration(vflow_type)` | Full stereo and IMU calibration of one flow |
 | `camera_intrinsics(camera, vflow_type)`, `imu_intrinsics()` | One eye's intrinsics of one flow, or the IMU's |
-| `relative_R(from, to, vflow_type)`, `relative_T(from, to, vflow_type)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
-| `convert_calibration(ref_frame, R, T, vflow_type)` | Move the reference frame, keeping every device pose fixed |
+| `relative_R(from_frame, to_frame, vflow_type)`, `relative_T(from_frame, to_frame, vflow_type)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
+| `convert_calibration(ref_frame, R, T, vflow_type)` | Change the reference frame for one flow, preserving relative poses |
 
 `relative_R`/`relative_T`/`convert_calibration` take a `ReferenceFrame`; `R` must hold 9 values and `T` three, and a wrong length raises `ValueError` before the C call. `vflow_type` defaults to `VflowType.NATIVE` everywhere it is optional.
 
@@ -172,8 +174,8 @@ The configuration is a plain nested dict with five sections, mirroring `dsc_conf
 - **numpy-native frames**: a frame is an `np.ndarray` shaped `(height * 3 // 2, width)`, and `y_plane()` / `uv_plane()` are zero-copy views, so no pixel data is copied on the way out of the SDK.
 - **Explicit buffer ownership**: the SDK allocates the frame with `malloc` and hands ownership over; the `Image` frees it once the last reference is gone, so a frame stays valid as long as any view or slice of it is alive.
 - **Timestamp that survives slicing**: `timestamp_ns` is carried by `Image` and its views. An operation returning a plain `numpy.ndarray` (`cv2.cvtColor`, for instance) drops it, so read the timestamp first.
-- **Loop-friendly reads**: `read_image()` and `read_imu()` return `None` instead of raising when nothing is available; a real failure raises `DSCError` from the other calls, carrying the SDK's own code, reason and function name.
-- **Enums read from the loaded library**: every enum value is taken from `libdstereocam` at import, so the Python names cannot drift from `dstereo_cam.h`.
+- **Non-blocking reads**: if no data is available, `read_image()` and `read_imu()` return `None` without waiting for the next frame or sample.
+- **Enum values**: `_abi.py` mirrors the values in `dstereo_cam.h`. Importing the enums does not load the native library.
 - **Safe lifetime**: `Device` is a context manager and also warns with a `ResourceWarning` if it is left unclosed; a failure while closing never masks the exception already propagating.
 - **Typed**: the package ships `py.typed` and `__init__.pyi`, so editors and type checkers see the full API.
 
@@ -187,7 +189,7 @@ Not implemented: image processing, stereo matching, IMU filtering, recording, or
 cd python
 python3 -m pip install '.[test]'                     # the test needs OpenCV
 python3 test/test_dstereo_cam.py GS130WI 30 200
-python3 test/test_dstereo_cam.py GS130WI 30 200 --native 544x448 --rectify 544x448 --stitch top_bottom
+python3 test/test_dstereo_cam.py GS130WI 30 200 --native 544x448 --rectify 544x448 --stitch top_bottom --output-dir dsc_images_stitched
 ```
 
-The positional arguments are `device`, `fps` and `odr`. `--native`, `--rectify` and `--stitch` change the preset defaults; both flows are exercised. It runs straight from the checkout whether or not the package was installed, and skips the sections whose hardware this unit does not carry instead of failing the run. Frames go to `dsc_images/` by default; use `--output-dir` to choose another directory, and `--overwrite` to write into a non-empty one.
+The positional arguments are `device`, `fps` and `odr`. `--native`, `--rectify` and `--stitch` change the preset defaults; both flows are exercised. The test can run from the checkout without installing the Python package, but requires the native library and a stereo camera. It skips IMU capture if no IMU is detected. Frames go to `dsc_images/` by default; use `--output-dir` to choose another directory. `--overwrite` first deletes existing `*.png` files in the target directory.
