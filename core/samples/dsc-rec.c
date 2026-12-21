@@ -9,7 +9,7 @@
  *
  *   Positional arguments, all required, no flags:
  *
- *   <device>         device model: GS130W | GS130WI | A1 | A1P | YG_U211A
+ *   <device>         device model: GS130W | GS130WI | A1 | A1P
  *   <native_en>      enable the native stream: 0 | 1
  *   <native_width>   native output width in pixels, ignored when disabled
  *   <native_height>  native output height in pixels, ignored when disabled

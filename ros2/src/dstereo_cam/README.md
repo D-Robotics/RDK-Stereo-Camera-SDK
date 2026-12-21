@@ -26,9 +26,8 @@ The main camera models are listed below.
 | GS130WI | Yes | Supported | Supported | Supported |
 | A1 | No | Supported | Supported | Supported |
 | A1P | Yes, ICM-42607-C | Supported | Supported | Supported |
-| YG_U211A | No | Preset | Preset | Preset |
 
-The YG_U211A preset has not been verified on hardware with this SDK version.
+All listed camera models are supported on all three platforms.
 
 ## Dependencies
 
@@ -107,11 +106,11 @@ The node also publishes:
 
 ## Parameters
 
-The base launch accepts the following arguments; each maps one-to-one to a node parameter of the same name. An empty size follows the camera model (GS130W and YG_U211A are landscape; the other models are portrait).
+The base launch accepts the following arguments; each maps one-to-one to a node parameter of the same name. An empty size follows the camera model (GS130W is landscape; the other models are portrait).
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `device` | (required by launch) | Camera model: `GS130W`, `GS130WI`, `A1`, `A1P` or `YG_U211A` |
+| `device` | (required by launch) | Camera model: `GS130W`, `GS130WI`, `A1` or `A1P` |
 | `eeprom_file` | empty | Raw `.bin` EEPROM image to use instead of the hardware EEPROM |
 | `fps` | `30` | Camera frame rate |
 | `odr` | `200` | IMU sample rate, in Hz |

@@ -219,7 +219,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "device",
             default_value="",
-            description="Camera model, required (GS130W, GS130WI, A1, A1P or YG_U211A)",
+            description="Camera model, required (GS130W, GS130WI, A1 or A1P)",
         ),
         DeclareLaunchArgument(
             "stereonet_model",

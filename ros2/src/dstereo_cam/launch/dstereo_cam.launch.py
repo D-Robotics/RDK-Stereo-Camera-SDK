@@ -22,13 +22,13 @@ from launch_ros.actions import Node
 
 # Tuple fields: name, default string, target parameter type, and user-facing
 # description. An empty default for an output size means "pick it from the device
-# model": GS130W and YG_U211A are mounted landscape, the other models portrait.
+# model": GS130W is mounted landscape, every other model portrait.
 
 PORTRAIT_SIZE = (1088, 1280)
 LANDSCAPE_SIZE = (1280, 1088)
 SIZE_ARGUMENTS = ("native_width", "native_height", "rectify_width", "rectify_height")
 ARGUMENTS = (
-    ("device", "", str, "Camera model, required (GS130W, GS130WI, A1, A1P or YG_U211A)"),
+    ("device", "", str, "Camera model, required (GS130W, GS130WI, A1 or A1P)"),
     (
         "eeprom_file",
         "",
@@ -66,7 +66,7 @@ def _node(context):
         raise RuntimeError(
             "device is required, for example:\n"
             "  ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1")
-    width, height = LANDSCAPE_SIZE if device in ("GS130W", "YG_U211A") else PORTRAIT_SIZE
+    width, height = LANDSCAPE_SIZE if device == "GS130W" else PORTRAIT_SIZE
 
     parameters = {}
     for name, _, value_type, _ in ARGUMENTS:

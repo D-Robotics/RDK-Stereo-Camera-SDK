@@ -490,7 +490,7 @@ typedef struct dsc_calibration_s{
 typedef enum dsc_reference_frame_e{
     DSC_REF_CAMERA_RIGHT, /**< Right camera frame. 右相机坐标系。 */
     DSC_REF_CAMERA_LEFT,  /**< Left camera frame. 左相机坐标系。 */
-    DSC_REF_IMU,          /**< IMU frame; requires IMU calibration. IMU 坐标系，仅在有 IMU 标定时可用。 */
+    DSC_REF_IMU,          /**< IMU frame. IMU 坐标系。 */
 }dsc_reference_frame_t;
 
 /**
@@ -521,7 +521,7 @@ dsc_err_t dsc_get_camera_intrinsics(
  *
  * @param[in]  dev        Initialized device handle. 已初始化的设备句柄。
  * @param[out] intrinsics Destination for the IMU intrinsics. IMU 内参的目标存放位置。
- * @retval DSC_NOT_FOUND The EEPROM has no IMU calibration. EEPROM 中没有 IMU 标定。
+ * @retval Error Codes 错误码
  */
 dsc_err_t dsc_get_imu_intrinsics(
     dsc_device_t *dev,

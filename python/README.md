@@ -26,9 +26,6 @@
 | GS130WI | Yes, ICM-42688-P | Supported | Supported | Supported |
 | A1 | No | Supported | Supported | Supported |
 | A1P | Yes, ICM-42607-C | Supported | Supported | Supported |
-| YG_U211A | No | Preset | Preset | Preset |
-
-`preset("YG_U211A")` defaults to 1280×1088 per eye for both streams. This preset has not been verified on hardware with this SDK version.
 
 ## Requirements
 
@@ -136,7 +133,7 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `read_image(vflow_type)` | `{"stitched": Image}` or `{"left": Image, "right": Image}`, else `None` |
 | `read_imu()` | One `ImuPacket`, else `None` |
 | `calibration(vflow_type)` | Full stereo and IMU calibration of one flow |
-| `camera_intrinsics(camera, vflow_type)`, `imu_intrinsics()` | One eye's intrinsics of one flow, or the IMU's. Without IMU calibration, `imu_intrinsics()` raises `DSCError` with `ErrorCode.NOT_FOUND`. |
+| `camera_intrinsics(camera, vflow_type)`, `imu_intrinsics()` | One eye's intrinsics of one flow, or the IMU's |
 | `relative_R(from, to, vflow_type)`, `relative_T(from, to, vflow_type)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
 | `convert_calibration(ref_frame, R, T, vflow_type)` | Move the reference frame, keeping every device pose fixed |
 
