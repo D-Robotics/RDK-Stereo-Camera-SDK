@@ -17,7 +17,7 @@
 #define DSC_ISP_BUF_NUM 3
 
 int isp_open(hbn_vnode_handle_t *isp, uint32_t width, uint32_t height,
-             uint32_t hw_id, uint32_t slot_id, uint32_t fps)
+             uint32_t hw_id, uint32_t slot_id, uint32_t fps, int ynr_enable)
 {
     isp_cfg_t cfg = { 0 };
 
@@ -58,8 +58,22 @@ int isp_open(hbn_vnode_handle_t *isp, uint32_t width, uint32_t height,
                                                * ISP_OUTPUT_RAW_LEVEL_SENSOR_DATA（传感器数据）。 */
     cfg.ochn_attr.buf_num                = DSC_ISP_BUF_NUM;
 
-    cfg.ochn_attr.stream_output_mode = STREAM_OUTPUT_MODE_DISABLE;
-    cfg.ochn_attr.axi_output_mode    = AXI_OUTPUT_MODE_YUV420;
+    /*
+     * The ISP has a single output channel (ch0), whose output mode is either an offline
+     * AXI YUV420 landing in DDR (read back by a downstream PYM/GDC or directly), or an
+     * online stream feeding a YNR node. The two modes are mutually exclusive: the BSP
+     * note says stream_output_mode == ENABLE rejects axi_output_mode == YUV420 and the
+     * online path takes no output buffers. YNR therefore forces ch0 online and the
+     * native read point moves from the ISP to the PYM it feeds.
+     * ISP 只有一个输出通道（ch0），其输出要么是落 DDR 的离线 AXI YUV420（供下游 PYM/GDC
+     * 或直接读回），要么是喂给 YNR 的在线流，二者互斥：BSP 注释说明 stream 输出使能时
+     * axi 不能再选 YUV420，在线路径也不配输出缓冲。因此 YNR 强制 ch0 在线，native 读点
+     * 从 ISP 移到它下游的 PYM。
+     */
+    cfg.ochn_attr.stream_output_mode =
+        ynr_enable ? STREAM_OUTPUT_MODE_ENABLE : STREAM_OUTPUT_MODE_DISABLE;
+    cfg.ochn_attr.axi_output_mode =
+        ynr_enable ? AXI_OUTPUT_MODE_DISABLE : AXI_OUTPUT_MODE_YUV420;
 
     if (hbn_vnode_open(HB_ISP, hw_id, AUTO_ALLOC_ID, isp) != 0) {
         *isp = 0;
@@ -70,14 +84,18 @@ int isp_open(hbn_vnode_handle_t *isp, uint32_t width, uint32_t height,
         hbn_vnode_set_ichn_attr(*isp, 0, &cfg.ichn_attr) != 0)
         return -1;
 
-    hbn_buf_alloc_attr_t alloc_attr = { 0 };
-    alloc_attr.buffers_num = DSC_ISP_BUF_NUM;
-    alloc_attr.is_contig = 1;
-    alloc_attr.flags = HB_MEM_USAGE_CPU_READ_OFTEN |
-                       HB_MEM_USAGE_CPU_WRITE_OFTEN |
-                       HB_MEM_USAGE_CACHED;
-    if (hbn_vnode_set_ochn_buf_attr(*isp, 0, &alloc_attr) != 0)
-        return -1;
+    /* The online (YNR) path writes no DDR, so there is nothing to buffer.
+     * 在线（YNR）路径不落 DDR，故无需分配输出缓冲。 */
+    if (!ynr_enable) {
+        hbn_buf_alloc_attr_t alloc_attr = { 0 };
+        alloc_attr.buffers_num = DSC_ISP_BUF_NUM;
+        alloc_attr.is_contig = 1;
+        alloc_attr.flags = HB_MEM_USAGE_CPU_READ_OFTEN |
+                           HB_MEM_USAGE_CPU_WRITE_OFTEN |
+                           HB_MEM_USAGE_CACHED;
+        if (hbn_vnode_set_ochn_buf_attr(*isp, 0, &alloc_attr) != 0)
+            return -1;
+    }
 
     return 0;
 }

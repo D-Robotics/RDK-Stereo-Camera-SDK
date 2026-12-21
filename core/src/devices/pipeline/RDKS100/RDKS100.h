@@ -28,6 +28,7 @@
  * gdc_bin_cfg.h 和 hb_gdc_data_info.h 共用 HB_GDC_DATA_INFO_H_，
  * 类型定义也相同，只需引入其中一个。 */
 #include <gdc_bin_cfg.h>
+#include <ynr_cfg.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,7 +68,19 @@ int vin_open(
 int isp_open(
     hbn_vnode_handle_t *isp,
     uint32_t width, uint32_t height,
-    uint32_t hw_id, uint32_t slot_id, uint32_t fps);
+    uint32_t hw_id, uint32_t slot_id, uint32_t fps, int ynr_enable);
+
+/**
+ * Open a YNR noise-reduction node fed by the ISP ch1 online stream. The slot
+ * must equal the ISP slot it hangs off (hbn_ynr_cfg.h: "isp slot_id").
+ * nr2d_en / nr3d_en select the 2D/3D reduction blocks.
+ * YNR 由 ISP ch1 在线流供数据；槽位必须与所挂 ISP 的槽位一致（见 hbn_ynr_cfg.h
+ * 的 "isp slot_id" 注释）。nr2d_en / nr3d_en 决定 2D/3D 降噪模块开关。
+ */
+int ynr_open(
+    hbn_vnode_handle_t *ynr,
+    uint32_t width, uint32_t height,
+    uint32_t hw_id, uint32_t slot_id, int nr2d_en, int nr3d_en);
 
 /**
  * Return 0 if the aspect-ratio crop divides exactly, -1 if it would truncate.
@@ -94,11 +107,14 @@ typedef struct {
 dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
                         uint32_t out_w, uint32_t out_h);
 
+/* ynr_enable switches the PYM to MANUAL mode for the YNR online input; the
+ * offline ISP/GDC binds use M2M. ynr_enable 置位时 PYM 切 MANUAL 以接收 YNR
+ * 在线输入；离线 ISP/GDC 直绑则用 M2M。 */
 int pym_open(
     hbn_vnode_handle_t *pym,
     uint32_t in_w, uint32_t in_h,
     uint32_t out_w, uint32_t out_h,
-    uint32_t hw_id, uint32_t slot_id);
+    uint32_t hw_id, uint32_t slot_id, int ynr_enable);
 
 /**
  * map must have grid_w * grid_h points with the driver point_t layout (double x, y).
@@ -119,6 +135,7 @@ int gdc_open(
 int vflow_build(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
                 hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
                 hbn_vnode_handle_t gdc, hbn_vnode_handle_t pym,
+                hbn_vnode_handle_t ynr,
                 uint32_t pym_chn, int gdc_before_pym,
                 hbn_vnode_handle_t *out_node, uint32_t *out_chn);
 

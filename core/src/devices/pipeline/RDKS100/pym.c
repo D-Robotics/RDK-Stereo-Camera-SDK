@@ -102,15 +102,19 @@ dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
 }
 
 int pym_open(hbn_vnode_handle_t *pym, uint32_t in_w, uint32_t in_h,
-             uint32_t out_w, uint32_t out_h, uint32_t hw_id, uint32_t slot_id)
+             uint32_t out_w, uint32_t out_h, uint32_t hw_id, uint32_t slot_id,
+             int ynr_enable)
 {
     pym_cfg_t cfg = { 0 };
 
     /* M2M accepts ISP or GDC DDR output through a direct bind, without a CPU bridge.
-     * M2M 可以直接绑定 ISP 或 GDC 的 DDR 输出，无需 CPU 搬运。 */
+     * The YNR chain instead feeds the PYM from the YNR online output and must use
+     * MANUAL, matching the BSP YNR pipeline sample.
+     * M2M 可以直接绑定 ISP 或 GDC 的 DDR 输出，无需 CPU 搬运。而 YNR 链从 YNR 在线
+     * 输出喂给 PYM，必须用 MANUAL——与 BSP 的 YNR 链路示例一致。 */
     cfg.hw_id    = hw_id;
     cfg.slot_id  = slot_id;
-    cfg.pym_mode = PYM_M2M_MODE;
+    cfg.pym_mode = ynr_enable ? PYM_MANUAL_MODE : PYM_M2M_MODE;
 
     cfg.pingpong_ring        = 0;
     cfg.output_buf_num       = DSC_PYM_OUTPUT_BUF_NUM;

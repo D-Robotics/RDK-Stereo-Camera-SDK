@@ -132,7 +132,7 @@ struct Pipeline::Impl {
 
     struct CamHw {
         camera_handle_t    cam_fd  = 0;
-        hbn_vnode_handle_t vin = 0, isp = 0, pym = 0, gdc = 0;
+        hbn_vnode_handle_t vin = 0, isp = 0, pym = 0, gdc = 0, ynr = 0;
         hbn_vflow_handle_t vflow    = 0;
         hbn_vnode_handle_t output_node = 0;
         uint32_t           output_chn  = 0;
@@ -152,6 +152,9 @@ struct Pipeline::Impl {
     int install_angle = 0;   // Degrees / 单位：度
     bool dual_stream = false;   // Rect: also read the native ISP frames (read point A)
     uint32_t native_downscale = 1;   // Rect + dual: hardware factor of the native stream
+    bool ynr_enable = false;         // Insert the YNR node on the ISP online stream (ch1)
+    bool ynr_2d_en = false;
+    bool ynr_3d_en = false;
 };
 
 Pipeline::Pipeline(
@@ -235,6 +238,18 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         return Status::ParamError;
     }
 
+    // YNR consumes the ISP online stream (ch1) and feeds PYM; Raw reads the ISP
+    // ch0 offline YUV420 directly and has no PYM, so the two cannot share a flow.
+    // YNR 走 ISP 在线流（ch1）并喂给 PYM；Raw 直接读 ISP ch0 离线 YUV420 且无 PYM，
+    // 两者不可共存。
+    impl_->ynr_enable = cfg.ynr_enable;
+    impl_->ynr_2d_en  = cfg.ynr_2d_en;
+    impl_->ynr_3d_en  = cfg.ynr_3d_en;
+    if(impl_->ynr_enable && cfg.mode == OutputMode::Raw){
+        deinit();
+        return Status::Unsupported;
+    }
+
     for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
         const int bus = impl_->cam[i].i2c_bus;
         if(bus < 0 || bus >= 32 || cfg.bus_mipi_rx[bus] == 0xFF){
@@ -278,10 +293,28 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
         int ret = isp_open(
             &impl_->cam[i].isp,
             impl_->input_w, impl_->input_h,
-            kIspHwId, impl_->cam[i].isp_slot, cfg.fps);
+            kIspHwId, impl_->cam[i].isp_slot, cfg.fps, impl_->ynr_enable);
         if(ret){
             deinit();
             return Status::HwError;
+        }
+    }
+
+    // YNR hangs off the ISP ch1 online stream and reuses the ISP hardware id and
+    // slot. It must exist before vflow_build() binds it into the flow.
+    // YNR 挂在 ISP ch1 在线流上，硬件号和槽位与所挂 ISP 一致；必须在 vflow_build()
+    // 之前创建。
+    if(impl_->ynr_enable){
+        for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
+            int ret = ynr_open(
+                &impl_->cam[i].ynr,
+                impl_->input_w, impl_->input_h,
+                kIspHwId, impl_->cam[i].isp_slot,
+                impl_->ynr_2d_en, impl_->ynr_3d_en);
+            if(ret){
+                deinit();
+                return Status::HwError;
+            }
         }
     }
 
@@ -376,8 +409,9 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
             // Dual read: without a hardware factor the native stream re-reads the ISP
             // frames the GDC consumes. With one, it reads the PYM stage that feeds the
             // GDC; that handle is only valid after pym_open() below, so it is recorded
-            // there.
-            if(impl_->dual_stream && !hw_native)
+            // there. YNR forces the ISP online (no DDR landing), so the native read
+            // point is the PYM as well.
+            if(impl_->dual_stream && !hw_native && !impl_->ynr_enable)
                 for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++)
                     impl_->cam[i].native_node = impl_->cam[i].isp;
         }
@@ -422,8 +456,9 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
     // PYM stage: the GDC is the terminal node and already rectified+scaled to the output,
     // with the calibration written at that resolution by stereo_rectify_to(). Rect with a
     // hardware native factor only halves the sensor frame, since the GDC does the
-    // rectified resize.
-    if(cfg.mode == OutputMode::Resize || hw_native){
+    // rectified resize; with YNR the online-only node must be followed by a PYM, so it
+    // opens here too and feeds the terminal GDC from DDR.
+    if(cfg.mode == OutputMode::Resize || hw_native || impl_->ynr_enable){
         // pym_open per camera. The caller chooses the output size; there is no supported-
         // size table here. aspect_roi() may round the crop by up to one pixel for an
         // arbitrary output size, which only makes the horizontal and vertical scale differ
@@ -433,14 +468,15 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
             int ret = pym_open(
                 &impl_->cam[i].pym, impl_->pym_in_w, impl_->pym_in_h,
                 impl_->mid_w, impl_->mid_h,
-                kPymHwId, impl_->cam[i].isp_slot);
+                kPymHwId, impl_->cam[i].isp_slot, impl_->ynr_enable);
             if(ret){
                 deinit();
                 return Status::HwError;
             }
-            // Hardware native stream: the PYM output is the read point, and only now is
-            // the handle valid.
-            if(hw_native && impl_->dual_stream)
+            // Hardware native stream, or YNR (which forces the ISP online and leaves the
+            // PYM as the only DDR-backed read point): the PYM output is the read point,
+            // and only now is the handle valid.
+            if((hw_native || impl_->ynr_enable) && impl_->dual_stream)
                 impl_->cam[i].native_node = impl_->cam[i].pym;
         }
 
@@ -464,14 +500,16 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *cal)
     // Bind each eye's nodes into its own flow and remember the node/channel to fetch frames
     // from (Raw: ISP, Resize: PYM, Rect: GDC, which rectifies+scales to the output).
     // Rect normally rectifies straight from the ISP (GDC first). With a hardware native
-    // stream the PYM comes first, so the GDC rectifies the half-size frame.
+    // stream, or with YNR (which is online-only and must feed a PYM before the offline
+    // GDC), the PYM comes first; Resize never has a GDC before PYM.
     const int gdc_before_pym =
-        (cfg.mode == OutputMode::Rect && !hw_native) ? 1 : 0;
+        (cfg.mode == OutputMode::Rect && !hw_native && !impl_->ynr_enable) ? 1 : 0;
     for(std::size_t i = 0; i < static_cast<std::size_t>(CamIndex::Num); i++){
         int ret = vflow_build(
             &impl_->cam[i].vflow, impl_->cam[i].cam_fd,
             impl_->cam[i].vin, impl_->cam[i].isp,
             impl_->cam[i].gdc, impl_->cam[i].pym,
+            impl_->cam[i].ynr,
             0, gdc_before_pym,
             &impl_->cam[i].output_node, &impl_->cam[i].output_chn);
         if(ret){
@@ -495,6 +533,7 @@ void Pipeline::deinit()
         if(impl_->cam[i].vflow == 0){
             if(impl_->cam[i].vin)hbn_vnode_close(impl_->cam[i].vin);
             if(impl_->cam[i].isp)hbn_vnode_close(impl_->cam[i].isp);
+            if(impl_->cam[i].ynr)hbn_vnode_close(impl_->cam[i].ynr);
             if(impl_->cam[i].pym)hbn_vnode_close(impl_->cam[i].pym);
             if(impl_->cam[i].gdc)hbn_vnode_close(impl_->cam[i].gdc);
         }
@@ -503,7 +542,7 @@ void Pipeline::deinit()
                      impl_->cam[i].pym, impl_->cam[i].gdc,
                      &impl_->cam[i].gdc_bin, impl_->cam[i].reset_gpio);
         impl_->cam[i].cam_fd = 0;
-        impl_->cam[i].vin = impl_->cam[i].isp = impl_->cam[i].pym = impl_->cam[i].gdc = 0;
+        impl_->cam[i].vin = impl_->cam[i].isp = impl_->cam[i].ynr = impl_->cam[i].pym = impl_->cam[i].gdc = 0;
         impl_->cam[i].vflow = 0;
         impl_->cam[i].output_node = 0;
         impl_->cam[i].output_chn  = 0;
