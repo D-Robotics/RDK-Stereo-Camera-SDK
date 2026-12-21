@@ -23,8 +23,9 @@ Both streams have independent output sizes and stereo layouts (separate eyes or 
 | GS130WI | Dual SC132GS, IMU model ICM42688-P, portrait 1088×1280, 70 mm baseline | Supported | Supported | Supported |
 | A1 | A1P without the IMU | Supported | Supported | Supported |
 | A1P | Dual SC132GS, IMU model ICM-42607-C, portrait 1088×1280, 70 mm baseline | Supported | Supported | Supported |
+| YG_U211A | Dual SC132GS, no IMU, landscape 1280×1088, 35 mm baseline, SZYGSJKJ pinhole V1.2 EEPROM | Preset | Preset | Preset |
 
-All listed camera models are supported on all three platforms. The presets for each model and platform are defined in `dstereo_cam_define.h`.
+`dstereo_cam_define.h` defines the presets. “Preset” means the configuration is available but has not been verified on hardware with this SDK version.
 
 ## 2 Build and Installation
 
@@ -107,7 +108,7 @@ The Python package and the ROS 2 wrapper depend on the library and headers insta
 
 | Option | Meaning |
 | --- | --- |
-| `-d, --device <model>` | Device model, required: `GS130W`, `GS130WI`, `A1` or `A1P` |
+| `-d, --device <model>` | Device model, required: `GS130W`, `GS130WI`, `A1`, `A1P` or `YG_U211A` |
 | `-n, --native <W>x<H>` | Enable the native stream at this size |
 | `-r, --rectify <W>x<H>` | Enable the rectify stream at this size |
 | `-f, --fps <fps>` | Camera frame rate, default `30` |
@@ -445,6 +446,7 @@ const char *dsc_get_eeprom_info(dsc_device_t *dev);
 
 - Calibration queries are valid after `dsc_init()`, whether capture is running or idle.
 - `cam_idx` is `DSC_CAMERA_LEFT_IDX` or `DSC_CAMERA_RIGHT_IDX`.
+- With a camera-only EEPROM, `dsc_get_imu_intrinsics()` returns `DSC_NOT_FOUND`. The IMU pose stays zero and `DSC_REF_IMU` is not a valid frame.
 - `dsc_get_relative_R()` / `dsc_get_relative_T()` return `p_to = R * p_from + T`; frames are `DSC_REF_CAMERA_RIGHT`, `DSC_REF_CAMERA_LEFT` and `DSC_REF_IMU`.
 - `dsc_convert_calibration()` sets one device pose to `(ref_R, ref_T)` and applies the same rigid transform to the other poses of that stream, preserving relative poses. It affects later calibration and extrinsic queries for that stream only; the other stream, output images and rectification maps are unchanged. Reinitialization discards the conversion.
 - `dsc_get_eeprom_name()` / `dsc_get_eeprom_info()` return static strings, or `NULL` when no supported EEPROM was detected.

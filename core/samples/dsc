@@ -55,7 +55,7 @@ help_requested() {
 flag_help() {
     cat <<'EOF'
 device config:
-  -d, --device <device>     device model, required   GS130W | GS130WI | A1 | A1P
+  -d, --device <device>     device model, required   GS130W | GS130WI | A1 | A1P | YG_U211A
   -n, --native <W>x<H>      enable the native stream at this size
   -r, --rectify <W>x<H>     enable the rectify stream at this size
   -f, --fps <fps>           camera frame rate, default 30

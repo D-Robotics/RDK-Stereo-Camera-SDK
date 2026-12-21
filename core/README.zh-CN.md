@@ -23,8 +23,9 @@ SDK 采集两路相机视频流和一个 IMU：
 | GS130WI | 双目 SC132GS，IMU 型号 ICM42688-P，竖版 1088×1280，70 mm 基线 | 支持 | 支持 | 支持 |
 | A1 | 无 IMU 的 A1P | 支持 | 支持 | 支持 |
 | A1P | 双目 SC132GS，IMU 型号 ICM-42607-C，竖版 1088×1280，70 mm 基线 | 支持 | 支持 | 支持 |
+| YG_U211A | 双目 SC132GS，无 IMU，横版 1280×1088，35 mm 基线，SZYGSJKJ 针孔 V1.2 EEPROM | 有预设 | 有预设 | 有预设 |
 
-上述相机型号在三个平台上均支持。各型号、各平台的预设定义在 `dstereo_cam_define.h` 中。
+预设定义在 `dstereo_cam_define.h` 中。“有预设”表示已提供配置，本版 SDK 尚未在对应硬件上验证。
 
 ## 2 构建与安装
 
@@ -107,7 +108,7 @@ Python 包和 ROS 2 封装依赖这里安装的库与头文件，因此请先安
 
 | 选项 | 含义 |
 | --- | --- |
-| `-d, --device <model>` | 设备型号，必填：`GS130W`、`GS130WI`、`A1` 或 `A1P` |
+| `-d, --device <model>` | 设备型号，必填：`GS130W`、`GS130WI`、`A1`、`A1P` 或 `YG_U211A` |
 | `-n, --native <W>x<H>` | 以该尺寸启用 native 流 |
 | `-r, --rectify <W>x<H>` | 以该尺寸启用 rectify 流 |
 | `-f, --fps <fps>` | 相机帧率，默认 `30` |
@@ -445,6 +446,7 @@ const char *dsc_get_eeprom_info(dsc_device_t *dev);
 
 - 标定查询在 `dsc_init()` 之后有效，无论采集正在运行还是空闲。
 - `cam_idx` 为 `DSC_CAMERA_LEFT_IDX` 或 `DSC_CAMERA_RIGHT_IDX`。
+- 若 EEPROM 只有相机标定，`dsc_get_imu_intrinsics()` 返回 `DSC_NOT_FOUND`，IMU 位姿保持全零，`DSC_REF_IMU` 不能作为参考系。
 - `dsc_get_relative_R()` / `dsc_get_relative_T()` 返回 `p_to = R * p_from + T`；参考系为 `DSC_REF_CAMERA_RIGHT`、`DSC_REF_CAMERA_LEFT` 和 `DSC_REF_IMU`。
 - `dsc_convert_calibration()` 把指定设备的位姿设为 `(ref_R, ref_T)`，并对该流其余位姿应用同一刚体变换，保持相对位姿不变。它只影响该流后续的标定与外参查询；另一路流、输出图像和矫正网格不变。重新初始化后此次转换不再保留。
 - `dsc_get_eeprom_name()` / `dsc_get_eeprom_info()` 返回静态字符串；未检测到受支持的 EEPROM 时返回 `NULL`。

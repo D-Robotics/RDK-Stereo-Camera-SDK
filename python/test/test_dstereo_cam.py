@@ -67,7 +67,7 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Walk the dsc public API once against real hardware.",
     )
-    parser.add_argument("device", help="camera model, GS130W, GS130WI, A1 or A1P")
+    parser.add_argument("device", help="camera model, GS130W, GS130WI, A1, A1P or YG_U211A")
     parser.add_argument("fps", type=int, help="camera frames per second")
     parser.add_argument("odr", type=int, help="IMU output data rate, in Hz")
     parser.add_argument(
@@ -203,12 +203,16 @@ def report_calibration(device, flow):
     """Print the intrinsic data of one flow and return its calibration."""
     left = device.camera_intrinsics(dstereo_cam.CameraIndex.LEFT, flow)
     right = device.camera_intrinsics(dstereo_cam.CameraIndex.RIGHT, flow)
-    imu = device.imu_intrinsics()
+    calibration = device.calibration(flow)
 
     print("%s left intrinsics:\n" % flow.name, left.K)
     print("left distortion:", left.dist_model.name, left.dist_coeffs)
     print("%s right intrinsics:\n" % flow.name, right.K)
     print("right distortion:", right.dist_model.name, right.dist_coeffs)
+    if not calibration.imu_R.any():
+        return calibration
+
+    imu = device.imu_intrinsics()
     print("accelerometer misalign:\n", imu.accel_misalign)
     print("accelerometer scale:", imu.accel_scale)
     print("accelerometer bias:", imu.accel_bias)
@@ -220,13 +224,16 @@ def report_calibration(device, flow):
     print("gyroscope noise:", imu.gyro_noise)
     print("gyroscope random walk:", imu.gyro_random_walk)
 
-    return device.calibration(flow)
+    return calibration
 
 
-def report_extrinsics(device, flow):
-    """Every device pose relative to every other one, both ways, for one flow."""
-    for source in dstereo_cam.ReferenceFrame:
-        for target in dstereo_cam.ReferenceFrame:
+def report_extrinsics(device, flow, calibration):
+    """Every calibrated pose relative to every other one, both ways, for one flow."""
+    frames = list(dstereo_cam.ReferenceFrame)
+    if not calibration.imu_R.any():
+        frames.remove(dstereo_cam.ReferenceFrame.IMU)
+    for source in frames:
+        for target in frames:
             print("%s %s -> %s" % (flow.name, source.name, target.name))
             print("  R =")
             print(device.relative_R(source, target, flow))
@@ -350,15 +357,16 @@ def main(argv=None):
         if not calibrations:
             print("skipped, no calibration")
         else:
-            for flow in calibrations:
-                report_extrinsics(dev, flow)
-            calibration = calibrations[FLOWS[0]]
-            dev.convert_calibration(
-                dstereo_cam.ReferenceFrame.IMU,
-                calibration.imu_R,
-                calibration.imu_T,
-            )
-            print("reference frame moved to the IMU")
+            for flow, calibration in calibrations.items():
+                report_extrinsics(dev, flow, calibration)
+            native = calibrations.get(dstereo_cam.VflowType.NATIVE)
+            if native is not None and native.imu_R.any():
+                dev.convert_calibration(
+                    dstereo_cam.ReferenceFrame.IMU,
+                    native.imu_R,
+                    native.imu_T,
+                )
+                print("reference frame moved to the IMU")
 
         dev.start()
         section("Streaming")

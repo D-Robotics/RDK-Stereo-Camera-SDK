@@ -133,13 +133,24 @@ static void mat33_t_mul_vec(const double *A, const double *v, double *out)   // 
         out[i] = A[0*3+i]*v[0] + A[1*3+i]*v[1] + A[2*3+i]*v[2];
 }
 
+// Camera-only EEPROM layouts leave the IMU rotation zeroed.
+// 仅含相机标定的 EEPROM 将 IMU 旋转矩阵留为全零。
+static bool has_imu_calibration(const StereoImuModel &cal)
+{
+    for(double value : cal.imu_R)
+        if(value != 0.0)return true;
+    return false;
+}
+
 static std::pair<double*, double*> frame_extrinsics(StereoImuModel &cal, dsc_reference_frame_t frame)
 {
     switch(frame){
         case DSC_REF_CAMERA_RIGHT: return {cal.cam_right_R, cal.cam_right_T};
         case DSC_REF_CAMERA_LEFT:  return {cal.cam_left_R,  cal.cam_left_T};
-        case DSC_REF_IMU:          return {cal.imu_R,       cal.imu_T};
-        default:                     return {nullptr, nullptr};
+        case DSC_REF_IMU:
+            if(!has_imu_calibration(cal))return {nullptr, nullptr};
+            return {cal.imu_R, cal.imu_T};
+        default: return {nullptr, nullptr};
     }
 }
 
@@ -818,6 +829,7 @@ dsc_err_t dsc_get_imu_intrinsics(
     const StereoImuModel &cal = dev->stream[DSC_VFLOW_TYPE_NATIVE].enabled
                                     ? dev->stream[DSC_VFLOW_TYPE_NATIVE].cal
                                     : dev->stream[DSC_VFLOW_TYPE_RECTIFY].cal;
+    if(!has_imu_calibration(cal))return DSC_NOT_FOUND;
     const ImuIntrinsics &src = cal.imu;
     memcpy(intrinsics->accel_misalign, src.accel_misalign, sizeof(src.accel_misalign));
     memcpy(intrinsics->accel_scale,    src.accel_scale,    sizeof(src.accel_scale));
@@ -934,7 +946,8 @@ dsc_err_t dsc_convert_calibration(
 
     double *all_R[3] = {cal.cam_right_R, cal.cam_left_R, cal.imu_R};
     double *all_T[3] = {cal.cam_right_T, cal.cam_left_T, cal.imu_T};
-    for(int k = 0; k < 3; k++){
+    const int sensor_count = has_imu_calibration(cal) ? 3 : 2;
+    for(int k = 0; k < sensor_count; k++){
         double R2[9], T2[3];
         mat33_mul(GR, all_R[k], R2);
         mat33_mul_vec(GR, all_T[k], T2);

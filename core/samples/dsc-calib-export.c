@@ -9,7 +9,7 @@
  *
  *   Positional arguments, all required, no flags:
  *
- *   <device>         device model: GS130W | GS130WI | A1 | A1P
+ *   <device>         device model: GS130W | GS130WI | A1 | A1P | YG_U211A
  *   <native_en>      enable the native stream: 0 | 1
  *   <native_width>   native output width in pixels, ignored when disabled
  *   <native_height>  native output height in pixels, ignored when disabled
@@ -108,7 +108,11 @@ int main(int argc, char **argv)
             "T_cam_imu and imu.yaml are omitted\n", argv[1]);
     }
 
-    char *camchain = camchain_yaml(dev, vflow_type, &cal, width, height, has_imu, imu_missing);
+    const bool has_imu_cal = has_imu && dsc_get_imu_intrinsics(dev, &cal.imu) == DSC_OK;
+    if(has_imu && !has_imu_cal)
+        fprintf(stderr, "warning: no IMU calibration in EEPROM -- T_cam_imu and imu.yaml are omitted\n");
+
+    char *camchain = camchain_yaml(dev, vflow_type, &cal, width, height, has_imu_cal, imu_missing);
     if(camchain == NULL){
         fprintf(stderr, "out of memory building camchain.yaml\n");
         ret = 1; goto out;
@@ -118,7 +122,7 @@ int main(int argc, char **argv)
 
     /* Get IMU intrinsics and save */
     /* 获取 IMU 内参并保存 */
-    if(has_imu){
+    if(has_imu_cal){
         char *imu = imu_yaml(&cal, atoi(argv[9]));
         if(imu == NULL){
             fprintf(stderr, "out of memory building imu.yaml\n");

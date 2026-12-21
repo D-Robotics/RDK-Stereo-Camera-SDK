@@ -189,7 +189,7 @@ def generate_launch_description():
     device_argument = DeclareLaunchArgument(
         "device",
         default_value="",
-        description="Camera model, required (GS130W, GS130WI, A1 or A1P)",
+        description="Camera model, required (GS130W, GS130WI, A1, A1P or YG_U211A)",
     )
 
     view_argument = DeclareLaunchArgument(
