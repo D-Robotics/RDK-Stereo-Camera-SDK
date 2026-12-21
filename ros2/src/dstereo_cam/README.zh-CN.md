@@ -6,7 +6,7 @@
 
 ## 概述
 
-`dstereo_cam` 把 RDK 双目摄像头和 IMU 以**标准 ROS 2 消息**发布。节点直接调用 SDK 的 C 接口（链接 `libdstereocam.so`），自身不做图像处理、立体匹配或滤波；`rect` 模式下的去畸变与立体矫正由 SDK 在 GDC 硬件上完成。
+`dstereo_cam` 把 RDK 双目摄像头和 IMU 以**标准 ROS 2 消息**发布。节点直接调用 SDK 的 C 接口（链接 `libdstereocam.so`），自身不做图像处理、立体匹配或滤波；`rectify` 流的去畸变与立体矫正由 SDK 在 GDC 硬件上完成。
 
 | 项目 | 说明 |
 | --- | --- |
@@ -49,8 +49,8 @@
 # 检查是否已安装
 dpkg -s dstereo-cam
 
-# 未安装时，安装 core/ 构建出的 deb（在 SDK 仓库里执行 make deb）
-sudo dpkg -i dstereo-cam_<版本>+<平台>_<架构>.deb
+# 未安装时，从仓库根目录安装 core 构建出的 deb（以 S100 为例）
+sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-architecture).deb"
 ```
 
 **2. 构建 ROS 2 包**
@@ -88,11 +88,11 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
-| `/camera/<stream>/left` | `sensor_msgs/Image` | 左目，`nv12` |
-| `/camera/<stream>/right` | `sensor_msgs/Image` | 右目，`nv12` |
-| `/camera/<stream>/combined` | `sensor_msgs/Image` | 仅当该流的 stitch 布局不为 `none` 时发布 |
-| `/camera/<stream>/left/camera_info` | `sensor_msgs/CameraInfo` | 左目内参，按单目尺寸；仅当该流有标定时发布 |
-| `/camera/<stream>/right/camera_info` | `sensor_msgs/CameraInfo` | 右目内参，`P[3]` 携带基线；仅当该流有标定时发布 |
+| `/camera/<stream>/left` | `sensor_msgs/msg/Image` | 左目，`nv12` |
+| `/camera/<stream>/right` | `sensor_msgs/msg/Image` | 右目，`nv12` |
+| `/camera/<stream>/combined` | `sensor_msgs/msg/Image` | 仅当该流的 stitch 布局不为 `none` 时发布 |
+| `/camera/<stream>/left/camera_info` | `sensor_msgs/msg/CameraInfo` | 左目内参，按单目尺寸；仅当该流有标定时发布 |
+| `/camera/<stream>/right/camera_info` | `sensor_msgs/msg/CameraInfo` | 右目内参，投影矩阵的 `p[3] = fx * Tx + cx * Tz`，其中 `T` 为左目到右目的平移；仅当该流有标定时发布 |
 
 例如两路流都启用并设置了 stitch 布局时，话题为 `/camera/native/left`、`/camera/native/right`、`/camera/native/combined`、`/camera/rectify/left`、`/camera/rectify/right`、`/camera/rectify/combined`，以及每路流的两个 `camera_info` 话题。合成帧没有 `camera_info` 话题。
 
@@ -100,8 +100,8 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
-| `/imu` | `sensor_msgs/Imu` | 角速度与线加速度；无 IMU 的设备不发布 |
-| `/tf_static` | `tf2_msgs/TFMessage` | Native：`camera_link` → `camera_left_link` → `camera_right_link`；Rectify：`camera_link` → `camera_rectify_left` → `camera_rectify_right`；各分支只在对应流启用且有标定时发布；有 IMU 时还有 `camera_link` → `imu_link` |
+| `/imu` | `sensor_msgs/msg/Imu` | 角速度与线加速度；无 IMU 的设备不发布 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | Native：`camera_link` → `camera_left_link` → `camera_right_link`；Rectify：`camera_link` → `camera_rectify_left` → `camera_rectify_right`；只发布已启用流的分支。矫正分支需要原生和矫正标定；检测到 IMU 且有原生标定时还发布 `camera_link` → `imu_link` |
 
 ## 参数
 
@@ -122,16 +122,16 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 | `rectify_height` | 空（竖版 1280 / 横版 1088） | rectify 单目输出高度 |
 | `rectify_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
 
-直接运行节点时，节点自身的默认值与上表一致，只有 stitch 布局为 `none`、空尺寸为 1088×1280。宽度和高度必须是正偶数；型号相关的尺寸限制由 SDK 校验，不满足时初始化失败。
+直接运行节点时，`device` 默认为 `GS130WI`，两路的拼接布局默认为 `none`，单目尺寸默认为 1088×1280。宽度和高度必须是正偶数；型号相关的尺寸限制由 SDK 校验，不满足时初始化失败。
 
 ## 特性
 
 - **硬件矫正**：rectify 流由 SDK 在 GDC 硬件上完成去畸变与立体矫正，节点自身不做图像处理。
 - **双流输出**：native 与 rectify 流可独立启用和设置尺寸，各自拥有独立的 stitch 布局（左右目分开，或 4 种拼接布局）。
-- **输出标定**：存在 EEPROM 且该流已标定时，节点发布两目的 `CameraInfo`（右目的 `P[3]` 携带基线）与静态变换。
-- **可选 IMU**：设备带 IMU 时发布角速度与线加速度；按 `sensor_msgs/Imu` 惯例把 `orientation` 标为不可用。
+- **输出标定**：从 EEPROM 或 `.bin` 镜像加载标定后，节点发布两目的 `CameraInfo` 与静态变换。
+- **可选 IMU**：设备带 IMU 时发布角速度与线加速度；按 `sensor_msgs/msg/Imu` 惯例把 `orientation` 标为不可用。
 - **标准接口**：图像、相机信息、惯导数据与静态变换都使用标准消息，不引入自定义消息。
-- **QoS**：RELIABLE，历史深度为 10 帧图像与 400 个 IMU 采样。历史深度即重传窗口，约为十个图像周期与 1 秒的 IMU 采样。
+- **QoS**：图像和 `CameraInfo` 使用 RELIABLE，历史深度为 10；IMU 使用 RELIABLE，历史深度为 400（默认 200 Hz 下约 2 秒）。
 
 不提供：零拷贝（共享内存上的 `hbm_img_msgs`）、自定义消息、IMU 滤波、动态参数与多设备同步。
 
@@ -145,7 +145,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P native_width:=544 nati
 ros2 launch dstereo_cam dstereo_cam.launch.py --show-args      # 列出全部参数与默认值
 ```
 
-launch 文件声明了每个参数的目标类型（整数或布尔），命令行给的值会先转换成节点期望的类型再传下去。
+launch 文件按参数类型（字符串、整数或布尔值）转换命令行输入，再传给节点。
 
 ### 2. `dstereo_cam_websocket.launch.py` —— 网页预览
 
@@ -171,10 +171,10 @@ http://<板卡 IP>:8000
 ### 3. `dstereo_cam_stereonet.launch.py` —— 双目深度
 
 ```bash
-ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py
+ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py device:=A1P
 ```
 
-该文件包含基础 launch（把 `stitch` 固定为 `top_bottom`，因为 `hobot_stereonet` 要求左目在上半部分），并启动 `hobot_stereonet` 深度模型与可视化节点。彩色深度图同样在浏览器里查看：
+该文件包含基础 launch（设置 `native_enable:=false` 和 `rectify_stitch:=top_bottom`，因为 `hobot_stereonet` 要求左目在上半部分），并启动 `hobot_stereonet` 深度模型与可视化节点。彩色深度图同样在浏览器里查看：
 
 ```text
 http://<板卡 IP>:8000

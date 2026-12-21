@@ -2,18 +2,20 @@
 
 **简体中文** | [English](README.md)
 
+[构建与安装](#2-构建与安装) · [命令行工具](#3-工具) · [C API](#4-api-参考) · [完整 C 示例](#49-完整示例)
+
 ## 1 概述
 
 ### 1.1 简介
 
-`core` 是 RDK Stereo Camera SDK 的核心。它用 C/C++ 实现，对外提供 C API，包含 SDK 的全部功能；Python 包和 ROS 2 封装都依赖它。
+`core` 提供双目采集库 `libdstereocam` 和命令行工具 `dsc`。Python 包和 ROS 2 节点都通过这套 C API 访问相机。
 
-SDK 采集两路相机视频流和一个 IMU：
+同一对相机可以同时输出两路 NV12 图像，也可以只启用其中一路。**每一路都包含左目和右目**，宽高均按单目设置。
 
-- **NATIVE**：原始相机图像（相机旋转安装时会应用安装旋转）。
-- **RECTIFY**：立体矫正后的图像；去畸变和立体矫正由 GDC 硬件根据 EEPROM 标定完成。
+- **Native（原生流）**：保留镜头畸变，不做立体矫正。SDK 按安装角旋转图像，按需居中裁剪、等比缩放。
+- **Rectify（矫正流）**：SDK 根据标定参数生成映射表，由 GDC 硬件完成去畸变和立体矫正。
 
-两路流各自有独立的输出尺寸和双目布局（左右目分开，或 4 种拼接布局）。IMU 通过 FSYNC 与相机时钟同步。
+两路共用相机帧率，输出尺寸和拼接方式可以分别设置。启用任一路都需要有效的 EEPROM 标定，可从模组读取，也可指定原始 `.bin` 镜像。
 
 ### 1.2 支持的型号与平台
 
@@ -24,215 +26,168 @@ SDK 采集两路相机视频流和一个 IMU：
 | A1 | 无 IMU 的 A1P | 支持 | 支持 | 支持 |
 | A1P | 双目 SC132GS，IMU 型号 ICM-42607-C，竖版 1088×1280，70 mm 基线 | 支持 | 支持 | 支持 |
 
-上述相机型号在三个平台上均支持。各型号、各平台的预设定义在 `dstereo_cam_define.h` 中。
+表中尺寸为安装方向下的默认单目宽 × 高。A1 与 A1P 的默认尺寸相同。各平台的配置见[相机预设](include/dstereo_cam_define.h)。
 
 ## 2 构建与安装
 
 ### 2.1 构建
 
-只支持在 [1.2 支持的型号与平台](#12-支持的型号与平台) 中列出的平台硬件上构建。需要以下依赖：
+在目标 RDK 开发板上构建。请确认系统已提供以下依赖：
 
-- Horizon 多媒体库（RDK OS 自带）：`libvpf`、`libhbmem`、`libcam`（位于 `/usr/hobot/lib`）
-- OpenCV 4（RDK OS 自带）
-- TBB
-- cJSON（S100 与 S600 平台头文件；RDK OS 自带）
-- GNU C/C++ 工具链与 `make`
+- Horizon 多媒体头文件和库：`libvpf`、`libhbmem`、`libcam`（库目录为 `/usr/hobot/lib`）。
+- OpenCV 4 开发文件、zlib 静态库和 TBB 动态库。S100、S600 还需要 cJSON 头文件。
+- `gcc`、`g++`、GNU Make，打包时还需要 `dpkg-deb`。
 
-在 `core` 目录执行 `make <platform>`：
+从仓库根目录执行以下命令。示例使用 S100。若使用 X5 或 S600，请将 `platform` 分别设为 `RDKX5` 或 `RDKS600`。直接执行 `make` 默认构建 X5，不会自动识别开发板。
 
 ```bash
-make RDKX5
+cd core
+platform=RDKS100
+make "$platform"
+"./out/$platform/dsc" version
 ```
 
-构建前会打印本次构建的平台和版本供确认；脚本中可设置 `DSC_NO_CONFIRM=1` 跳过确认：
+检查提示中的平台和版本，按回车确认。脚本可设置 `DSC_NO_CONFIRM=1` 跳过确认。最后一条命令显示本次构建的库版本和平台，不需要先安装。
 
-```console
-  ──────────────────────────────────────────────────────────────
-    RDK Stereo Camera SDK Core
-      platform   RDKX5
-      version    0.2.0
-  ──────────────────────────────────────────────────────────────
+- `build/<platform>/`：目标文件和依赖文件。
+- `out/<platform>/`：库、`dsc`、示例程序和诊断工具。
+- `out/dstereo-cam_<version>+<platform>_<arch>.deb`：Debian 包。版本号来自仓库根目录的 [VERSION](../VERSION)。
 
-    Check that the build platform matches the platform you will run on.
-
-    Build? [Y/n]
-```
-
-支持的平台名：`RDKX5`、`RDKS100`、`RDKS600`。不写平台名时默认使用 `RDKX5`。
-
-构建产物：
-
-```text
-build/
-└── <platform>/                                # 目标文件与依赖文件
-out/
-├── <platform>/                                # 库、示例程序、诊断工具
-└── dstereo-cam_<version>+<platform>_<arch>.deb    # Debian 包
-```
+只编译库时用 `make PLATFORM=RDKS100 lib`。`make RDKS100` 是完整构建目标，即使后面再加 `lib`，也会构建工具并打包。
 
 ### 2.2 安装
 
-```bash
-sudo dpkg -i out/dstereo-cam_<version>+<platform>_<arch>.deb
-```
-
-安装内容：
-
-- `/usr/include`：`dstereo_cam.h`、`dstereo_cam_define.h`
-- `/usr/lib/<multiarch>`：`libdstereocam.a`、`libdstereocam.so*`
-- `/usr/bin`：`dsc` 及其辅助工具
-
-验证安装：
+完整构建后，在同一终端的 `core/` 目录中安装对应平台的包：
 
 ```bash
+version=$(cat ../VERSION)
+arch=$(dpkg --print-architecture)
+sudo dpkg -i "out/dstereo-cam_${version}+${platform}_${arch}.deb"
 dpkg -s dstereo-cam
+dsc version
 ```
 
-Python 包和 ROS 2 封装依赖这里安装的库与头文件，因此请先安装 core。
+安装后，`/usr/bin` 下有 `dsc` 及其辅助程序，`/usr/include` 下有 `dstereo_cam.h` 和 `dstereo_cam_define.h`，`/usr/lib/<multiarch>` 下有 `libdstereocam.a` 和 `libdstereocam.so*`。
+
+使用 Python 或 ROS 2 封装前，先安装匹配的 core。升级时请同时更新头文件和库，并重新编译使用 C 预设的程序。
 
 ## 3 工具
 
 ### 3.1 命令用法
 
-`dsc` 是 SDK 的命令行入口，用法为 `dsc <command> [args]`。
+安装后直接运行 `dsc`。如果只想试用刚构建的版本，在 `core/` 下把 `dsc` 换成 `./out/RDKS100/dsc`（以 S100 为例）。用 `dsc help` 查看命令列表，或用 `dsc shell --help` 查看出流参数。
 
-| 命令 | 说明 |
-| --- | --- |
-| `dsc help` | 显示帮助 |
-| `dsc version` | 打印 SDK 版本与构建平台 |
-| `dsc detect <target> [-b <bus...>]` | 扫描 I2C 总线与地址 |
-| `dsc shell` | 锁定设备配置并进入交互式调试，见 3.2 |
+**检查设备**
 
-**设备配置**（`dsc shell` 使用）
-
-| 选项 | 含义 |
-| --- | --- |
-| `-d, --device <model>` | 设备型号，必填：`GS130W`、`GS130WI`、`A1` 或 `A1P` |
-| `-n, --native <W>x<H>` | 以该尺寸启用 native 流 |
-| `-r, --rectify <W>x<H>` | 以该尺寸启用 rectify 流 |
-| `-f, --fps <fps>` | 相机帧率，默认 `30` |
-| `-o, --odr <odr>` | IMU 输出速率，默认 `200` Hz |
-
-`--native` 与 `--rectify` 至少提供一个。
-
-**dsc version**
+确认没有其他程序占用相机或 IMU 后再探测。以 S100 为例：
 
 ```bash
 dsc version
-```
-
-打印 SDK 版本与构建平台。
-
-**dsc detect**
-
-```bash
-dsc detect <imu|eeprom|camera> [-b <bus...>]
-```
-
-- `<target>`：`imu`、`eeprom` 或 `camera`
-- `-b`：要扫描的 I2C 总线，默认 `1 2 4 5 6`
-- 各目标的地址固定：imu `0x68`、eeprom `0x50`、camera `0x30 0x31 0x32 0x33`
-
-示例：
-
-```bash
-dsc detect camera
-dsc detect eeprom -b 4 6
+dsc detect camera -b 1 2
+dsc detect eeprom -b 1 2
 dsc detect imu -b 1 2
 ```
 
-每个命令都支持 `--help`，例如 `dsc detect --help`。
+`-b` 指定 I2C 总线号。预设使用的总线为 X5 `4 6`、S100 `1 2`、S600 `4 5`。省略 `-b` 时扫描 `1 2 4 5 6`。
+
+- `camera` 在 `0x30` 至 `0x33` 查找 SC132GS。双目模组应能识别到两颗传感器，芯片 ID 均为 `0x0132`。
+- `eeprom` 在 `0x50` 识别标定格式。识别出格式不代表标定数据已完整读取。
+- `imu` 扫描 `0x68` 和 `0x69`。不带 IMU 的型号可以跳过这一步。
+
+`dsc detect` 返回 `0` 只表示扫描完成。请查看输出中的 `found` 数量和各总线的结果。
 
 ### 3.2 交互式调试（dsc shell）
 
-`dsc shell` 先锁定一份设备配置，然后进入交互式子 shell，后续每条命令都复用这份配置：
+下面三条命令任选一条。将 `A1P` 换成实际的[相机型号](#12-支持的型号与平台)。
 
 ```bash
-dsc shell -d GS130WI -r 1088x1280
-dsc shell -d GS130WI -n 1088x1280 -r 952x1120 -f 30 -o 200
+# 只开原生流
+dsc shell -d A1P -n 1088x1280
+
+# 只开矫正流
+dsc shell -d A1P -r 640x480
+
+# 同时开启两路流，分别指定单目尺寸
+dsc shell -d A1P -n 1088x1280 -r 640x480 -f 30 -o 200
 ```
 
-选项即 3.1 中的设备配置选项；除 `-d` 和至少一个流选项外都可省略。
+| 选项 | 含义 |
+| --- | --- |
+| `-d, --device <model>` | 必填：`GS130W`、`GS130WI`、`A1` 或 `A1P` |
+| `-n, --native <W>x<H>` | 开启原生流，指定单目宽高 |
+| `-r, --rectify <W>x<H>` | 开启矫正流，指定单目宽高 |
+| `-f, --fps <fps>` | 两路共用的相机帧率，默认 `30` fps |
+| `-o, --odr <odr>` | IMU 输出速率，默认 `200` Hz |
 
-相机型号见 [1.2](#12-支持的型号与平台)。输出尺寸受 SDK 限制：PYM 支持 2 的幂次缩小（最多 1/16），其余缩放与旋转由 GDC 完成；宽度和高度必须为偶数。
+`-n` 和 `-r` 至少指定一个。宽高使用正偶数，中间用小写 `x`。X5 使用 VSE 预缩放，S100 和 S600 使用 PYM，剩余的缩放和旋转由 GDC 处理。输出宽高比改变时会裁剪视野。
 
-进入后的界面：
+进入 `dsc-shell>>` 只是选定配置。输入 `run` 才开始连续采集。按 `Ctrl+C` 停止采集，输入 `exit` 退出。要换型号或分辨率，退出后重新执行 `dsc shell`。
 
 ```console
-$ dsc shell -d GS130WI -r 1088x1280
-dsc-shell>> help
-commands:
-  help                    show this help
-  imu-info                print the detected IMU model and its details
-  eeprom-info             print the EEPROM calibration model and its details
-  calib-export <dir>      export the calibration as Kalibr YAML into <dir>/<stream>/
-  run                     stream the enabled streams, printing the newest data at 50 Hz
-  rec -c a:b -i c:d -o d  record index ranges until Ctrl-C, then write them out
-  exit | quit             leave the shell
-dsc-shell>> exit
+dsc-shell>> eeprom-info
+dsc-shell>> imu-info
+dsc-shell>> run
 ```
 
-shell 中每条命令的源码都在 `samples/` 下，既可以由 `dsc shell` 调用，也可以作为独立的 C 示例程序运行。
+- `eeprom-info` 显示标定厂商、格式版本和畸变模型。要读取具体内外参，使用 `calib-export`。
+- `imu-info` 显示 IMU 型号及可选的采样率、量程和带宽。没有检测到 IMU 时显示 `no IMU detected`。
+- `run` 显示帧号、左右目时间戳（秒）和最新的 IMU 数据，不保存文件。终端约每 20 ms 刷新一次（50 Hz），这不是相机帧率。
+- `help` 列出内部命令，`exit` 或 `quit` 退出。`run`、`rec` 等命令只在 `dsc shell` 内使用，示例源码见 [samples/](samples/)。
 
-**imu-info**
+要检查某一路的帧率，请单独启用该流。双流同时开启时，`run` 使用同一个统计窗口计算两路帧率。
 
-打印检测到的 IMU 型号及其参数。
-
-**eeprom-info**
-
-打印 EEPROM 中的标定型号及其内容。
-
-**calib-export &lt;dir&gt;**
-
-把 shell 中每个启用流的标定导出为 Kalibr `camchain.yaml` 与 `imu.yaml`，放在 `<dir>/<stream>/` 下。native 标定是 EEPROM 的真实标定；rectify 标定给出虚拟的平行立体外参。
-
-**run**
-
-持续输出所有启用的流，并以 50 Hz 打印最新的相机帧与 IMU 数据包，直到 Ctrl-C。
-
-**rec**
-
-按索引范围录制数据，Ctrl-C 结束后写出。
+**导出标定**
 
 ```console
-rec [-c <from:to>] [-i <from:to>] -o <dir>
+dsc-shell>> calib-export ./calib
 ```
 
-- `-c`：录制索引在 `[from, to)` 内的相机帧
-- `-i`：录制索引在 `[from, to)` 内的 IMU 数据包
-- `-o`：输出目录，不存在时创建
+每路启用的流各写一份 `camchain.yaml`。例如上面的双流配置会生成 `calib/native/` 和 `calib/rectify/`。请按图像所属的流和单目分辨率选用标定，不能混用。
 
-索引从 0 开始，统计本次运行开始后该流产生的数据。范围先缓存在内存中，运行结束时写出，因此磁盘不会导致采集丢数据；相机范围受可用内存限制。
+- `cam0` 是左目，`cam1` 是右目。`T_cn_cnm1` 将左目坐标转换到右目坐标。
+- 只有检测到 IMU 时才输出 `imu.yaml` 和 `T_cam_imu`。`T_cam_imu` 的方向是 IMU 到相机。
+- Kalibr 导出只写 4 个畸变系数。要读取针孔模型的全部 8 个系数，请使用 [C API](#47-标定与外参)。
 
-录制 shell 中所有启用的流，输出与流拆分方式一致：
+**录制图像和 IMU**
+
+```console
+dsc-shell>> rec -c 100:110 -i 0:200 -o ./capture
+```
+
+`-c` 选择各启用流的双目帧对，`-i` 选择 IMU 数据包。两者至少指定一个。这里的 `-o` 是必填的输出目录，不是 `dsc shell` 的 IMU 速率。请使用新目录，避免覆盖同名文件。
+
+每次 `rec` 都从 0 开始，按流独立计数。区间包含起点，不包含终点。上例保留每路第 100 至 109 号帧对，以及第 0 至 199 号 IMU 数据包。索引不是时间戳。
+
+**达到指定数量后仍需按 `Ctrl+C` 才会写文件。** 提前停止只保存已采集的部分。录制数据先存在内存中，`-c` 的区间长度不能超过 512 对；两路同时开启时要为两路分别预留内存。
 
 ```text
-<dir>/<stream>/000100_L.nv12, 000100_R.nv12
-<dir>/imu.csv                                 index,timestamp_ns,acc_xyz,gyro_xyz,temp,is_fsync
+capture/
+├── native/     000100_L.nv12, 000100_R.nv12, ...
+├── rectify/    000100_L.nv12, 000100_R.nv12, ...
+└── imu.csv
 ```
 
-文件名中的数字是帧在范围内的索引，因此 `-c 100:110` 会写出 `000100` 到 `000109`。`timestamp_ns` 是相机时钟上的采样时间（纳秒），`is_fsync` 在数据包携带 IMU FSYNC 锚点时 1。
-
-**help / exit**
-
-显示命令列表并退出 shell。
+每个 `.nv12` 文件只含单目像素数据，不含尺寸和时间戳。`imu.csv` 中的 `timestamp_ns` 单位为纳秒；`is_fsync` 为 `1` 表示该采样带有 FSYNC 标记。
 
 ## 4 API 参考
 
 ### 4.1 头文件与链接
 
-同时包含两个头文件，并链接 `libdstereocam`：
+[dstereo_cam.h](include/dstereo_cam.h) 声明 C API。使用预设时，再包含 [dstereo_cam_define.h](include/dstereo_cam_define.h)：
 
 ```c
 #include "dstereo_cam.h"
 #include "dstereo_cam_define.h"
 ```
 
+预设宏使用 GNU C 的指定范围初始化语法。安装 core 后，将 [4.9 的完整示例](#49-完整示例) 保存为 `example.c`，用 GCC 编译：
+
 ```bash
-gcc example.c -ldstereocam -o example
+gcc -std=gnu11 example.c -ldstereocam -o example
+./example
 ```
 
-`dstereo_cam.h` 声明 API；`dstereo_cam_define.h` 提供相机预设和 `DSC_CONFIG` 宏。安装后的头文件在 `/usr/include`，库在默认链接路径中。
+**从 0.2.0-Alpha 迁移**：`DSC_CONFIG` 现在只接收型号、帧率和 IMU 输出速率。原来的 `RAW` 和 `RESIZE` 改用 Native，`RECT` 改用 Rectify。在 `camera_config` 中分别设置两路的尺寸和布局。读取图像或查询相机标定时，传入对应的 `vflow_type`。配置结构和函数签名均有变化，旧程序需要重新编译。
 
 ### 4.2 错误码与生命周期
 
@@ -243,86 +198,57 @@ gcc example.c -ldstereocam -o example
 | `DSC_OK` | 成功 |
 | `DSC_PARAM_ERROR` | 参数或状态非法 |
 | `DSC_UNSUPPORTED` | 不支持的流、布局或操作 |
-| `DSC_NOT_FOUND` | 未找到设备、EEPROM、IMU 或标定 |
+| `DSC_NOT_FOUND` | 未找到双目传感器或未识别到所需的标定数据 |
 | `DSC_HW_ERROR` | 硬件或 I/O 错误 |
-| `DSC_TIMEOUT` | 操作超时 |
-| `DSC_THREAD_CLOSED` | 后台采集线程已停止 |
+| `DSC_TIMEOUT` | 非阻塞读取时队列为空，可稍后重试 |
+| `DSC_THREAD_CLOSED` | 采集尚未启动或已停止 |
 
-正常的生命周期是 `create -> init -> start -> stop -> deinit -> destroy`：
+正常调用顺序：`dsc_create()` → `dsc_init()` → `dsc_start()` → 读取数据 → `dsc_stop()` → `dsc_deinit()` → `dsc_destroy()`。
 
-```c
-dsc_device_t *dev = dsc_create();
-dsc_err_t err = dsc_init(dev, &config);
-if (err == DSC_OK) {
-    err = dsc_start(dev);
-    /* 在这里读取图像与 IMU */
-    dsc_stop(dev);
-    dsc_deinit(dev);
-}
-dsc_destroy(dev);
-```
-
-- `dsc_init()` 沿配置的总线探测 EEPROM 与 IMU，加载标定，并配置相机和 IMU；此时不启动数据流。初始化需要 EEPROM 标定；IMU 探测可选。
-- `dsc_start()` 启动采集。检测到 IMU 时会先等待 IMU FSYNC 握手；没有 IMU 时立即启动。重复调用返回 `DSC_PARAM_ERROR`。
-- `dsc_stop()` 停止采集并等待后台线程退出；未运行时为空操作，之后可再次调用 `dsc_start()`。
-- `dsc_deinit()` 释放所有设备资源，必要时先调用 `dsc_stop()`；句柄仍然有效，可再次初始化。
-- `dsc_destroy()` 释放句柄。调用前应先 `dsc_stop()` 或 `dsc_deinit()`；在后台线程仍在运行时销毁句柄属于未定义行为。
+- `dsc_init()` 探测设备并加载标定，不启动采集。即使只开 Native，也必须有有效标定。未检测到 IMU 不影响相机初始化。
+- 初始化成功后可以直接查询标定，不必调用 `dsc_start()`。若要更改出流配置，先调用 `dsc_deinit()`，再用新配置初始化。
+- `dsc_deinit()` 会在必要时停止采集，释放设备资源，但保留句柄。最后用 `dsc_destroy()` 释放句柄。不要在后台线程仍运行时销毁句柄。
 
 ### 4.3 配置
 
-`dsc_config_t` 由五部分组成：
+**先选预设，再改需要的字段。** `DSC_CONFIG(device, fps, odr)` 根据 `dsc_platform()` 返回的编译平台和型号生成 `dsc_config_t`。如果平台与型号的组合不存在，宏会打印错误并调用 `exit(1)`。
 
-| 字段 | 内容 |
-| --- | --- |
-| `camera_config` | 相机总线与地址、传感器尺寸与时序、效果库、帧率、两路流设置与布局、FSYNC 相机 |
-| `imu_config` | IMU 总线与地址、ODR、加速度计/陀螺仪量程、滤波器带宽 |
-| `eeprom_config` | EEPROM 总线与地址、可选的原始 `.bin` 镜像文件 |
-| `camera_fifo` | 相机帧队列深度与队列满策略 |
-| `imu_fifo` | IMU 数据包队列深度与队列满策略 |
-
-**相机配置**（`dsc_camera_config_t`）
-
-- `bus[]` / `bus_num`：相机可用的 I2C 总线，前 `bus_num` 项有效（最多 32）。
-- `left_addr`、`right_addr`：左右目相机的 I2C 地址。
-- `bus_mipi_rx[]`、`bus_reset_gpio[]`：与 `bus[]` 同下标的映射；`0xFF` / `-1` 表示未配置。
-- `sensor_width`、`sensor_height`、`line_length`、`frame_length`：传感器时序。
-- `tuning_file`：ISP 效果库名称或路径。`NULL` 表示不加载（相机后端会映射成 `disable`）；平台预设对 S100/S600 选择效果库，对 X5 使用 `NULL`。
-- `fps`：输出帧率。
-- `native_vflow_enable`、`native_output_width`、`native_output_height`、`native_stereo_layout`：native 流设置。
-- `rectify_vflow_enable`、`rectify_output_width`、`rectify_output_height`、`rectify_stereo_layout`：rectify 流设置。
-- `fsync_camera`：IMU FSYNC 信号挂载在哪一目的 LPWM 上。
-
-**IMU 配置**（`dsc_imu_config_t`）
-
-- `bus[]` / `bus_num`：IMU 可用的 I2C 总线；`bus_num = 0` 表示禁用 IMU 探测。
-- `addr`：IMU 的 I2C 地址。
-- `odr_hz`：输出速率，单位 Hz（例如 200 或 500）。
-- `accel_fsr_g`、`gyro_fsr_dps`：加速度计与陀螺仪量程。
-- `bw_sel`：加速度计/陀螺仪共用的 UI 滤波器带宽选择；详见 `dsc_get_imu_info()`。
-
-**EEPROM 配置**（`dsc_eeprom_config_t`）
-
-- `bus[]` / `bus_num`：EEPROM 可用的 I2C 总线；`bus_num = 0` 表示禁用探测。
-- `addr`：EEPROM 的 I2C 地址（通常为 `0x50`）。
-- `from_file`：可选的原始 `.bin` EEPROM 镜像；文件偏移 N 处的字节即 EEPROM 地址 N 处的字节。`NULL` 或 `""` 表示仍从 I2C EEPROM 读取。
-
-**FIFO 配置**（`dsc_fifo_config_t`）
-
-- `depth`：保留的数据条数。
-- `mode`：队列满时，`DSC_FIFO_DROP_OLD` 丢弃最旧数据，`DSC_FIFO_DROP_NEW` 拒绝新数据。
-
-**预设**
-
-`DSC_CONFIG(device, fps, odr)` 会根据库编译时确定的平台（`dsc_platform()`）和给定型号展开预设。预设会填满所有字段；可在返回的 `dsc_config_t` 上修改尺寸、布局等：
+与 `dsc shell` 不同，C 预设默认开启两路流，均不拼接。下面的配置让 A1P 输出 1088×1280 的原生左右图，同时把矫正后的两张 640×480 图像上下拼成 640×960：
 
 ```c
 dsc_config_t cfg = DSC_CONFIG("A1P", 30, 200);
-cfg.camera_config.native_output_width = 544;
-cfg.camera_config.native_output_height = 448;
-cfg.camera_config.rectify_output_width = 544;
-cfg.camera_config.rectify_output_height = 448;
-cfg.camera_config.rectify_stereo_layout = DSC_STEREO_LAYOUT_NONE;
+cfg.camera_config.rectify_output_width = 640;
+cfg.camera_config.rectify_output_height = 480;
+cfg.camera_config.rectify_stereo_layout = DSC_STEREO_LAYOUT_TOP_BOTTOM;
 ```
+
+只需一路时，将另一路的 `native_vflow_enable` 或 `rectify_vflow_enable` 设为 `false`。两路都关闭会使 `dsc_init()` 返回 `DSC_PARAM_ERROR`。
+
+**相机 `camera_config`**（`dsc_camera_config_t`）
+
+- `native_output_width` / `native_output_height` 和 `rectify_output_width` / `rectify_output_height` 分别指定两路流的单目尺寸。`native_stereo_layout` 和 `rectify_stereo_layout` 分别指定[拼接方式](#45-读取图像)。
+- `fps` 是两路共用的帧率，必须为正数。`sensor_width`、`sensor_height` 是传感器输入尺寸，`line_length`、`frame_length` 是时序参数。调整输出分辨率时无需改动它们。
+- `bus[]` 的前 `bus_num` 项是候选 I2C 总线号，最多 32 项。`left_addr` 和 `right_addr` 分别是左右目地址。
+- `bus_mipi_rx[]` 和 `bus_reset_gpio[]` 以**实际总线号**为下标。例如 `bus[0] = 4` 时查 `bus_mipi_rx[4]`。`0xFF` 表示未配置 MIPI RX，`-1` 表示不控制复位 GPIO。
+- `tuning_file` 指定 ISP 调优库。S100 和 S600 的预设使用 `lib_sc132gs_linear.so`，X5 使用 `NULL`，即不加载。
+- `fsync_camera` 指定哪一目的 LPWM 触发沿用于 IMU 同步。
+
+**IMU `imu_config`**（`dsc_imu_config_t`）
+
+- `bus[]` 和 `addr` 指定候选总线和 I2C 地址。`bus_num = 0` 禁用 IMU 探测。
+- `odr_hz` 必须使用对应 IMU 的输出速率。ICM-42688-P 可选 `200`、`500` Hz；ICM-42607-C 可选 `25`、`50`、`100`、`200`、`400`、`800`、`1600` Hz。
+- `accel_fsr_g` 和 `gyro_fsr_dps` 分别设置加速度计和陀螺仪量程。`bw_sel` 是两者共用的滤波器带宽档位，具体取值见 `dsc_get_imu_info()`。
+
+**标定来源 `eeprom_config`**（`dsc_eeprom_config_t`）
+
+- `from_file` 为 `NULL` 或 `""` 时，SDK 按 `bus[]` 顺序探测前 `bus_num` 条总线，地址由 `addr` 指定（通常为 `0x50`）。`bus_num = 0` 会跳过硬件探测。
+- 要从文件加载标定，在 `dsc_init()` 前设置 `cfg.eeprom_config.from_file = "/path/to/eeprom.bin";`。文件必须是原始 EEPROM 镜像，文件偏移 N 对应 EEPROM 地址 N。`calib-export` 导出的 YAML 不能作为输入。
+- 指定文件后，读取失败不会回退到硬件 EEPROM。镜像只替代标定数据源，仍需连接双目相机。
+
+**队列 `camera_fifo` 和 `imu_fifo`**（`dsc_fifo_config_t`）
+
+- `camera_fifo.depth` 是每个图像队列的容量，最小为 2。`imu_config.bus_num > 0` 时，`imu_fifo.depth` 也必须至少为 2。预设分别缓存 4 对图像和 1024 个 IMU 数据包（带 IMU 的型号）。
+- `mode` 决定队列满时的处理方式。预设使用 `DSC_FIFO_DROP_OLD` 丢弃最旧的数据；`DSC_FIFO_DROP_NEW` 则保留队列中的数据，拒绝新数据。
 
 ### 4.4 启动与停止数据流
 
@@ -331,7 +257,9 @@ dsc_err_t dsc_start(dsc_device_t *dev);
 void      dsc_stop(dsc_device_t *dev);
 ```
 
-`dsc_start()` 启动所有启用的流和 IMU 采集；`dsc_stop()` 停止它们并回收后台线程。两路流与 IMU 一起启动、一起停止。
+`dsc_start()` 为所有启用的流启动后台采集。返回 `DSC_OK` 不代表已有图像。检测到 IMU 时，相机线程会等待 FSYNC 握手；没有 IMU 时跳过这一步。采集中再次调用 `dsc_start()` 会返回 `DSC_PARAM_ERROR`。
+
+`dsc_stop()` 停止采集并等待线程退出。正常停止后可再次启动。若后台线程报错，请先调用 `dsc_deinit()`，再重新初始化。
 
 ### 4.5 读取图像
 
@@ -363,12 +291,28 @@ dsc_err_t dsc_get_stereo_frame_nv12(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t *image);
 ```
 
-- `vflow_type` 为 `DSC_VFLOW_TYPE_NATIVE` 或 `DSC_VFLOW_TYPE_RECTIFY`。
-- 两个读取函数都是非阻塞的；先用对应的 `dsc_available_*` 查询，计数为 0 表示当前没有排队帧。队列为空时读取返回 `DSC_TIMEOUT`；流未启用时返回 `DSC_PARAM_ERROR`。
-- 成功时，返回的每个 `data` 指针归调用方所有，必须用 `free()` 释放。
-- `timestamp_ns` 是相机时钟上的采集时间戳。
-- `dsc_get_stereo_frame_nv12()` 要求 stitch 布局不为 `DSC_STEREO_LAYOUT_NONE`，否则返回 `DSC_PARAM_ERROR`。
-- 布局：`NONE`、`LEFT_RIGHT`、`RIGHT_LEFT`、`TOP_BOTTOM`、`BOTTOM_TOP`。水平布局宽度翻倍、高度不变；垂直布局高度翻倍、宽度不变。
+`vflow_type` 取 `DSC_VFLOW_TYPE_NATIVE` 或 `DSC_VFLOW_TYPE_RECTIFY`。开启拼接后，SDK 仍保留左右目分离帧。帧对和拼接图分别排队，读取其中一个不会从另一个队列移除数据。
+
+**读取和释放**
+
+- 读取函数不阻塞。采集中，队列为空时返回 `DSC_TIMEOUT`；读取未启用的流或未开启的拼接输出时返回 `DSC_PARAM_ERROR`。只在 `DSC_OK` 时使用输出缓冲区。
+- `dsc_available_frames()` 返回帧对数，`dsc_available_stereo_frames()` 返回拼接图数。计数是瞬时值，设备未启动或发生故障时也会返回 0。需要区分原因时，检查读取函数的返回值。
+- 每张图占 `width × height × 3 / 2` 字节。成功读取后，调用方要分别执行 `free(left.data)` 和 `free(right.data)`，或对拼接图执行 `free(image.data)`。
+
+**拼接布局**
+
+`DSC_STEREO_LAYOUT_NONE` 只输出分离帧。以下布局均以单目 `W × H` 为输入：
+
+| `dsc_stereo_layout_t` | 排列顺序 | 拼接尺寸 |
+| --- | --- | --- |
+| `DSC_STEREO_LAYOUT_LEFT_RIGHT` | 左图在左，右图在右 | `2W × H` |
+| `DSC_STEREO_LAYOUT_RIGHT_LEFT` | 右图在左，左图在右 | `2W × H` |
+| `DSC_STEREO_LAYOUT_TOP_BOTTOM` | 左图在上，右图在下 | `W × 2H` |
+| `DSC_STEREO_LAYOUT_BOTTOM_TOP` | 右图在上，左图在下 | `W × 2H` |
+
+**图像时间戳**
+
+左右目分别保留各自的 `timestamp_ns`。SDK 用 LPWM 触发沿与帧起始时刻的中点估算曝光中点。若帧起始时间不晚于触发时间，则使用触发时间；触发时间无效时返回 0。拼接图的时间戳取左右目时间戳的中点。
 
 ### 4.6 读取 IMU 数据
 
@@ -389,10 +333,15 @@ const char *dsc_get_imu_name(dsc_device_t *dev);
 const char *dsc_get_imu_info(dsc_device_t *dev);
 ```
 
-- `dsc_available_imu()` 返回当前队列深度；0 表示没有 IMU 或当前没有排队数据。
-- `dsc_get_imu_packet()` 为非阻塞；队列为空时返回 `DSC_TIMEOUT`，没有可用 IMU 时返回 `DSC_PARAM_ERROR`。
-- `timestamp_ns` 在相机时钟上，已扣除已知的 IMU 滤波延迟。
-- `dsc_get_imu_name()` 与 `dsc_get_imu_info()` 返回静态字符串；未检测到 IMU 时返回 `NULL`。
+初始化后用 `dsc_get_imu_name()` 判断是否检测到 IMU。它与 `dsc_get_imu_info()` 返回的字符串均无须释放。未检测到 IMU 时，两者都返回 `NULL`。
+
+`dsc_available_imu()` 返回当前排队的数据包数。采集中调用 `dsc_get_imu_packet()` 不会阻塞。队列为空时返回 `DSC_TIMEOUT`，没有可用 IMU 时返回 `DSC_PARAM_ERROR`。
+
+**IMU 时间戳**
+
+- `is_fsync` 表示该采样是否携带 FSYNC 标记。SDK 以 `fsync_camera` 对应的 LPWM 触发沿为同步基准，而不是图像的曝光中点。
+- `timestamp_ns` 是相机时钟上的采样时间，单位为纳秒。若加速度计和陀螺仪有相同且已知的滤波群延迟，SDK 会在输出前扣除这段延迟；否则不补偿。应用层不要重复扣除。
+- 图像和 IMU 时间戳代表不同的采样时刻。直接相减不能测出传输延迟。
 
 ### 4.7 标定与外参
 
@@ -419,7 +368,12 @@ typedef struct dsc_calibration_s{
 }dsc_calibration_t;
 ```
 
-矩阵均按行主序存储。外参是以传感器到参考系变换表示的绝对位姿：`p_reference = R * p_sensor + T`。EEPROM 选择初始参考系。矫正会保留该参考系，但把相机位姿替换为虚拟的平行立体位姿；请使用与所读图像一致的流（`NATIVE` 或 `RECTIFY`）的标定。
+**按出图流读取标定。** `dsc_init()` 为每路启用的流分别保存标定。即使两路输出尺寸相同，也不要把 Native 的内参用于 Rectify。
+
+- `DSC_VFLOW_TYPE_NATIVE`：保留镜头的畸变模型和物理相机位姿。SDK 已按实际裁剪和缩放调整焦距、主点及内参矩阵 `K`。
+- `DSC_VFLOW_TYPE_RECTIFY`：返回虚拟平行相机的内外参。相机光心位置不变，坐标轴随矫正旋转。模型为 `DSC_DIST_PINHOLE`，畸变系数全为 0，不需要再次去畸变。
+
+矩阵按行主序存储。`fx`、`fy`、`cx`、`cy` 的单位是像素，坐标以各自的单目图像为准。`dsc_calibration_t` 中的每组 `R`、`T` 将传感器坐标转换到公共参考系：`p_reference = R * p_sensor + T`。初始参考系由 EEPROM 驱动选择。
 
 ```c
 dsc_err_t dsc_get_camera_intrinsics(
@@ -443,65 +397,76 @@ const char *dsc_get_eeprom_name(dsc_device_t *dev);
 const char *dsc_get_eeprom_info(dsc_device_t *dev);
 ```
 
-- 标定查询在 `dsc_init()` 之后有效，无论采集正在运行还是空闲。
-- `cam_idx` 为 `DSC_CAMERA_LEFT_IDX` 或 `DSC_CAMERA_RIGHT_IDX`。
-- `dsc_get_relative_R()` / `dsc_get_relative_T()` 返回 `p_to = R * p_from + T`；参考系为 `DSC_REF_CAMERA_RIGHT`、`DSC_REF_CAMERA_LEFT` 和 `DSC_REF_IMU`。
-- `dsc_convert_calibration()` 把指定设备的位姿设为 `(ref_R, ref_T)`，并对该流其余位姿应用同一刚体变换，保持相对位姿不变。它只影响该流后续的标定与外参查询；另一路流、输出图像和矫正网格不变。重新初始化后此次转换不再保留。
-- `dsc_get_eeprom_name()` / `dsc_get_eeprom_info()` 返回静态字符串；未检测到受支持的 EEPROM 时返回 `NULL`。
-- `camera_install_angle` 是安装旋转角度（90 的倍数）。
+- 带 `vflow_type` 的标定接口只能操作已启用的流。对未启用的流调用会返回 `DSC_PARAM_ERROR`。`cam_idx` 取 `DSC_CAMERA_LEFT_IDX` 或 `DSC_CAMERA_RIGHT_IDX`。
+- `dsc_get_relative_R()` 和 `dsc_get_relative_T()` 将 `from_frame` 中的点转换到 `to_frame`：`p_to = R * p_from + T`。例如，左目到右目依次传入 `DSC_REF_CAMERA_LEFT`、`DSC_REF_CAMERA_RIGHT`。只有模组具备 IMU 标定时才使用 `DSC_REF_IMU`。
+- `dsc_convert_calibration()` 把指定传感器在新参考系下的位姿设为 `(ref_R, ref_T)`，保持传感器之间的相对位姿不变。只影响所选流后续的标定查询，不改变图像、矫正网格或另一路的标定。重新初始化后，此次转换失效。
+- `dsc_get_eeprom_name()` 和 `dsc_get_eeprom_info()` 返回静态字符串；未识别出标定格式时返回 `NULL`。
+- `camera_install_angle` 是顺时针安装旋转角，单位为度，取 90 的整数倍。
 
 ### 4.8 版本与平台信息
 
 ```c
-const char *dsc_version(void);   /* 例如 "0.2.0"；静态分配，请勿释放 */
-const char *dsc_platform(void);  /* 例如 "RDKX5"、"RDKS100"、"RDKS600" */
+const char *dsc_version(void);
+const char *dsc_platform(void);
 ```
 
+两者分别返回当前加载的库版本和编译平台（`RDKX5`、`RDKS100` 或 `RDKS600`）。不要修改或释放返回的字符串。
+
 ### 4.9 完整示例
+
+下面的程序使用 [4.3 的双流配置](#43-配置)，从 Native 读取一对左右图，从 Rectify 读取一张上下拼接图。程序最多轮询约 5 秒，分别检查两次读取的结果。两路独立排队，不能仅凭读取顺序判断它们是否来自同一次曝光。
 
 ```c
 #include "dstereo_cam.h"
 #include "dstereo_cam_define.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 int main(void)
 {
+    const dsc_vflow_type_t native = DSC_VFLOW_TYPE_NATIVE;
+    const dsc_vflow_type_t rectify = DSC_VFLOW_TYPE_RECTIFY;
     dsc_config_t cfg = DSC_CONFIG("A1P", 30, 200);
-    cfg.camera_config.native_output_width = 544;
-    cfg.camera_config.native_output_height = 448;
-    cfg.camera_config.rectify_vflow_enable = false;
+    cfg.camera_config.rectify_output_width = 640;
+    cfg.camera_config.rectify_output_height = 480;
+    cfg.camera_config.rectify_stereo_layout = DSC_STEREO_LAYOUT_TOP_BOTTOM;
 
     dsc_device_t *dev = dsc_create();
-    if (dsc_init(dev, &cfg) != DSC_OK) {
-        fprintf(stderr, "init failed\n");
-        dsc_destroy(dev);
-        return 1;
-    }
-    if (dsc_start(dev) != DSC_OK) {
-        fprintf(stderr, "start failed\n");
-        dsc_deinit(dev);
-        dsc_destroy(dev);
-        return 1;
+    if (!dev) return 1;
+
+    dsc_err_t err = dsc_init(dev, &cfg);
+    if (err != DSC_OK) goto done;
+    err = dsc_start(dev);
+    if (err != DSC_OK) goto done;
+
+    for (int i = 0; i < 500; ++i) {
+        if (dsc_available_frames(dev, native) &&
+            dsc_available_stereo_frames(dev, rectify)) break;
+        usleep(10000);
     }
 
-    while (dsc_available_frames(dev, DSC_VFLOW_TYPE_NATIVE) == 0) {
-        /* wait for a frame pair */
-    }
-    dsc_image_nv12_t left, right;
-    if (dsc_get_frame_nv12(dev, DSC_VFLOW_TYPE_NATIVE, &left, &right) == DSC_OK) {
-        printf("left %ux%u ts=%llu; right %ux%u ts=%llu\n",
-               left.width, left.height, (unsigned long long)left.timestamp_ns,
-               right.width, right.height, (unsigned long long)right.timestamp_ns);
-        free(left.data);
-        free(right.data);
-    }
+    dsc_image_nv12_t left, right, stitched;
+    err = dsc_get_frame_nv12(dev, native, &left, &right);
+    if (err != DSC_OK) goto done;
+    printf("Native: left %ux%u, right %ux%u\n",
+           left.width, left.height, right.width, right.height);
+    free(left.data);
+    free(right.data);
 
+    err = dsc_get_stereo_frame_nv12(dev, rectify, &stitched);
+    if (err != DSC_OK) goto done;
+    printf("Rectify: %ux%u, timestamp %llu ns\n", stitched.width,
+           stitched.height, (unsigned long long)stitched.timestamp_ns);
+    free(stitched.data);
+
+done:
+    if (err != DSC_OK) fprintf(stderr, "DSC error: %d\n", (int)err);
     dsc_stop(dev);
     dsc_deinit(dev);
     dsc_destroy(dev);
-    return 0;
+    return err == DSC_OK ? 0 : 1;
 }
 ```
 
-更完整的程序见 [samples/](samples/)，包括 `dsc` 前端、帧录制与标定导出。
+[编译和运行](#41-头文件与链接)后，Native 应显示左右目各 1088×1280，Rectify 应显示 640×960。连续采集、录制和标定导出的实现见 [samples/](samples/)。

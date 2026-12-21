@@ -196,6 +196,9 @@ confirm:
 	    printf '  %s%s%s\n\n' "$$D" "$$L" "$$R"; \
 	    printf '    %sCheck that the build platform matches the platform you will run on.%s\n\n' \
 	        "$$Y" "$$R"; \
+	    printf '    If you want to build for RDK X5, run:   %smake RDKX5%s\n' "$$C" "$$R"; \
+	    printf '    If you want to build for RDK S100, run: %smake RDKS100%s\n' "$$C" "$$R"; \
+	    printf '    If you want to build for RDK S600, run: %smake RDKS600%s\n\n' "$$C" "$$R"; \
 	    printf '    %sBuild?%s [Y/n] ' "$$B" "$$R"; \
 	} >&2; \
 	read -r a || exit 1; \
