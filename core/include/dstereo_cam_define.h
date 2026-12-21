@@ -257,7 +257,28 @@
     .imu_fifo    = { .depth = 1024, .mode = DSC_FIFO_DROP_OLD },            \
 }
 
-#define DSC_CONFIG_RDKS100_YG_U211A(fps_, odr_) DSC_CONFIG_RDKS100_GS130W(fps_, odr_)
+#define DSC_CONFIG_RDKS100_YG_U211A(fps_, odr_) {                           \
+    .camera_config = {                                                      \
+        .bus = {1, 2}, .bus_num = 2,                                        \
+        .left_addr = 0x33, .right_addr = 0x32,                              \
+        .sensor_width = 1088, .sensor_height = 1280,                        \
+        .fps = (fps_), .line_length = 1400, .frame_length = 1500,           \
+        .tuning_file = "lib_sc132gs_linear.so",                             \
+        .native_vflow_enable = true, .rectify_vflow_enable = true,          \
+        .native_output_width = 1280, .native_output_height = 1088,          \
+        .rectify_output_width = 1280, .rectify_output_height = 1088,        \
+        .bus_mipi_rx    = { [0] = 0xFF, [1] = 0, [2] = 1, [3 ... 31] = 0xFF }, \
+        .bus_reset_gpio = { [0] = -1, [1] = 502, [2] = 494, [3 ... 31] = -1 }, \
+        .fsync_camera = DSC_CAMERA_RIGHT_IDX,                               \
+    },                                                                      \
+    .imu_config = {                                                         \
+        .bus_num = 0, .addr = 0x68,                                         \
+        .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
+        .bw_sel = 1,                                                        \
+    },                                                                      \
+    .eeprom_config = { .bus = {1, 2}, .bus_num = 2, .addr = 0x50 },         \
+    .camera_fifo = { .depth = 4, .mode = DSC_FIFO_DROP_OLD },               \
+}
 
 #define DSC_CONFIG_RDKS600_GS130W(fps_, odr_) {     \
     .camera_config = {                                                      \
@@ -353,6 +374,27 @@
     .imu_fifo    = { .depth = 1024, .mode = DSC_FIFO_DROP_OLD },            \
 }
 
-#define DSC_CONFIG_RDKS600_YG_U211A(fps_, odr_) DSC_CONFIG_RDKS600_GS130W(fps_, odr_)
+#define DSC_CONFIG_RDKS600_YG_U211A(fps_, odr_) {                           \
+    .camera_config = {                                                      \
+        .bus = {4, 5}, .bus_num = 2,                                        \
+        .left_addr = 0x33, .right_addr = 0x32,                              \
+        .sensor_width = 1088, .sensor_height = 1280,                        \
+        .fps = (fps_), .line_length = 1400, .frame_length = 1500,           \
+        .tuning_file = "lib_sc132gs_linear.so",                             \
+        .native_vflow_enable = true, .rectify_vflow_enable = true,          \
+        .native_output_width = 1280, .native_output_height = 1088,          \
+        .rectify_output_width = 1280, .rectify_output_height = 1088,        \
+        .bus_mipi_rx    = { [0 ... 3] = 0xFF, [4] = 4, [5] = 5, [6 ... 31] = 0xFF }, \
+        .bus_reset_gpio = { [0 ... 3] = -1, [4] = 411, [5] = 412, [6 ... 31] = -1 }, \
+        .fsync_camera = DSC_CAMERA_RIGHT_IDX,                               \
+    },                                                                      \
+    .imu_config = {                                                         \
+        .bus_num = 0, .addr = 0x68,                                         \
+        .odr_hz = (odr_), .accel_fsr_g = 16, .gyro_fsr_dps = 2000,          \
+        .bw_sel = 1,                                                        \
+    },                                                                      \
+    .eeprom_config = { .bus = {4, 5}, .bus_num = 2, .addr = 0x50 },         \
+    .camera_fifo = { .depth = 4, .mode = DSC_FIFO_DROP_OLD },               \
+}
 
 #endif /* DSTEREO_CAM_DEFINE_H */

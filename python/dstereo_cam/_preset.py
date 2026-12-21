@@ -249,7 +249,32 @@ def DSC_CONFIG_RDKS100_A1P(fps, odr):
     return values
 
 def DSC_CONFIG_RDKS100_YG_U211A(fps, odr):
-    return DSC_CONFIG_RDKS100_GS130W(fps, odr)
+    values = config()
+    values["camera_config"].update(
+        bus=[1, 2], left_addr=0x33, right_addr=0x32,
+        sensor_width=1088, sensor_height=1280, fps=fps,
+        line_length=1400, frame_length=1500,
+        tuning_file="lib_sc132gs_linear.so",
+        native_vflow_enable=True,
+        native_output_width=1280, native_output_height=1088,
+        rectify_vflow_enable=True,
+        rectify_output_width=1280, rectify_output_height=1088,
+        native_stereo_layout=StereoLayout.NONE,
+        rectify_stereo_layout=StereoLayout.NONE,
+        bus_mipi_rx={1: 0, 2: 1},
+        bus_reset_gpio={1: 502, 2: 494},
+        fsync_camera=CameraIndex.RIGHT,
+    )
+    values["imu_config"].update(
+        bus=[], addr=0x68,
+        odr_hz=odr,
+        accel_fsr_g=16, gyro_fsr_dps=2000,
+        bw_sel=1,
+    )
+    values["eeprom_config"].update(bus=[1, 2], addr=0x50, from_file=None)
+    values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
+    values["imu_fifo"].update(depth=0, mode=FifoMode.DROP_NEW)
+    return values
 
 def DSC_CONFIG_RDKS600_GS130W(fps, odr):
     values = config()
@@ -364,7 +389,32 @@ def DSC_CONFIG_RDKS600_A1P(fps, odr):
     return values
 
 def DSC_CONFIG_RDKS600_YG_U211A(fps, odr):
-    return DSC_CONFIG_RDKS600_GS130W(fps, odr)
+    values = config()
+    values["camera_config"].update(
+        bus=[4, 5], left_addr=0x33, right_addr=0x32,
+        sensor_width=1088, sensor_height=1280, fps=fps,
+        line_length=1400, frame_length=1500,
+        tuning_file="lib_sc132gs_linear.so",
+        native_vflow_enable=True,
+        native_output_width=1280, native_output_height=1088,
+        rectify_vflow_enable=True,
+        rectify_output_width=1280, rectify_output_height=1088,
+        native_stereo_layout=StereoLayout.NONE,
+        rectify_stereo_layout=StereoLayout.NONE,
+        bus_mipi_rx={4: 4, 5: 5},
+        bus_reset_gpio={4: 411, 5: 412},
+        fsync_camera=CameraIndex.RIGHT,
+    )
+    values["imu_config"].update(
+        bus=[], addr=0x68,
+        odr_hz=odr,
+        accel_fsr_g=16, gyro_fsr_dps=2000,
+        bw_sel=1,
+    )
+    values["eeprom_config"].update(bus=[4, 5], addr=0x50, from_file=None)
+    values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
+    values["imu_fifo"].update(depth=0, mode=FifoMode.DROP_NEW)
+    return values
 
 
 PRESETS = {
