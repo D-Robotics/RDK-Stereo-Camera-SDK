@@ -131,6 +131,11 @@ def DSC_CONFIG_RDKX5_A1P(fps, odr):
     values["imu_fifo"].update(depth=1024, mode=FifoMode.DROP_OLD)
     return values
 
+def DSC_CONFIG_RDKX5_YG_U211A(fps, odr):
+    values = DSC_CONFIG_RDKX5_GS130W(fps, odr)
+    values["camera_config"]["bus"] = [6, 4]
+    return values
+
 def DSC_CONFIG_RDKS100_GS130W(fps, odr):
     values = config()
     values["camera_config"].update(
@@ -242,6 +247,9 @@ def DSC_CONFIG_RDKS100_A1P(fps, odr):
     values["camera_fifo"].update(depth=4, mode=FifoMode.DROP_OLD)
     values["imu_fifo"].update(depth=1024, mode=FifoMode.DROP_OLD)
     return values
+
+def DSC_CONFIG_RDKS100_YG_U211A(fps, odr):
+    return DSC_CONFIG_RDKS100_GS130W(fps, odr)
 
 def DSC_CONFIG_RDKS600_GS130W(fps, odr):
     values = config()
@@ -355,20 +363,26 @@ def DSC_CONFIG_RDKS600_A1P(fps, odr):
     values["imu_fifo"].update(depth=1024, mode=FifoMode.DROP_OLD)
     return values
 
+def DSC_CONFIG_RDKS600_YG_U211A(fps, odr):
+    return DSC_CONFIG_RDKS600_GS130W(fps, odr)
+
 
 PRESETS = {
     ("RDKX5", "GS130W"): DSC_CONFIG_RDKX5_GS130W,
     ("RDKX5", "GS130WI"): DSC_CONFIG_RDKX5_GS130WI,
     ("RDKX5", "A1"): DSC_CONFIG_RDKX5_A1,
     ("RDKX5", "A1P"): DSC_CONFIG_RDKX5_A1P,
+    ("RDKX5", "YG_U211A"): DSC_CONFIG_RDKX5_YG_U211A,
     ("RDKS100", "GS130W"): DSC_CONFIG_RDKS100_GS130W,
     ("RDKS100", "GS130WI"): DSC_CONFIG_RDKS100_GS130WI,
     ("RDKS100", "A1"): DSC_CONFIG_RDKS100_A1,
     ("RDKS100", "A1P"): DSC_CONFIG_RDKS100_A1P,
+    ("RDKS100", "YG_U211A"): DSC_CONFIG_RDKS100_YG_U211A,
     ("RDKS600", "GS130W"): DSC_CONFIG_RDKS600_GS130W,
     ("RDKS600", "GS130WI"): DSC_CONFIG_RDKS600_GS130WI,
     ("RDKS600", "A1"): DSC_CONFIG_RDKS600_A1,
     ("RDKS600", "A1P"): DSC_CONFIG_RDKS600_A1P,
+    ("RDKS600", "YG_U211A"): DSC_CONFIG_RDKS600_YG_U211A,
 }
 
 
