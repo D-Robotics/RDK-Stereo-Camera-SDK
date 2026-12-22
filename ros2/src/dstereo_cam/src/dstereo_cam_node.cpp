@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -220,6 +221,7 @@ private:
 
   void camera_callback();
   void imu_callback();
+  void publish_imu(const dsc_imu_packet_t & packet);
   void publish_stream(Stream & stream);
   void release_stream(Stream & stream);
 
@@ -245,7 +247,7 @@ private:
   bool native_calibration_valid_ = false;
   bool rectify_calibration_valid_ = false;
 
-  bool stamp_offset_valid_ = false;
+  std::once_flag stamp_offset_once_;
   int64_t stamp_offset_ns_ = 0;
 
   Stream streams_[kStreams];
@@ -253,6 +255,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_publisher_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> tf_broadcaster_;
   rclcpp::TimerBase::SharedPtr camera_timer_;
+  rclcpp::CallbackGroup::SharedPtr imu_group_;
   rclcpp::TimerBase::SharedPtr imu_timer_;
 };
 
@@ -510,10 +513,9 @@ void DstereoCamNode::publish_static_transforms()
 
 rclcpp::Time DstereoCamNode::device_stamp(uint64_t device_nanoseconds)
 {
-  if (!stamp_offset_valid_) {
+  std::call_once(stamp_offset_once_, [this, device_nanoseconds]() {
     stamp_offset_ns_ = now().nanoseconds() - static_cast<int64_t>(device_nanoseconds);
-    stamp_offset_valid_ = true;
-  }
+  });
   return rclcpp::Time(static_cast<int64_t>(device_nanoseconds) + stamp_offset_ns_);
 }
 
@@ -606,15 +608,17 @@ void DstereoCamNode::camera_callback()
 
 void DstereoCamNode::imu_callback()
 {
-  if (!imu_present_ || dsc_available_imu(device_) <= 0) {
-    return;
+  for (auto pending = dsc_available_imu(device_); pending > 0; --pending) {
+    dsc_imu_packet_t packet = {};
+    if (dsc_get_imu_packet(device_, &packet) != DSC_OK) {
+      return;
+    }
+    publish_imu(packet);
   }
+}
 
-  dsc_imu_packet_t packet = {};
-  if (dsc_get_imu_packet(device_, &packet) != DSC_OK) {
-    return;
-  }
-
+void DstereoCamNode::publish_imu(const dsc_imu_packet_t & packet)
+{
   sensor_msgs::msg::Imu message;
   message.header.stamp = device_stamp(packet.timestamp_ns);
   message.header.frame_id = kImuFrame;
@@ -643,7 +647,8 @@ void DstereoCamNode::start()
 
   camera_timer_ = create_wall_timer(kCameraPeriod, [this]() {camera_callback();});
   if (imu_present_) {
-    imu_timer_ = create_wall_timer(kImuPeriod, [this]() {imu_callback();});
+    imu_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    imu_timer_ = create_wall_timer(kImuPeriod, [this]() {imu_callback();}, imu_group_);
   }
 }
 
@@ -678,7 +683,9 @@ int main(int argc, char ** argv)
   try {
     auto node = std::make_shared<dstereo_cam::DstereoCamNode>();
     node->start();
-    rclcpp::spin(node);
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+    executor.add_node(node);
+    executor.spin();
   } catch (const std::exception & error) {
     RCLCPP_ERROR(rclcpp::get_logger("dstereo_cam"), "%s", error.what());
     status = 1;
