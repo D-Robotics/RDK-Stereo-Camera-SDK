@@ -22,7 +22,7 @@
 | 型号 | 说明 | RDK X5 | RDK S100 | RDK S600 |
 | --- | --- | --- | --- | --- |
 | GS130W | 双目 SC132GS，无 IMU，横版 1280×1088，80 mm 基线 | 支持 | 支持 | 支持 |
-| GS130WI | 双目 SC132GS，IMU 型号 ICM42688-P，竖版 1088×1280，70 mm 基线 | 支持 | 支持 | 支持 |
+| GS130WI | 双目 SC132GS，IMU 型号 ICM-42688-P，竖版 1088×1280，70 mm 基线 | 支持 | 支持 | 支持 |
 | A1 | 无 IMU 的 A1P | 支持 | 支持 | 支持 |
 | A1P | 双目 SC132GS，IMU 型号 ICM-42607-C，竖版 1088×1280，70 mm 基线 | 支持 | 支持 | 支持 |
 
@@ -197,7 +197,7 @@ gcc -std=gnu11 example.c -ldstereocam -o example
 | --- | --- |
 | `DSC_OK` | 成功 |
 | `DSC_PARAM_ERROR` | 参数或状态非法 |
-| `DSC_UNSUPPORTED` | 不支持的流、布局或操作 |
+| `DSC_UNSUPPORTED` | 不支持的配置或操作 |
 | `DSC_NOT_FOUND` | 未找到双目传感器或未识别到所需的标定数据 |
 | `DSC_HW_ERROR` | 硬件或 I/O 错误 |
 | `DSC_TIMEOUT` | 非阻塞读取时队列为空，可稍后重试 |
@@ -312,7 +312,7 @@ dsc_err_t dsc_get_stereo_frame_nv12(
 
 **图像时间戳**
 
-左右目分别保留各自的 `timestamp_ns`。SDK 用 LPWM 触发沿与帧起始时刻的中点估算曝光中点。若帧起始时间不晚于触发时间，则使用触发时间；触发时间无效时返回 0。拼接图的时间戳取左右目时间戳的中点。
+左右目分别保留各自的 `timestamp_ns`。SDK 用 LPWM 触发沿与帧起始时刻的中点估算曝光中点。若帧起始时间不晚于触发时间，则使用触发时间；触发时间无效时，读帧接口返回 `DSC_HW_ERROR`。拼接图的时间戳取左右目时间戳的中点。
 
 ### 4.6 读取 IMU 数据
 

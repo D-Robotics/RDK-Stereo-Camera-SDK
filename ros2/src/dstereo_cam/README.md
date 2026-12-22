@@ -36,7 +36,7 @@ All listed camera models are supported on all three platforms.
 
   ```bash
   source /opt/ros/*/setup.bash
-  source /opt/tros/*/setup.bash    # only on TROS, matching the distro above
+  if [ -f "/opt/tros/$ROS_DISTRO/setup.bash" ]; then source "/opt/tros/$ROS_DISTRO/setup.bash"; fi
   ```
 
 - **SDK**: the `dstereo-cam` package, which provides `libdstereocam.so`, `libdstereocam.a`, `dstereo_cam.h` and `dstereo_cam_define.h`. It has to be installed separately.
@@ -61,7 +61,7 @@ sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-archite
 ```bash
 cd ros2
 source /opt/ros/*/setup.bash
-source /opt/tros/*/setup.bash
+if [ -f "/opt/tros/$ROS_DISTRO/setup.bash" ]; then source "/opt/tros/$ROS_DISTRO/setup.bash"; fi
 colcon build --packages-select dstereo_cam
 source install/setup.bash
 ```
@@ -84,7 +84,7 @@ ros2 run dstereo_cam dstereo_cam_node --ros-args -p device:=A1P
 ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 ```
 
-The executable is `dstereo_cam_node` and the node name is `dstereo_cam`. The launch files require `device` because each camera model has its own bus, I2C address and IMU configuration; the node itself falls back to its own defaults. Invalid parameters or a failed SDK initialization make the node log an error and exit.
+The executable is `dstereo_cam_node` and the node name is `dstereo_cam`. The launch files require `device`; the node itself falls back to its own defaults. Invalid parameters or a failed SDK initialization make the node log an error and exit.
 
 ## Topics
 
@@ -126,7 +126,7 @@ The base launch accepts the following arguments; each maps one-to-one to a node 
 | `rectify_height` | empty (1280 portrait / 1088 landscape) | Rectify output height per eye |
 | `rectify_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
 
-When run directly, the node defaults to `device:=GS130WI`, with `none` for both stitch layouts and 1088×1280 per eye for both streams. Width and height must be even positive integers; the SDK validates the model-specific limits and fails initialization otherwise.
+When run directly, the node defaults to `device:=GS130WI`, with `none` for both stitch layouts and 1088×1280 per eye for both streams. Use positive even dimensions within the platform's size limits.
 
 ## Features
 

@@ -35,13 +35,13 @@
 
   ```bash
   source /opt/ros/*/setup.bash
-  source /opt/tros/*/setup.bash    # 仅 TROS，发行版与上面保持一致
+  if [ -f "/opt/tros/$ROS_DISTRO/setup.bash" ]; then source "/opt/tros/$ROS_DISTRO/setup.bash"; fi
   ```
 
 - **SDK**：`dstereo-cam` 包，提供 `libdstereocam.so`、`libdstereocam.a`、`dstereo_cam.h` 与 `dstereo_cam_define.h`，需要单独安装。
-- **hobot_codec**：D-Robotics TROS 功能包，通常 RDK OS 自带，代码仓库见 https://github.com/D-Robotics/hobot_codec。
+- **hobot_codec**：D-Robotics TROS 功能包，通常 RDK OS 自带，代码仓库见 <https://github.com/D-Robotics/hobot_codec>。
 - **websocket**：D-Robotics TROS 功能包，网页预览需要，通常 RDK OS 自带。
-- **hobot_stereonet**：D-Robotics TROS 功能包，通常 RDK OS 自带，代码仓库见 https://github.com/D-Robotics/hobot_stereonet。
+- **hobot_stereonet**：D-Robotics TROS 功能包，通常 RDK OS 自带，代码仓库见 <https://github.com/D-Robotics/hobot_stereonet>。
 
 ## 构建
 
@@ -60,7 +60,7 @@ sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-archite
 ```bash
 cd ros2
 source /opt/ros/*/setup.bash
-source /opt/tros/*/setup.bash
+if [ -f "/opt/tros/$ROS_DISTRO/setup.bash" ]; then source "/opt/tros/$ROS_DISTRO/setup.bash"; fi
 colcon build --packages-select dstereo_cam
 source install/setup.bash
 ```
@@ -83,7 +83,7 @@ ros2 run dstereo_cam dstereo_cam_node --ros-args -p device:=A1P
 ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 ```
 
-可执行文件是 `dstereo_cam_node`，节点名是 `dstereo_cam`。launch 文件要求提供 `device`，因为每个相机型号的总线、I2C 地址和 IMU 配置不同；直接运行节点时使用节点自身的默认值。参数非法或 SDK 初始化失败时，节点会打印错误并退出。
+可执行文件是 `dstereo_cam_node`，节点名是 `dstereo_cam`。launch 文件要求提供 `device`；直接运行节点时使用节点自身的默认值。参数非法或 SDK 初始化失败时，节点会打印错误并退出。
 
 ## 话题
 
@@ -125,7 +125,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 | `rectify_height` | 空（竖版 1280 / 横版 1088） | rectify 单目输出高度 |
 | `rectify_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
 
-直接运行节点时，`device` 默认为 `GS130WI`，两路的拼接布局默认为 `none`，单目尺寸默认为 1088×1280。宽度和高度必须是正偶数；型号相关的尺寸限制由 SDK 校验，不满足时初始化失败。
+直接运行节点时，`device` 默认为 `GS130WI`，两路的拼接布局默认为 `none`，单目尺寸默认为 1088×1280。宽度和高度应为符合平台尺寸限制的正偶数。
 
 ## 特性
 

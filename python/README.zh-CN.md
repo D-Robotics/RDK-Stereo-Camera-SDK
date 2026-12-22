@@ -23,7 +23,7 @@
 | 型号 | IMU | RDK X5 | RDK S100 | RDK S600 |
 | --- | --- | --- | --- | --- |
 | GS130W | 无 | 支持 | 支持 | 支持 |
-| GS130WI | 有，ICM42688-P | 支持 | 支持 | 支持 |
+| GS130WI | 有，ICM-42688-P | 支持 | 支持 | 支持 |
 | A1 | 无 | 支持 | 支持 | 支持 |
 | A1P | 有，ICM-42607-C | 支持 | 支持 | 支持 |
 
@@ -165,7 +165,7 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 | `camera_fifo` | `depth`、`mode` |
 | `imu_fifo` | `depth`、`mode` |
 
-- `bus_mipi_rx` 与 `bus_reset_gpio` 是 `{总线: 槽位}` 形式的字典，因为背后的 C 数组是稀疏查找表。`bus_num` 不是字段，等于 `len(bus)`。
+- `bus_mipi_rx` 与 `bus_reset_gpio` 分别是 `{总线号: MIPI RX 号}` 和 `{总线号: 复位 GPIO 号}` 形式的字典。字典中没有 `bus_num` 字段，其值为 `len(bus)`。
 - `tuning_file` 与 `from_file` 是路径字符串或 `None`；`None` 分别表示不加载调优文件、读取硬件 EEPROM，这对 SDK 是有意义的取值，而不是"未设置"。`from_file` 须指向原始 `.bin` EEPROM 镜像。
 - 其余字段取 `None` 都会在构造 `Device` 时被拒绝，避免悄悄停留在零值。
 
