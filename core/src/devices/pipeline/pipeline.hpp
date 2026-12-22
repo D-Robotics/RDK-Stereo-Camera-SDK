@@ -37,39 +37,24 @@ public:
     // 仅在探测到双目传感器时为 true。
     explicit operator bool() const;
 
-    /**
-     * Builds the pipeline without starting capture. Raw can run without calibration.
-     * Resize and Rect require calibration and update it in place for the output.
-     * The caller owns cal; the pipeline does not retain it.
-     * 构建流水线，不启动采集。Raw 可以不传标定数据；Resize 和 Rect 必须提供标定，
-     * 并原地更新为输出图像对应的参数。cal 归调用方所有，流水线不保留其指针。
-     */
-    Status init(const PipelineConfig &cfg, StereoImuModel *cal);
-
-    // The destructor also calls deinit(); cleanup after a failed init() is backend-specific.
-    // 析构时也调用 deinit()；初始化失败时能否清理取决于后端。
+    Status init(const PipelineConfig &cfg, StereoImuModel *native_cal, StereoImuModel *rectify_cal);
+    Status start(CamIndex first);
+    void   stop();
     void   deinit();
 
-    // Start the FSYNC-bound eye first; its trigger anchors the IMU clock.
-    // 先启动接有 FSYNC 的那一目，其触发沿是 IMU 校时的锚点。
-    Status start(CamIndex first);
-
-    // Keeps the pipeline initialized so capture can restart.
-    // 保留已初始化的流水线，可以重新启动采集。
-    void   stop();
-
     /**
-     * Caller-owned NV12 buffers: y has height rows, uv has height / 2 rows;
-     * strides are in bytes and may exceed width. Dimensions must match the frame.
+     * Caller-owned NV12 buffers: y has height rows and uv has height / 2 rows;
+     * strides are in bytes and may exceed the width. Width and height must match
+     * the selected stream's configured output.
      * NV12 缓冲区由调用方分配：y 有 height 行，uv 有 height / 2 行；
-     * 步长以字节为单位，可大于 width。宽高必须与帧尺寸一致。
+     * 步长以字节为单位，可大于宽度。宽高必须与所选流配置的出图尺寸一致。
      *
      * timestamp_ns approximates the exposure midpoint; trigger_ns is the LPWM
      * edge used as the IMU FSYNC anchor. Both are in nanoseconds.
      * timestamp_ns 近似表示曝光中点；trigger_ns 是用于 IMU FSYNC 校时的 LPWM
      * 触发沿。两者单位均为纳秒。
      */
-    Status get_frame(CamIndex idx,
+    Status get_frame(CamIndex idx, VflowType type,
                      uint8_t *y, uint8_t *uv,
                      uint32_t width, uint32_t height,
                      uint32_t y_stride, uint32_t uv_stride,

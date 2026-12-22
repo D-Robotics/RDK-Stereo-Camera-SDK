@@ -44,7 +44,7 @@ int camera_open(camera_handle_t *cam_fd, uint8_t i2c_addr,
                 uint32_t width, uint32_t height, uint32_t fps,
                 uint32_t line_length, uint32_t frame_length,
                 uint16_t mipiclk, uint16_t settle, uint16_t mclk,
-                const char *tuning_file)
+                uint8_t eeprom_addr, const char *tuning_file)
 {
     /* Single-lane RAW10 on VC 0, matching vin_open().
        单通道 RAW10，使用 VC 0，与 vin_open() 一致。 */
@@ -70,6 +70,7 @@ int camera_open(camera_handle_t *cam_fd, uint8_t i2c_addr,
     camera_config_t cam_cfg = {
         .name = "sc132gs",
         .addr = i2c_addr,
+        .eeprom_addr = eeprom_addr,
         .sensor_mode = 6,            /* LPWM-triggered exposure. 由 LPWM 触发曝光。 */
         .fps = fps,
         .format = 0x2B,

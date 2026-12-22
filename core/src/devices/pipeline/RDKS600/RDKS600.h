@@ -48,7 +48,9 @@ extern "C" {
 int sensor_power(int gpio, int on);
 
 /**
+ * eeprom_addr is the detected hardware EEPROM I2C address, or 0 when there is none.
  * tuning_file is borrowed for this call only; NULL selects "disable".
+ * eeprom_addr 为探测到的硬件 EEPROM I2C 地址；没有时为 0。
  * tuning_file 仅在本次调用中借用；传 NULL 则使用 "disable"。
  */
 int camera_open(
@@ -57,48 +59,62 @@ int camera_open(
     uint32_t width, uint32_t height, uint32_t fps,
     uint32_t line_length, uint32_t frame_length,
     uint16_t mipiclk, uint16_t settle, uint16_t mclk,
-    const char *tuning_file);
+    uint8_t eeprom_addr, const char *tuning_file);
 
 int vin_open(
     hbn_vnode_handle_t *vin,
     int mipi_rx,
     uint32_t width, uint32_t height, uint32_t fps);
 
+/**
+ * ISP outputs one NV12 stream online to YNR (channel 1); nothing goes to DDR.
+ * ISP 只向 YNR 输出一路在线 NV12 流，不向 DDR 输出。
+ */
 int isp_open(
     hbn_vnode_handle_t *isp,
     uint32_t width, uint32_t height,
     uint32_t hw_id, uint32_t slot_id, uint32_t fps);
 
 /**
- * Return 0 if the aspect-ratio crop divides exactly, -1 if it would truncate.
- * 按宽高比裁剪时，尺寸能整除则返回 0，否则返回 -1。
+ * YNR sits online between ISP and PYM, using the ISP slot.
+ * YNR 在线串接在 ISP 与 PYM 之间，使用 ISP 的 slot。
  */
-int roi_ratio_exact(uint32_t in_w, uint32_t in_h,
-                    uint32_t out_w, uint32_t out_h);
+int ynr_open(
+    hbn_vnode_handle_t *ynr,
+    uint32_t width, uint32_t height,
+    uint32_t hw_id, uint32_t slot_id);
 
 /**
- * Rectangle in input pixel coordinates.
- * 输入图像像素坐标系中的矩形。
+ * One PYM output group: a window (region at start_x/start_y) of one pyramid
+ * layer scaled to out_w x out_h. sel=0 selects the source layer, sel=1 selects
+ * a pyramid layer (layer 0 = 1/2, 1 = 1/4, 2 = 1/8, 3 = 1/16). The output region
+ * to output size ratio must stay within [1, 2) on both axes.
+ * 单个 PYM 输出组：某一金字塔层内 start_x/start_y 处的区域缩放到 out_w x out_h。
+ * sel=0 选源层；sel=1 选金字塔层（layer 0=1/2，1=1/4，2=1/8，3=1/16）。
+ * 区域与输出的比例两轴都须在 [1, 2) 内。
  */
 typedef struct {
-    uint32_t x;
-    uint32_t y;
-    uint32_t w;
-    uint32_t h;
-} dsc_rect_t;
+    uint32_t out_w, out_h;
+    uint32_t region_w, region_h;
+    uint32_t start_x, start_y;
+    uint32_t sel, layer;
+} pym_plan_t;
 
 /**
- * Centered crop with the output aspect ratio. Check roi_ratio_exact() before use.
- * 按输出宽高比居中裁剪。使用前先用 roi_ratio_exact() 检查能否整除。
+ * One PYM node with up to two output groups from the same input. A zeroed
+ * group disables that group. With m2m != 0 the node runs in M2M mode and is fed
+ * by hbn_vnode_sendframe(); otherwise it runs in manual online mode inside the
+ * camera flow. The PYM output channel is 0; both groups come from its group.
+ * 一个 PYM 节点从同一输入产出最多两组输出，全零组表示不启用。
+ * m2m 非零时以 M2M 模式运行，由 hbn_vnode_sendframe() 喂帧；否则在相机 flow 内
+ * 以在线手动模式运行。PYM 输出通道为 0，两组都在同一输出组里。
  */
-dsc_rect_t aspect_roi(uint32_t in_w, uint32_t in_h,
-                        uint32_t out_w, uint32_t out_h);
-
 int pym_open(
     hbn_vnode_handle_t *pym,
     uint32_t in_w, uint32_t in_h,
-    uint32_t out_w, uint32_t out_h,
-    uint32_t hw_id, uint32_t slot_id);
+    const pym_plan_t *group0,
+    const pym_plan_t *group1,
+    uint32_t hw_id, uint32_t slot_id, int m2m);
 
 /**
  * map must have grid_w * grid_h points with the driver point_t layout (double x, y).
@@ -110,29 +126,34 @@ int gdc_open(
     hbn_vnode_handle_t *gdc,
     hb_mem_common_buf_t *gdc_bin,
     const void *map, uint32_t in_w, uint32_t in_h,
-    uint32_t grid_w, uint32_t grid_h, int install_angle);
+    uint32_t grid_w, uint32_t grid_h);
 
 /**
- * VIN is required. Zero skips an optional node; out_node and out_chn identify the output.
- * VIN 必须提供。可选节点的句柄为 0 时跳过；out_node 和 out_chn 指明取帧位置。
+ * Main camera flow: VIN -> ISP (online) -> YNR (online) -> PYM1 (online).
+ * PYM1 only produces the source-resolution group; the streams are split in
+ * user space by sending that frame to the post PYMs.
+ * 相机主 flow：VIN -> ISP（在线）-> YNR（在线）-> PYM1（在线）。
+ * PYM1 只输出源分辨率那一组；双流在用户态把这一帧分别回灌给后级 PYM。
  */
-int vflow_build(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
-                hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
-                hbn_vnode_handle_t gdc, hbn_vnode_handle_t pym,
-                uint32_t pym_chn, int gdc_before_pym,
-                hbn_vnode_handle_t *out_node, uint32_t *out_chn);
+int vflow_build_main(hbn_vflow_handle_t *vflow, camera_handle_t cam_fd,
+                     hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
+                     hbn_vnode_handle_t ynr, hbn_vnode_handle_t pym1);
+
+/**
+ * Post flow: one M2M PYM, optionally bound to the GDC of that stream. With
+ * gdc == 0 the PYM group is fetched directly by the CPU.
+ * 后级 flow：一个 M2M PYM，可选择绑定该路的 GDC；gdc 为零时由 CPU 直接取 PYM 组。
+ */
+int vflow_build_post(hbn_vflow_handle_t *vflow,
+                     hbn_vnode_handle_t pym, hbn_vnode_handle_t gdc);
 
 /**
  * The flow owns registered vnodes. Keep gdc_bin alive until the flow is destroyed.
  * 已注册的 vnode 归 flow 所有；gdc_bin 须保留到 flow 销毁后。
  */
-void teardown_cam(
-    hbn_vflow_handle_t vflow,
-    camera_handle_t cam_fd,
-    hbn_vnode_handle_t vin, hbn_vnode_handle_t isp,
-    hbn_vnode_handle_t pym,
-    hbn_vnode_handle_t gdc,
-    hb_mem_common_buf_t *gdc_bin, int reset_gpio);
+void teardown_cam(hbn_vflow_handle_t vflow, camera_handle_t cam_fd);
+
+void teardown_flow(hbn_vflow_handle_t vflow);
 
 #ifdef __cplusplus
 } /* extern "C" */
