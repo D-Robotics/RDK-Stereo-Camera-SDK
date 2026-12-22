@@ -3,23 +3,17 @@
  * @brief Export the EEPROM calibration as Kalibr YAML
  * @brief 将 EEPROM 标定导出为 Kalibr YAML
  *
- * usage: dsc-calib-export <device> <native_en> <native_width> <native_height>
- *                         <rectify_en> <rectify_width> <rectify_height> <fps> <odr>
- *                         <vflow_type> <dir>
+ * usage: dsc-calib-export <dir> <device> <mode> <width> <height> <fps> <odr>
  *
  *   Positional arguments, all required, no flags:
  *
- *   <device>         device model: GS130W | GS130WI | A1 | A1P
- *   <native_en>      enable the native stream: 0 | 1
- *   <native_width>   native output width in pixels, ignored when disabled
- *   <native_height>  native output height in pixels, ignored when disabled
- *   <rectify_en>     enable the rectify stream: 0 | 1
- *   <rectify_width>  rectify output width in pixels, ignored when disabled
- *   <rectify_height> rectify output height in pixels, ignored when disabled
- *   <fps>            camera frame rate
- *   <odr>            IMU output data rate in Hz
- *   <vflow_type>     which stream's calibration to export: native | rectify
- *   <dir>            output directory, created when missing
+ *   <dir>     output directory, created when missing
+ *   <device>  device model: GS130W | GS130WI | A1 | A1P
+ *   <mode>    pipeline mode: raw | resize | rect (anything else means raw)
+ *   <width>   output width in pixels
+ *   <height>  output height in pixels
+ *   <fps>     camera frame rate
+ *   <odr>     IMU output data rate in Hz
  *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
@@ -36,30 +30,20 @@
 #include <sys/stat.h>
 
 static void save_yaml(const char *dir, const char *name, char *yaml);
-static char *camchain_yaml(dsc_device_t *dev, dsc_vflow_type_t vflow_type,
-                           const dsc_calibration_t *cal, int w, int h,
-                           bool has_imu, bool imu_missing);
+static char *camchain_yaml(dsc_device_t *dev, const dsc_calibration_t *cal,
+                           int w, int h, bool has_imu, bool imu_missing);
 static char *imu_yaml(const dsc_calibration_t *cal, int odr);
 
 int main(int argc, char **argv)
 {
-    if(argc < 12)return 1;
+    if(argc < 8)return 1;
 
-    dsc_vflow_type_t vflow_type;
-    if(!strcmp(argv[10], "native"))       vflow_type = DSC_VFLOW_TYPE_NATIVE;
-    else if(!strcmp(argv[10], "rectify")) vflow_type = DSC_VFLOW_TYPE_RECTIFY;
-    else {
-        fprintf(stderr, "vflow_type must be native or rectify\n");
-        return 1;
-    }
+    dsc_camera_mode_t mode = !strcmp(argv[3], "rect")   ? DSC_CAMERA_MODE_RECT :
+                               !strcmp(argv[3], "resize") ? DSC_CAMERA_MODE_RESIZE :
+                               DSC_CAMERA_MODE_RAW;
 
-    dsc_config_t cfg = DSC_CONFIG(argv[1], atoi(argv[8]), atoi(argv[9]));
-    cfg.camera_config.native_vflow_enable = atoi(argv[2]) != 0;
-    cfg.camera_config.native_output_width  = atoi(argv[3]);
-    cfg.camera_config.native_output_height = atoi(argv[4]);
-    cfg.camera_config.rectify_vflow_enable = atoi(argv[5]) != 0;
-    cfg.camera_config.rectify_output_width  = atoi(argv[6]);
-    cfg.camera_config.rectify_output_height = atoi(argv[7]);
+    dsc_config_t cfg = DSC_CONFIG(
+        argv[2], mode, atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]));
 
     /* Create Device Handle */
     /* 创建设备句柄 */
@@ -74,24 +58,17 @@ int main(int argc, char **argv)
     }
 
     dsc_calibration_t cal;
-    if(dsc_get_calibration(dev, vflow_type, &cal) != DSC_OK){
+    if(dsc_get_calibration(dev, &cal) != DSC_OK){
         fprintf(stderr, "get_calibration failed\n");
         ret = 1; goto out;
     }
 
     /* Get stereo (and IMU) calibration data */
     /* 获取立体（以及 IMU）标定数据 */
-    if(vflow_type == DSC_VFLOW_TYPE_RECTIFY){
-        fprintf(stderr, "\033[33mwarning: vflow_type is \"rectify\" -- the exported calibration is the "
-            "virtual rectified one, not the EEPROM's raw calibration\033[0m\n");
+    if(strcmp(argv[3], "raw") != 0){
+        fprintf(stderr, "\033[33mwarning: mode is \"%s\", not \"raw\" -- the exported calibration is the "
+            "rectified/resized one, not the EEPROM's raw calibration\033[0m\n", argv[3]);
     }
-    const int width  = vflow_type == DSC_VFLOW_TYPE_NATIVE
-                            ? cfg.camera_config.native_output_width
-                            : cfg.camera_config.rectify_output_width;
-    const int height = vflow_type == DSC_VFLOW_TYPE_NATIVE
-                            ? cfg.camera_config.native_output_height
-                            : cfg.camera_config.rectify_output_height;
-
     /* Probe the IMU once and reuse the answer for both documents. Two probes can disagree
        while another process holds the device, and that dropped T_cam_imu or imu.yaml
        without a word. */
@@ -105,27 +82,31 @@ int main(int argc, char **argv)
     const bool imu_missing = !has_imu && cfg.imu_config.bus_num > 0;
     if(imu_missing){
         fprintf(stderr, "warning: %s configures an IMU but the device reported none -- "
-            "T_cam_imu and imu.yaml are omitted\n", argv[1]);
+            "T_cam_imu and imu.yaml are omitted\n", argv[2]);
     }
 
-    char *camchain = camchain_yaml(dev, vflow_type, &cal, width, height, has_imu, imu_missing);
+    char *camchain = camchain_yaml(
+        dev, &cal, 
+        cfg.camera_config.output_width,
+        cfg.camera_config.output_height,
+        has_imu, imu_missing);
     if(camchain == NULL){
         fprintf(stderr, "out of memory building camchain.yaml\n");
         ret = 1; goto out;
     }
     printf("%s", camchain);
-    save_yaml(argv[11], "camchain.yaml", camchain);
+    save_yaml(argv[1], "camchain.yaml", camchain);
 
     /* Get IMU intrinsics and save */
     /* 获取 IMU 内参并保存 */
     if(has_imu){
-        char *imu = imu_yaml(&cal, atoi(argv[9]));
+        char *imu = imu_yaml(&cal, atoi(argv[7]));
         if(imu == NULL){
             fprintf(stderr, "out of memory building imu.yaml\n");
             ret = 1; goto out;
         }
         printf("%s", imu);
-        save_yaml(argv[11], "imu.yaml", imu);
+        save_yaml(argv[1], "imu.yaml", imu);
     }
 
 
@@ -135,9 +116,8 @@ out:
     return ret;
 }
 
-static char *camchain_yaml(dsc_device_t *dev, dsc_vflow_type_t vflow_type,
-                           const dsc_calibration_t *cal, int w, int h,
-                           bool has_imu, bool imu_missing)
+static char *camchain_yaml(dsc_device_t *dev, const dsc_calibration_t *cal,
+                           int w, int h, bool has_imu, bool imu_missing)
 {
     char *yaml = NULL;
     size_t len = 0;
@@ -174,8 +154,8 @@ static char *camchain_yaml(dsc_device_t *dev, dsc_vflow_type_t vflow_type,
         fprintf(f, "  rostopic: /image_%s/gray\n", i ? "right" : "left");
 
         if(has_imu){
-            dsc_get_relative_R(dev, vflow_type, DSC_REF_IMU, ref, R);
-            dsc_get_relative_T(dev, vflow_type, DSC_REF_IMU, ref, T);
+            dsc_get_relative_R(dev, DSC_REF_IMU, ref, R);
+            dsc_get_relative_T(dev, DSC_REF_IMU, ref, T);
             fprintf(f, "  T_cam_imu:\n");
             for(int r = 0; r < 3; r++)
                 fprintf(f, "  - [%.12g, %.12g, %.12g, %.12g]\n",
@@ -185,8 +165,8 @@ static char *camchain_yaml(dsc_device_t *dev, dsc_vflow_type_t vflow_type,
         if(i){
             /* cam1 (right) from cam0 (left): the usual Kalibr left-to-right chain. */
             /* cam1（右）相对 cam0（左）：Kalibr 常见的从左到右链。 */
-            dsc_get_relative_R(dev, vflow_type, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, R);
-            dsc_get_relative_T(dev, vflow_type, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, T);
+            dsc_get_relative_R(dev, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, R);
+            dsc_get_relative_T(dev, DSC_REF_CAMERA_LEFT, DSC_REF_CAMERA_RIGHT, T);
             fprintf(f, "  T_cn_cnm1:\n");
             for(int r = 0; r < 3; r++)
                 fprintf(f, "  - [%.12g, %.12g, %.12g, %.12g]\n",

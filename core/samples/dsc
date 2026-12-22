@@ -55,13 +55,15 @@ help_requested() {
 flag_help() {
     cat <<'EOF'
 device config:
-  -d, --device <device>     device model, required   GS130W | GS130WI | A1 | A1P
-  -n, --native <W>x<H>      enable the native stream at this size
-  -r, --rectify <W>x<H>     enable the rectify stream at this size
-  -f, --fps <fps>           camera frame rate, default 30
-  -o, --odr <odr>           IMU output data rate in Hz, default 200
+  -d <device>     device model, required       GS130W | GS130WI | A1 | A1P
+  -m <mode>       pipeline mode                raw | resize | rect
+  -w <width>      output width, in pixels
+  -h <height>     output height, in pixels
+  -f <fps>        camera frame rate
+  -o <odr>        IMU output data rate, in Hz
 
-at least one of --native and --rectify is required.
+only -d is required; the rest default to
+  -m rect -w 1088 -h 1280 -f 30 -o 200
 EOF
 }
 
@@ -93,8 +95,8 @@ examples:
   dsc detect camera
   dsc detect imu -b 4 6
   dsc detect eeprom
-  dsc shell -d GS130WI -r 1088x1280
-  dsc shell -d GS130WI -n 1088x1280 -r 952x1120 -f 30 -o 200
+  dsc shell -d GS130WI
+  dsc shell -d GS130WI -m raw -w 1088 -h 1280 -f 30 -o 200
 
 run '<command> --help' for the details of one command.
 EOF
@@ -128,7 +130,7 @@ EOF
 
 shell_usage() {
     cat <<'EOF'
-usage: dsc shell -d <device> (-n <W>x<H> | -r <W>x<H> | both) [-f <fps>] [-o <odr>]
+usage: dsc shell -d <device> [-m <mode>] [-w <W>] [-h <H>] [-f <fps>] [-o <odr>]
 
 Locks the device config once, then runs the SDK commands interactively.
 
@@ -137,8 +139,8 @@ EOF
     cat <<'EOF'
 
 example:
-  dsc shell -d GS130WI -r 1088x1280
-  dsc shell -d GS130WI -n 1088x1280 -r 952x1120 -f 30 -o 200
+  dsc shell -d GS130WI
+  dsc shell -d GS130WI -m raw -w 1088 -h 1280 -f 30 -o 200
 
 inside the shell, run 'help' for the commands.
 EOF
@@ -162,7 +164,7 @@ EOF
 
 rec_usage() {
     cat <<'EOF'
-usage: rec [-c <from:to>] [-i <from:to>] -o <dir>
+usage: rec [-c <from:to>] [-i <from:to>] -o <dir> [--stitch]
 
 Records camera frames and IMU packets into index ranges. Like 'run' it keeps
 going until Ctrl-C, which then writes out whatever was captured.
@@ -170,17 +172,17 @@ going until Ctrl-C, which then writes out whatever was captured.
   -c <from:to>    record the camera frames with index in [from, to)
   -i <from:to>    record the IMU packets with index in [from, to)
   -o <dir>        output directory, created when missing
+  --stitch        record one left-right stitched frame per camera index instead
+                  of one file per eye
 
 Indices are 0-based and count what the stream produced since it started, so every
 run numbers its own data from 0. A range is buffered in memory and written when
 the run ends, so the disk cannot make the capture drop data; the camera range is
 capped to what fits in RAM.
 
-Records every stream enabled in `dsc shell`, so the output follows the same split.
-
 output:
-  <dir>/<stream>/000100_L.nv12, 000100_R.nv12
-  <dir>/imu.csv                                 index,timestamp_ns,acc_xyz,gyro_xyz,temp,is_fsync
+  <dir>/cam/000100_L.nv12, 000100_R.nv12     (or 000100.nv12 with --stitch)
+  <dir>/imu.csv                              index,timestamp_ns,acc_xyz,gyro_xyz,temp,is_fsync
 
 The number in a file name is the frame's index in the range, so -c 100:110 writes
 000100 through 000109. timestamp_ns is the sample time in nanoseconds on the
@@ -222,13 +224,14 @@ calib_export_usage() {
     cat <<'EOF'
 usage: calib-export <dir>
 
-Exports the calibration as Kalibr YAML for every stream enabled in `dsc shell`:
+Exports the calibration as Kalibr YAML into <dir>, using the device config
+locked by `dsc shell`:
 
-  <dir>/<stream>/camchain.yaml    camera intrinsics, plus the T_cam_imu and T_cn_cnm1 extrinsics
-  <dir>/<stream>/imu.yaml         IMU noise and intrinsics, when the device has an IMU
+  <dir>/camchain.yaml    camera intrinsics, plus the T_cam_imu and T_cn_cnm1 extrinsics
+  <dir>/imu.yaml         IMU noise and intrinsics, when the device has an IMU
 
-The native calibration is the EEPROM's real one; the rectify calibration
-reports virtual (parallel) extrinsics.
+raw mode exports the EEPROM's real calibration; rect mode reports virtual
+(parallel) extrinsics.
 EOF
 }
 
@@ -239,8 +242,8 @@ commands:
   help                    show this help
   imu-info                print the detected IMU model and its details
   eeprom-info             print the EEPROM calibration model and its details
-  calib-export <dir>      export the calibration as Kalibr YAML into <dir>/<stream>/
-  run                     stream the enabled streams, printing the newest data at 50 Hz
+  calib-export <dir>      export the calibration as Kalibr YAML into <dir>
+  run                     stream both channels, printing the newest data at 50 Hz
   rec -c a:b -i c:d -o d  record index ranges until Ctrl-C, then write them out
   exit | quit             leave the shell
 
@@ -271,12 +274,14 @@ parse_range() {
     return 0
 }
 
-# parse_rec_args [-c a:b] [-i a:b] -o <dir>: sets the REC_* globals
+# parse_rec_args [-c a:b] [-i a:b] -o <dir> [--stitch]: sets the REC_* globals
 parse_rec_args() {
     local rec_c="" rec_i="" rec_o=""
 
+    REC_STITCH=0
     while [ $# -gt 0 ]; do
         case "$1" in
+            --stitch) REC_STITCH=1; shift ;;
             -c|-i|-o)
                 if [ $# -lt 2 ]; then
                     fail "option $1 needs a value"
@@ -298,6 +303,11 @@ parse_rec_args() {
         fail "-o <dir> is required"
         return 1
     fi
+    if [ "$REC_STITCH" = 1 ] && [ -z "$rec_c" ]; then
+        fail "--stitch only affects camera frames, so it needs -c"
+        return 1
+    fi
+
     REC_CF=-1; REC_CT=-1; REC_IF=-1; REC_IT=-1
     if [ -n "$rec_c" ]; then
         parse_range "$rec_c" camera || return 1
@@ -311,58 +321,31 @@ parse_rec_args() {
     return 0
 }
 
-# parse_size <W>x<H>: sets SIZE_W and SIZE_H, or fails
-parse_size() {
-    SIZE_W=${1%x*}
-    SIZE_H=${1#*x}
-    if [ "$SIZE_W" = "$1" ] || [ -z "$SIZE_W" ] || [ -z "$SIZE_H" ]; then
-        fail "size must be <W>x<H>, got '$1'"
-        return 1
-    fi
-    case "$SIZE_W$SIZE_H" in
-        *[!0-9]*)
-            fail "size must be two whole numbers, got '$1'"
-            return 1 ;;
-    esac
-    return 0
-}
-
 # turn the shared device-config flags into CFG, the positional order the samples
-# expect: device native_en native_w native_h rectify_en rectify_w rectify_h fps odr
+# expect: device mode width height fps odr
 parse_config() {
     DEVICE=""
-    NATIVE_EN=0; NATIVE_W=0; NATIVE_H=0
-    RECTIFY_EN=0; RECTIFY_W=0; RECTIFY_H=0
+    MODE=rect
+    WIDTH=1088
+    HEIGHT=1280
     FPS=30
     ODR=200
 
     while [ $# -gt 0 ]; do
         case "$1" in
-            -d|--device|-f|--fps|-o|--odr)
+            -d|-m|-w|-h|-f|-o)
                 [ $# -ge 2 ] || die "option $1 needs a value"
                 case "$1" in
-                    -d|--device) DEVICE=$2 ;;
-                    -f|--fps)    FPS=$2 ;;
-                    -o|--odr)    ODR=$2 ;;
+                    -d) DEVICE=$2 ;; -m) MODE=$2 ;;
+                    -w) WIDTH=$2 ;;  -h) HEIGHT=$2 ;; -f) FPS=$2 ;; -o) ODR=$2 ;;
                 esac
-                shift 2 ;;
-            -n|--native|-r|--rectify)
-                [ $# -ge 2 ] || die "option $1 needs a value"
-                parse_size "$2" || exit 1
-                if [ "$1" = "-n" ] || [ "$1" = "--native" ]; then
-                    NATIVE_EN=1; NATIVE_W=$SIZE_W; NATIVE_H=$SIZE_H
-                else
-                    RECTIFY_EN=1; RECTIFY_W=$SIZE_W; RECTIFY_H=$SIZE_H
-                fi
                 shift 2 ;;
             *) die "unknown option: $1" ;;
         esac
     done
 
     [ -n "$DEVICE" ] || die "-d <device> is required"
-    [ "$NATIVE_EN" = 1 ] || [ "$RECTIFY_EN" = 1 ] || \
-        die "at least one of --native and --rectify is required"
-    CFG="$DEVICE $NATIVE_EN $NATIVE_W $NATIVE_H $RECTIFY_EN $RECTIFY_W $RECTIFY_H $FPS $ODR"
+    CFG="$DEVICE $MODE $WIDTH $HEIGHT $FPS $ODR"
 }
 
 # ---- dispatch ----
@@ -391,9 +374,7 @@ case "$1" in
         parse_config "$@"
         echo "${C_DIM}==================================================${C_OFF}"
         echo "  ${C_TITLE}dsc shell${C_OFF}  [$DEVICE]"
-        [ "$NATIVE_EN" = 1 ]  && echo "  native=${NATIVE_W}x${NATIVE_H}" || echo "  native=off"
-        [ "$RECTIFY_EN" = 1 ] && echo "  rectify=${RECTIFY_W}x${RECTIFY_H}" || echo "  rectify=off"
-        echo "  fps=$FPS   odr=${ODR}Hz"
+        echo "  mode=$MODE   size=${WIDTH}x${HEIGHT}   fps=$FPS   odr=${ODR}Hz"
         echo "  type 'help' for commands, 'exit' to quit"
         echo "${C_DIM}==================================================${C_OFF}"
 
@@ -424,13 +405,8 @@ case "$1" in
                     help_requested "$2" && { calib_export_usage; continue; }
                     if [ -z "$2" ]; then
                         fail "missing <dir>"
-                    elif [ "$NATIVE_EN" = 1 ] && [ "$RECTIFY_EN" = 1 ]; then
-                        "$dir/dsc-calib-export" $CFG native "$2/native" &&
-                            "$dir/dsc-calib-export" $CFG rectify "$2/rectify"
-                    elif [ "$NATIVE_EN" = 1 ]; then
-                        "$dir/dsc-calib-export" $CFG native "$2/native"
                     else
-                        "$dir/dsc-calib-export" $CFG rectify "$2/rectify"
+                        "$dir/dsc-calib-export" "$2" $CFG
                     fi ;;
 
                 run)
@@ -448,11 +424,8 @@ case "$1" in
                     shift
                     help_requested "$1" && { rec_usage; continue; }
                     if parse_rec_args "$@"; then
-                        REC_VFLOW=rectify
-                        [ "$NATIVE_EN" = 1 ] && REC_VFLOW=native
-                        [ "$NATIVE_EN" = 1 ] && [ "$RECTIFY_EN" = 1 ] && REC_VFLOW=all
-                        "$dir/dsc-rec" $CFG "$REC_VFLOW" "$REC_CF" "$REC_CT" \
-                                         "$REC_IF" "$REC_IT" "$REC_O"
+                        "$dir/dsc-rec" "$REC_CF" "$REC_CT" "$REC_IF" "$REC_IT" \
+                                         "$REC_O" "$REC_STITCH" $CFG
                     fi ;;
 
                 *) echo "dsc shell: unknown command '$1' (try 'help')" >&2 ;;

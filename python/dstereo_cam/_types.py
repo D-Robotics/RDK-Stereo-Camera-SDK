@@ -39,11 +39,12 @@ class ErrorCode(IntEnum):
     THREAD_CLOSED = _abi.dsc_err_t.DSC_THREAD_CLOSED
 
 
-class VflowType(IntEnum):
-    """Which video flow a call refers to."""
+class CameraMode(IntEnum):
+    """How frames travel through the ISP."""
 
-    NATIVE = _abi.dsc_vflow_type_t.DSC_VFLOW_TYPE_NATIVE
-    RECTIFY = _abi.dsc_vflow_type_t.DSC_VFLOW_TYPE_RECTIFY
+    RAW = _abi.dsc_camera_mode_t.DSC_CAMERA_MODE_RAW
+    RESIZE = _abi.dsc_camera_mode_t.DSC_CAMERA_MODE_RESIZE
+    RECT = _abi.dsc_camera_mode_t.DSC_CAMERA_MODE_RECT
 
 
 class CameraIndex(IntEnum):
@@ -186,9 +187,9 @@ class Calibration:
     The ``R`` / ``T`` pairs are absolute poses in the reference frame: R maps a
     point from that device's frame into the reference frame, T is the matching
     translation in the same frame.  A device's reference frame is defined by
-    the EEPROM driver at init.  The rectified flow keeps the reference frame
-    but makes the extrinsics virtual (parallel stereo), so the pose differs
-    between the native and rectified flows.
+    the EEPROM driver at init.  Enabling stereo rectification (``RECT`` mode)
+    keeps the reference frame but makes the extrinsics virtual (parallel
+    stereo), so the pose changes meaning under ``RECT``.
     """
 
     imu: ImuIntrinsics

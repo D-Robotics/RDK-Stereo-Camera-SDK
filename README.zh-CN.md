@@ -90,8 +90,6 @@ source install/setup.bash
 
 详见 [ROS 2 README](ros2/src/dstereo_cam/README.zh-CN.md)。
 
-在 RDK S600 上，TROS 预置的 `tros-jazzy-hobot-stereonet`（2.4.6）不包含 S600 的张量 stride 修复和 S600 模型。请从 `hobot_stereonet` 源码以 `-DPLATFORM_S600=ON` 编译，并在启动 StereoNet 前 source 该工作空间；命令见 [ROS 2 README](ros2/src/dstereo_cam/README.zh-CN.md)。
-
 ## 快速开始
 
 **命令行工具**
@@ -111,7 +109,8 @@ dsc shell -d GS130WI                         # 进入交互式调试
 #include "dstereo_cam.h"
 #include "dstereo_cam_define.h"
 
-dsc_config_t config = DSC_CONFIG("GS130WI", 30, 200);
+dsc_config_t config = DSC_CONFIG(
+    "GS130WI", DSC_CAMERA_MODE_RECT, 1088, 1280, 30, 200);
 
 dsc_device_t *device = dsc_create();
 if (dsc_init(device, &config) != DSC_OK || dsc_start(device) != DSC_OK) {
@@ -129,10 +128,12 @@ if (dsc_init(device, &config) != DSC_OK || dsc_start(device) != DSC_OK) {
 ```python
 import dstereo_cam
 
-config = dstereo_cam.preset("GS130WI", 30, 200)
+config = dstereo_cam.preset(
+    "GS130WI", dstereo_cam.CameraMode.RECT, 1088, 1280, 30, 200
+)
 with dstereo_cam.Device(config) as device:
     device.start()
-    while device.available_frames() == 0:
+    while device.available_camera() == 0:
         pass
     left = device.read_image()["left"]
 ```

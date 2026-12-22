@@ -98,16 +98,13 @@ void compose_imu_to_ref(StereoImuModel *c, const double *imu_to_left_R,
     }
 }
 
-bool probe(Source &source)
+bool probe(base::I2cDevice &bus)
 {
     // header 15B + checksum 1B
     // 头部 15B + 校验和 1B
     uint8_t buf[kHeaderSize + 1];
-    Status st = Status::HwError;
-    std::visit([&](auto *dev){
-        st = dev->readBurst16(0x0000, buf, sizeof(buf));
-    }, source);
-    if(st != Status::Ok)return false;
+    if(bus.readBurst16(0x0000, buf, sizeof(buf)) != Status::Ok)
+        return false;
 
     // Checksum: sum of the first 14 bytes, (sum % 255) + 1
     // 校验和：前 14 字节之和，再取 (sum % 255) + 1
@@ -120,17 +117,14 @@ bool probe(Source &source)
     return memcmp(buf, kHeader, kHeaderSize) == 0;
 }
 
-Status read(Source &source, StereoImuModel *out)
+Status read(base::I2cDevice &bus, StereoImuModel *out)
 {
     if(!out)
         return Status::ParamError;
 
     uint8_t buf[kSize];
-    Status st = Status::HwError;
-    std::visit([&](auto *dev){
-        st = dev->readBurst16(0x0000, buf, sizeof(buf));
-    }, source);
-    if(st != Status::Ok)return st;
+    if(bus.readBurst16(0x0000, buf, sizeof(buf)) != Status::Ok)
+        return Status::HwError;
 
     *out = StereoImuModel{};
 

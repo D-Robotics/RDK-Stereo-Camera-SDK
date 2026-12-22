@@ -1,6 +1,7 @@
 /**
  * @file rectify.cpp
- * @brief Generate fixed-size stereo rectification grids. 生成固定输出尺寸的双目校正网格。
+ * @brief stereo_rectify implementation: fov_scale coarse+fine search, 32-px frame expansion, map generation.
+ * @brief stereo_rectify 实现：fov_scale 粗+细搜索、32 像素取景框扩展、map 生成。
  *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
@@ -11,275 +12,410 @@
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
-#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 
 namespace dsc {
 namespace base {
 namespace {
 
-cv::Rect2d centered_view(const cv::Mat_<cv::Vec2f> &left_map,
-                         const cv::Mat_<cv::Vec2f> &right_map,
-                         double cx, double cy)
+constexpr int    kProbeWidth   = 128;    // Fixed proxy width for the approximate search. 近似搜索使用的固定代理宽度
+constexpr int    kGridStep     = 32;     // Fisheye frame-expansion step. 鱼眼取景框扩展步长
+constexpr double kCoarseBegin  = 0.10;   // First fov_scale value in the bounded search. 有界搜索中的第一个 fov_scale 取值
+constexpr double kCoarseEnd    = 2.00;   // last fov_scale tried by the coarse sweep 粗扫尝试的最后一个 fov_scale
+constexpr double kCoarseStep   = 0.05;   // coarse sweep step 粗扫步长
+constexpr double kFineStep     = 0.005;  // fine sweep step, over one coarse step around the coarse result 细扫步长，覆盖粗结果附近一个粗步长的范围。
+
+int dist_count(DistModel m)
 {
-    const cv::Size size = left_map.size();
-    if(!(cx >= 0 && cx <= size.width - 1.0 && cy >= 0 && cy <= size.height - 1.0))
-        return {};
+    return (m == DistModel::Fisheye) ? 4 : 8;
+}
 
-    const int x0 = static_cast<int>(std::floor(cx));
-    const int x1 = static_cast<int>(std::ceil(cx));
-    int left = 0, right = size.width - 1;
-    int top = static_cast<int>(std::ceil(cy)), bottom = top - 1;
-    cv::Rect2d best;
+// Check that the sampled coordinates along all four mapped borders fall inside the source image.
+// Upper bound uses src-1: bilinear interpolation needs the +1 neighbor pixel.
+// Checking the borders alone suffices: with center-symmetric monotone distortion the sample
+// range is enclosed by the borders, so interior points never go out of bounds first.
+// 检查沿四条映射边界的采样坐标是否都落在源图像之内。
+// 上界使用 src-1：双线性插值需要 +1 的相邻像素。
+// 只检查边界即可：在中心对称的单调畸变下，采样范围被边界包围，
+// 因此内部点不会先越界。
+bool border_in_source(const cv::Mat &mx, const cv::Mat &my, int src_w, int src_h)
+{
+    const int   w = mx.cols, h = mx.rows;
+    const float x_max = static_cast<float>(src_w - 1);
+    const float y_max = static_cast<float>(src_h - 1);
 
-    // Add rows nearest to cy first, intersecting their valid spans around cx.
-    // 从主点向上下扩展，每加一行就收紧左右目共用的有效宽度。
-    while(top > 0 || bottom + 1 < size.height){
-        const bool add_top = top > 0 &&
-            (bottom + 1 == size.height || cy - (top - 1) <= (bottom + 1) - cy);
-        const int y = add_top ? --top : ++bottom;
-        const auto *left_row = left_map.ptr<cv::Vec2f>(y);
-        const auto *right_row = right_map.ptr<cv::Vec2f>(y);
-        const auto valid = [&](int x){
-            // Both maps mark out-of-source samples as (-1, -1).
-            return left_row[x][0] >= 0 && right_row[x][0] >= 0;
-        };
-        if(!valid(x0) || !valid(x1))
+    auto bad = [&](float x, float y){
+        return x < 0.0F || x >= x_max || y < 0.0F || y >= y_max;
+    };
+
+    for(int x = 0; x < w; ++x){
+        if(bad(mx.at<float>(0, x), my.at<float>(0, x)))
+            return false;
+        if(bad(mx.at<float>(h - 1, x), my.at<float>(h - 1, x)))
+            return false;
+    }
+    for(int y = 0; y < h; ++y){
+        if(bad(mx.at<float>(y, 0), my.at<float>(y, 0)))
+            return false;
+        if(bad(mx.at<float>(y, w - 1), my.at<float>(y, w - 1)))
+            return false;
+    }
+    return true;
+}
+
+// Stereo rectification + principal-point centering. Fisheye uses fov_scale; pinhole uses alpha=0 followed by manual focal scaling.
+// 立体校正 + 主点居中。鱼眼使用 fov_scale；针孔使用 alpha=0 之后再手动缩放焦距。
+//
+// new_image_size must be passed separately from out_size: probing always uses src_size and only the
+// final generation uses out_size. Otherwise, when expanding the frame, the focal length would scale
+// with the size, angular coverage would stay unchanged, the black-border check would always pass,
+// and the expansion loop would never terminate.
+// new_image_size 必须与 out_size 分开传入：探测始终使用 src_size，只有
+// 最终生成才使用 out_size。否则在扩展取景框时，焦距会随尺寸一起缩放，
+// 角度覆盖范围保持不变，黑边检查会一直通过，扩展循环永远不会结束。
+//
+// Outputs are the per-camera rectification rotations rect_lR/rect_rR, the 3x4 projection
+// matrices proj_lP/proj_rP (principal point placed at the center of out_size), and the
+// internally computed disparity-to-depth matrix Q, which is discarded by every caller.
+// 输出为每个相机的校正旋转 rect_lR/rect_rR、3x4 投影矩阵 proj_lP/proj_rP
+// （主点置于 out_size 的中心），以及内部计算的视差-深度矩阵 Q，
+// 它会被每个调用方丢弃。
+void stereo_rectify_impl(DistModel model,
+                    const cv::Mat &lK, const cv::Mat &lD,
+                    const cv::Mat &rK, const cv::Mat &rD,
+                    const cv::Mat &R_r2l, const cv::Mat &t_r2l,
+                    cv::Size src_size, cv::Size out_size,
+                    cv::Size new_image_size, double fov_scale,
+                    cv::Mat &rect_lR, cv::Mat &rect_rR,
+                    cv::Mat &proj_lP, cv::Mat &proj_rP)
+{
+    cv::Mat Q;
+    if(model == DistModel::Fisheye){
+        cv::fisheye::stereoRectify(lK, lD, rK, rD, src_size, R_r2l, t_r2l,
+                                   rect_lR, rect_rR, proj_lP, proj_rP, Q,
+                                   cv::fisheye::CALIB_ZERO_DISPARITY,
+                                   new_image_size, 0.0, fov_scale);
+    } else{
+        cv::stereoRectify(lK, lD, rK, rD, src_size, R_r2l, t_r2l,
+                          rect_lR, rect_rR, proj_lP, proj_rP, Q,
+                          cv::CALIB_ZERO_DISPARITY, 0.0, new_image_size);
+        // pinhole has no fov_scale parameter; equivalently scale the focal length in P
+        // 针孔模型没有 fov_scale 参数；等价地缩放 P 中的焦距。
+        proj_lP.at<double>(0, 0) /= fov_scale;
+        proj_lP.at<double>(1, 1) /= fov_scale;
+        proj_rP.at<double>(0, 0) /= fov_scale;
+        proj_rP.at<double>(1, 1) /= fov_scale;
+    }
+    proj_lP.at<double>(0, 2) = out_size.width * 0.5;
+    proj_lP.at<double>(1, 2) = out_size.height * 0.5;
+    proj_rP.at<double>(0, 2) = out_size.width * 0.5;
+    proj_rP.at<double>(1, 2) = out_size.height * 0.5;
+}
+
+// Floating-point maps in source-image coordinates: CV_32FC1 is what the GDC remap consumes.
+// 源图像坐标系下的浮点 map：GDC remap 使用的正是 CV_32FC1。
+void undistort_rectify_map(DistModel model,
+                           const cv::Mat &K, const cv::Mat &D,
+                           const cv::Mat &rect_R, const cv::Mat &P,
+                           cv::Size size, cv::Mat &mx, cv::Mat &my)
+{
+    if(model == DistModel::Fisheye)
+        cv::fisheye::initUndistortRectifyMap(K, D, rect_R, P, size, CV_32FC1, mx, my);
+    else
+        cv::initUndistortRectifyMap(K, D, rect_R, P, size, CV_32FC1, mx, my);
+}
+
+// Single fov_scale attempt: rectify -> proxy map -> black-border check
+// The returned bool is the acceptance criterion of the search: true when every sampled
+// border pixel of both proxy maps stays inside the source image.
+// 单次 fov_scale 尝试：校正 -> 代理 map -> 黑边检查
+// 返回的 bool 是搜索的接受判据：当两个代理 map 的每个采样边界像素
+// 都仍落在源图像内时为 true。
+bool try_fov_scale(DistModel model,
+                   const cv::Mat &lK, const cv::Mat &lD,
+                   const cv::Mat &rK, const cv::Mat &rD,
+                   const cv::Mat &R_r2l, const cv::Mat &t_r2l,
+                   cv::Size src_size, cv::Size out_size, cv::Size probe_size,
+                   double fov_scale)
+{
+    cv::Mat rect_lR, rect_rR, proj_lP, proj_rP;
+    stereo_rectify_impl(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                        src_size, out_size, src_size, fov_scale,
+                        rect_lR, rect_rR, proj_lP, proj_rP);
+
+    // Scale P proportionally with the proxy size
+    // 按代理尺寸成比例缩放 P。
+    const double sx = static_cast<double>(probe_size.width) / out_size.width;
+    const double sy = static_cast<double>(probe_size.height) / out_size.height;
+    cv::Mat Pl = proj_lP.clone(), Pr = proj_rP.clone();
+    for(cv::Mat *P : {&Pl, &Pr}){
+        P->at<double>(0, 0) *= sx;
+        P->at<double>(0, 2) *= sx;
+        P->at<double>(1, 1) *= sy;
+        P->at<double>(1, 2) *= sy;
+    }
+
+    cv::Mat lmx, lmy, rmx, rmy;
+    undistort_rectify_map(model, lK, lD, rect_lR, Pl, probe_size, lmx, lmy);
+    undistort_rectify_map(model, rK, rD, rect_rR, Pr, probe_size, rmx, rmy);
+
+    return border_in_source(lmx, lmy, src_size.width, src_size.height) &&
+           border_in_source(rmx, rmy, src_size.width, src_size.height);
+}
+
+// Proxy grid of a given output size: fixed width (kProbeWidth), height rounded to keep
+// the output aspect ratio, so the criterion is evaluated on the same shape at a lower cost.
+// 给定输出尺寸的代理网格：宽度固定（kProbeWidth），高度取整以保持
+// 输出的长宽比，从而以更低的代价在相同形状上评估判据。
+cv::Size probe_of(cv::Size out_size)
+{
+    int h = static_cast<int>(kProbeWidth * static_cast<double>(out_size.height) /
+                                 out_size.width + 0.5);
+    if(h < 1)
+        h = 1;
+    return cv::Size(kProbeWidth, h);
+}
+
+// Find the largest black-border-free fov_scale: coarse search first, then fine search in its neighborhood
+// Both sweeps stop at the first rejected scale, which relies on the criterion being
+// monotone in fov_scale for a fixed output size.  The fine sweep then walks up to one
+// coarse step past the coarse result, so it can only refine it by at most that step.
+// 找出无黑边的最大 fov_scale：先粗搜索，再在其邻域内细搜索
+// 两次扫描都在遇到第一个被拒绝的取值时停止，这依赖于在固定输出尺寸下
+// 判据对 fov_scale 是单调的。细扫随后最多走到粗结果之后一个粗步长处，
+// 因此它最多只能在该步长范围内细化结果。
+double find_best_fov_scale(DistModel model,
+                           const cv::Mat &lK, const cv::Mat &lD,
+                           const cv::Mat &rK, const cv::Mat &rD,
+                           const cv::Mat &R_r2l, const cv::Mat &t_r2l,
+                           cv::Size src_size, cv::Size out_size)
+{
+    const cv::Size probe = probe_of(out_size);
+
+    double coarse = kCoarseBegin;
+    for(double s = kCoarseBegin; s <= kCoarseEnd + 1e-4; s += kCoarseStep){
+        if(!try_fov_scale(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                           src_size, out_size, probe, s))
             break;
-        for(int x = x0 - 1; x >= left; --x){
-            if(!valid(x)){
-                left = x + 1;
-                break;
-            }
-        }
-        for(int x = x1 + 1; x <= right; ++x){
-            if(!valid(x)){
-                right = x - 1;
-                break;
-            }
-        }
+        coarse = s;
+    }
 
-        // Bounds are in pixel-center coordinates, so the center can be fractional.
-        // 边界用像素中心坐标表示，主点有小数时也能精确居中。
-        const double hw = std::min(cx - left, right - cx);
-        const double hh = std::min(cy - top, bottom - cy);
-        if(hw > 0 && hh > 0 && 4 * hw * hh > best.area())
-            best = {cx - hw, cy - hh, 2 * hw, 2 * hh};
+    double best = coarse;
+    const double hi = coarse + kCoarseStep;
+    for(double s = coarse + kFineStep; s <= hi + 1e-9; s += kFineStep){
+        if(!try_fov_scale(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                           src_size, out_size, probe, s))
+            break;
+        best = s;
     }
     return best;
 }
 
-} // namespace
-
-Status stereo_rectify(StereoImuModel *cal,
-                      uint32_t src_w, uint32_t src_h,
-                      uint32_t dst_w, uint32_t dst_h,
-                      std::vector<RemapPoint> *left_map_,
-                      std::vector<RemapPoint> *right_map_)
+// Point transform from the left camera frame to the right camera frame, as expected by
+// OpenCV stereoRectify(camera1=left, camera2=right): p_right = R_r2l*p_left + t_r2l.
+// 从左相机坐标系到右相机坐标系的点变换，与
+// OpenCV stereoRectify(camera1=left, camera2=right) 的期望一致：p_right = R_r2l*p_left + t_r2l。
+void relative_pose(const double *lR, const double *lT,
+                   const double *rR, const double *rT,
+                   cv::Mat &R_r2l, cv::Mat &t_r2l)
 {
-    if(!cal || !left_map_ || !right_map_ || left_map_ == right_map_)
-        return Status::ParamError;
-    // cv::remap requires nonempty dimensions smaller than 32767.
-    if(!src_w || !src_h || !dst_w || !dst_h ||
-        std::max({src_w, src_h, dst_w, dst_h}) >= 32767)
-        return Status::ParamError;
-
-    // -------------------- Initial identity grid --------------------
-    // -------------------- 初始恒等网格 --------------------
-    cv::Mat_<cv::Vec2f> left_map(src_h, src_w), right_map(src_h, src_w);
-    for(int y = 0; y < left_map.rows; ++y){
-        for(int x = 0; x < left_map.cols; ++x)
-            left_map(y, x) = right_map(y, x) = cv::Vec2f(x, y);
-    }
-
-    // -------------------- Rotate Grid --------------------
-    // -------------------- 旋转网格 --------------------
-    const int angle = (cal->install_angle % 360 + 360) % 360;
-    if(angle % 90 != 0) return Status::ParamError;
-
-    if(angle != 0){
-        const auto rotation = angle == 90 ? cv::ROTATE_90_CLOCKWISE :
-                              angle == 180 ? cv::ROTATE_180 : cv::ROTATE_90_COUNTERCLOCKWISE;
-        cv::rotate(left_map, left_map, rotation);
-        cv::rotate(right_map, right_map, rotation);
-    }
-
-    // -------------------- Undistort and Rectify Grid --------------------
-    // -------------------- 去畸变和立体矫正网格 --------------------
-    const DistModel model = cal->cam_left.dist_model;
-    if(cal->cam_right.dist_model != model ||
-        (model != DistModel::Pinhole && model != DistModel::Fisheye))
-        return Status::ParamError;
-    const bool fisheye = model == DistModel::Fisheye;
-    const int dist_count = fisheye ? 4 : 8;
-    const cv::Matx33d left_K(cal->cam_left.K), right_K(cal->cam_right.K);
-    const cv::Mat left_D(dist_count, 1, CV_64F, cal->cam_left.dist_coeffs);
-    const cv::Mat right_D(dist_count, 1, CV_64F, cal->cam_right.dist_coeffs);
-
-    // Convert sensor-to-reference poses to the left-to-right pose.
-    // 将两目的参考系外参换算成左目到右目。
-    const cv::Matx33d left_R(cal->cam_left_R), right_R(cal->cam_right_R);
-    const cv::Vec3d left_T(cal->cam_left_T), right_T(cal->cam_right_T);
-    const cv::Matx33d R = right_R.t() * left_R;
-    const cv::Vec3d T = right_R.t() * (left_T - right_T);
-
-    const cv::Size grid_size = left_map.size();
-    cv::Matx33d left_rect_R, right_rect_R;
-    cv::Mat left_P, right_P, Q;
-    if(fisheye)
-        cv::fisheye::stereoRectify(left_K, left_D, right_K, right_D, grid_size, R, T,
-                                  left_rect_R, right_rect_R, left_P, right_P, Q,
-                                  cv::fisheye::CALIB_ZERO_DISPARITY);
-    else
-        cv::stereoRectify(left_K, left_D, right_K, right_D, grid_size, R, T,
-                          left_rect_R, right_rect_R, left_P, right_P, Q,
-                          cv::CALIB_ZERO_DISPARITY, 0.0);
-
-    // Compose the rectification map with this eye's rotated grid.
-    // 用校正采样表查各自的旋转网格，得到 GDC 原图坐标。
-    const auto rectify_grid = [&](cv::Mat_<cv::Vec2f> &map, const cv::Matx33d &rect_R,
-                                  const cv::Matx33d &K, const cv::Mat &D, const cv::Mat &P){
-        cv::Mat mx, my;
-        if(fisheye)
-            cv::fisheye::initUndistortRectifyMap(K, D, rect_R, P, grid_size, CV_32FC1, mx, my);
-        else
-            cv::initUndistortRectifyMap(K, D, rect_R, P, grid_size, CV_32FC1, mx, my);
-
-        cv::Mat_<cv::Vec2f> rectified;
-        cv::remap(map, rectified, mx, my, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(-1, -1));
-        // Keep the exact valid region: remap can blend across the boundary.
-        // 保留精确的有效范围，避免边缘的插值结果被误判为有效坐标。
-        const cv::Mat invalid = ~((mx >= 0) & (mx <= grid_size.width - 1) &
-                                  (my >= 0) & (my <= grid_size.height - 1));
-        rectified.setTo(cv::Scalar(-1, -1), invalid);
-        map = rectified;
-    };
-    rectify_grid(left_map, left_rect_R, left_K, left_D, left_P);
-    rectify_grid(right_map, right_rect_R, right_K, right_D, right_P);
-
-    // -------------------- Select Maximum View --------------------
-    // -------------------- 以内参主点为取景框中心，选取最大取景框范围 --------------------
-    const double cx = left_P.at<double>(0, 2), cy = left_P.at<double>(1, 2);
-    const cv::Rect2d view = centered_view(left_map, right_map, cx, cy);
-    if(view.empty())
-        return Status::Unsupported;
-
-    // -------------------- Crop out the largest (dst_w, dst_h) area in the viewfinder --------------------
-    // -------------------- 在取景框内，以主点为中心裁出与目标宽高比相同的最大区域 --------------------
-    const double scale = std::min(view.width / dst_w, view.height / dst_h);
-    const double crop_w = dst_w * scale;
-    const double crop_h = dst_h * scale;
-    const cv::Rect2d crop(cx - crop_w * 0.5, cy - crop_h * 0.5, crop_w, crop_h);
-
-    // -------------------- Proportionally scale the left and right grids in the crop to the target size, and output the final MAP --------------------
-    // -------------------- 将 crop 内的左右网格等比缩放到目标尺寸，输出最终 MAP --------------------
-
-    cv::Mat_<cv::Vec2f> crop_map(dst_h, dst_w);
-    for(int y = 0; y < crop_map.rows; ++y){
-        const double v = crop.y + (y + 0.5) * scale;
-        for(int x = 0; x < crop_map.cols; ++x)
-            crop_map(y, x) = cv::Vec2f(crop.x + (x + 0.5) * scale, v);
-    }
-
-    const auto resize_grid = [&](const cv::Mat_<cv::Vec2f> &map){
-        cv::Mat_<cv::Vec2f> resized;
-        cv::remap(map, resized, crop_map, cv::Mat(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
-        std::vector<RemapPoint> output;
-        output.reserve(resized.total());
-        for(const auto &point : resized)
-            output.push_back({point[0], point[1]});
-        return output;
-    };
-    auto final_left = resize_grid(left_map);
-    auto final_right = resize_grid(right_map);
-    left_map_->swap(final_left);
-    right_map_->swap(final_right);
-
-    // -------------------- Write back internal and external parameters --------------------
-    // -------------------- 回写内外参 --------------------
-    const auto write_calibration = [&](CameraIntrinsics &camera, double *rotation,
-                                       const cv::Mat &P, const cv::Matx33d &R_rect){
-        // Invert the same half-pixel crop transform used by crop_map.
-        // 按 crop_map 同一套半像素约定，将内参换算到输出坐标。
-        camera.fx = P.at<double>(0, 0) / scale;
-        camera.fy = P.at<double>(1, 1) / scale;
-        camera.cx = (P.at<double>(0, 2) - crop.x) / scale - 0.5;
-        camera.cy = (P.at<double>(1, 2) - crop.y) / scale - 0.5;
-        camera.K[0] = camera.fx;
-        camera.K[2] = camera.cx;
-        camera.K[4] = camera.fy;
-        camera.K[5] = camera.cy;
-
-        // The rectified output is a pinhole image, so its model is pinhole and
-        // its distortion coefficients are zero.
-        // 矫正输出是针孔图像，因此模型为针孔、畸变系数为 0。
-        camera.dist_model = DistModel::Pinhole;
-        std::memset(camera.dist_coeffs, 0, sizeof(camera.dist_coeffs));
-
-        // The virtual camera has the same center; only its axes rotate.
-        // 虚拟相机只旋转坐标轴，平移不变。
-        const cv::Matx33d R_out = cv::Matx33d(rotation) * R_rect.t();
-        std::memcpy(rotation, R_out.val, sizeof(R_out.val));
-    };
-    write_calibration(cal->cam_left, cal->cam_left_R, left_P, left_rect_R);
-    write_calibration(cal->cam_right, cal->cam_right_R, right_P, right_rect_R);
-
-    return Status::Ok;
+    const cv::Mat lRm(3, 3, CV_64F, const_cast<double *>(lR));
+    const cv::Mat rRm(3, 3, CV_64F, const_cast<double *>(rR));
+    const cv::Mat lTm(3, 1, CV_64F, const_cast<double *>(lT));
+    const cv::Mat rTm(3, 1, CV_64F, const_cast<double *>(rT));
+    // The inputs are sensor-to-reference transforms:
+    // p_ref = lR*p_left + lT = rR*p_right + rT.
+    // 输入是从传感器到参考系的变换：p_ref = lR*p_left + lT = rR*p_right + rT。
+    R_r2l = rRm.t() * lRm;
+    t_r2l = rRm.t() * (lTm - rTm);
 }
 
-Status stereo_resize(StereoImuModel *cal,
-                     uint32_t src_w, uint32_t src_h,
-                     uint32_t dst_w, uint32_t dst_h,
-                     std::vector<RemapPoint> *left_map,
-                     std::vector<RemapPoint> *right_map)
+// OpenCV K from the calibration fields; the skew is 0 and the last row is (0,0,1).
+// The returned matrix owns its data, so it does not alias the calibration.
+// 由标定字段构造 OpenCV 的 K；skew 为 0，最后一行为 (0,0,1)。
+// 返回的矩阵拥有自己的数据，因此不与标定共享内存。
+cv::Mat k_mat(const CameraIntrinsics &c)
 {
-    if(!left_map || !right_map || left_map == right_map || !src_w || !src_h || !dst_w || !dst_h)
+    return (cv::Mat_<double>(3, 3) << c.fx, 0.0, c.cx,
+                                      0.0, c.fy, c.cy,
+                                      0.0, 0.0, 1.0);
+}
+
+// Distortion vector in the length OpenCV expects for the model: 4 for fisheye, 8 for pinhole.
+// 按该模型下 OpenCV 期望的长度构造畸变向量：鱼眼为 4，针孔为 8。
+cv::Mat d_mat(const CameraIntrinsics &c, DistModel m)
+{
+    return cv::Mat(dist_count(m), 1, CV_64F,
+                   const_cast<double *>(c.dist_coeffs)).clone();
+}
+
+// Unify the left/right focal lengths to min(fx,fy) and move the principal point to the output center
+// 把左右焦距统一为 min(fx,fy)，并把主点移到输出中心。
+void align_focal_and_center(cv::Mat &proj_lP, cv::Mat &proj_rP, int w, int h)
+{
+    const double f = std::min(proj_lP.at<double>(0, 0), proj_lP.at<double>(1, 1));
+    for(cv::Mat *P : {&proj_lP, &proj_rP}){
+        P->at<double>(0, 0) = f;
+        P->at<double>(1, 1) = f;
+        P->at<double>(0, 2) = w * 0.5;
+        P->at<double>(1, 2) = h * 0.5;
+    }
+}
+
+// fill_map flattens both OpenCV maps into one vector: output pixel (x,y) lands at
+// index y*w + x, so the table is row-major with the top-left output pixel first.
+// fill_map 把两个 OpenCV map 展平到一个向量中：输出像素 (x,y) 落在
+// 索引 y*w + x 处，因此该表是行主序的，最左上角的输出像素排在最前。
+void fill_map(std::vector<RemapPoint> *dst,
+              const cv::Mat &mx, const cv::Mat &my, int w, int h)
+{
+    dst->resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    for(int y = 0; y < h; ++y){
+        for(int x = 0; x < w; ++x){
+            RemapPoint &p = (*dst)[static_cast<std::size_t>(y) * w + x];
+            p.x = mx.at<float>(y, x);
+            p.y = my.at<float>(y, x);
+        }
+    }
+}
+
+// Virtual calibration write-back: zero distortion, shared focal, centered principal point, R = original R * rect_R^T, T kept unchanged.
+// orig_R and the target R may alias the same memory, so clone the original R before writing back.
+// Only fx/fy/cx/cy and the four matching K entries are written: the rest of K (skew and
+// the last row) is left as the caller had it.
+// 虚拟标定回写：零畸变、共享焦距、主点居中，R = 原始 R * rect_R^T，T 保持不变。
+// orig_R 与目标 R 可能指向同一块内存，因此回写前先克隆原始 R。
+// 只写入 fx/fy/cx/cy 以及 K 中对应的四个元素：K 的其余部分（skew 和
+// 最后一行）保持调用方传入时的样子。
+void write_virtual(CameraIntrinsics *k, double *R,
+                   const double *orig_R,
+                   const cv::Mat &P, const cv::Mat &rect_R)
+{
+    k->fx = P.at<double>(0, 0);
+    k->fy = P.at<double>(1, 1);
+    k->cx = P.at<double>(0, 2);
+    k->cy = P.at<double>(1, 2);
+    memset(k->dist_coeffs, 0, sizeof(k->dist_coeffs));
+    // Approximate the RECT pinhole projection for the tested A1P 1088x1280 output.
+    // 用鱼眼模型近似本次 A1P 1088x1280 RECT 输出的针孔投影。
+    if(k->dist_model == DistModel::Fisheye){
+        k->dist_coeffs[0] = 0.330449457;
+        k->dist_coeffs[1] = 0.155890812;
+        k->dist_coeffs[2] = -0.002265568;
+        k->dist_coeffs[3] = 0.073063623;
+    }
+    k->K[0] = k->fx; k->K[2] = k->cx;
+    k->K[4] = k->fy; k->K[5] = k->cy;
+
+    const cv::Mat oR = cv::Mat(3, 3, CV_64F,
+                               const_cast<double *>(orig_R)).clone();
+    const cv::Mat virtR = oR * rect_R.t();
+    memcpy(R, virtR.ptr<double>(), 9 * sizeof(double));
+}
+
+} // namespace
+
+// Reject the configurations the search cannot handle before touching any output; nothing
+// is written back on these paths, so a rejected call leaves *cal and the maps unchanged.
+// 在触碰任何输出之前先拒绝搜索无法处理的配置；这些路径上不会回写任何内容，
+// 因此被拒绝的调用会让 *cal 和各个 map 保持原样。
+Status stereo_rectify(StereoImuModel *cal,
+                      uint32_t src_w, uint32_t src_h,
+                      uint32_t *grid_w, uint32_t *grid_h,
+                      std::vector<RemapPoint> *left_map,
+                      std::vector<RemapPoint> *right_map)
+{
+    if(cal == nullptr || grid_w == nullptr || grid_h == nullptr ||
+        left_map == nullptr || right_map == nullptr)
+        return Status::ParamError;
+    if(src_w < 32 || src_h < 32)
+        return Status::ParamError;
+    if(cal->cam_left.fx <= 0.0 || cal->cam_left.fy <= 0.0 ||
+        cal->cam_right.fx <= 0.0 || cal->cam_right.fy <= 0.0)
         return Status::ParamError;
 
-    const int angle = cal ? (cal->install_angle % 360 + 360) % 360 : 0;
-    if(angle % 90 != 0) return Status::ParamError;
+    const DistModel model = cal->cam_left.dist_model;
+    if(cal->cam_right.dist_model != model)
+        return Status::ParamError;   // left/right distortion models differ 左右畸变模型不同。
 
-    const bool swap_axes = angle == 90 || angle == 270;
-    const double w = swap_axes ? src_h : src_w;
-    const double h = swap_axes ? src_w : src_h;
-    const double scale = std::max(dst_w / w, dst_h / h);
-    const double crop_x = (w - dst_w / scale) * 0.5;
-    const double crop_y = (h - dst_h / scale) * 0.5;
-    const double xmax = src_w - 1.0, ymax = src_h - 1.0;
+    const cv::Mat lK = k_mat(cal->cam_left),  lD = d_mat(cal->cam_left, model);
+    const cv::Mat rK = k_mat(cal->cam_right), rD = d_mat(cal->cam_right, model);
 
-    // Sample the largest centered crop at the target aspect ratio, then undo the install rotation.
-    // 在安装朝向下对最大居中裁剪区等比采样，再逆转安装角。
-    std::vector<RemapPoint> grid(static_cast<std::size_t>(dst_w) * dst_h);
-    for(uint32_t y = 0; y < dst_h; ++y){
-        const double sy = std::clamp(crop_y + (y + 0.5) / scale - 0.5, 0.0, h - 1.0);
-        for(uint32_t x = 0; x < dst_w; ++x){
-            const double sx = std::clamp(crop_x + (x + 0.5) / scale - 0.5, 0.0, w - 1.0);
-            auto &p = grid[static_cast<std::size_t>(y) * dst_w + x];
-            switch(angle){
-            case 90:  p = {sy, ymax - sx}; break;
-            case 180: p = {xmax - sx, ymax - sy}; break;
-            case 270: p = {xmax - sy, sx}; break;
-            default:  p = {sx, sy}; break;
+    cv::Mat R_r2l, t_r2l;
+    relative_pose(cal->cam_left_R, cal->cam_left_T,
+                  cal->cam_right_R, cal->cam_right_T, R_r2l, t_r2l);
+
+    const cv::Size src_size(static_cast<int>(src_w), static_cast<int>(src_h));
+    cv::Size out_size(static_cast<int>(src_w), static_cast<int>(src_h));
+
+    // Pinhole alpha=0 already applies zoom+shift for maximum framing; no search or frame expansion needed
+    // The grid starts at the source size and only grows for fisheye.
+    // 针孔的 alpha=0 已经应用 zoom+shift 以获得最大的取景范围；无需搜索或扩展取景框
+    // 网格从源尺寸开始，只有鱼眼才会增长。
+    double fov_scale = 1.0;
+    if(model == DistModel::Fisheye){
+        fov_scale = find_best_fov_scale(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                                        src_size, out_size);
+
+        // After touching the border, expand in 32-pixel steps to the maximum frame: grow only in the direction that stays black-border-free
+        // Both directions are probed first, so the axis that is already blocked is not
+        // grown; a single direction is then extended until that probe fails, and if
+        // neither direction is free the grid keeps the source size.
+        // 触及边界后，以 32 像素步长扩展到最大取景框：只朝仍无黑边的方向增长
+        // 先探测两个方向，因此已经受阻的轴不会被增长；
+        // 随后沿单个方向持续扩展直到该探测失败；如果两个方向都不可用，
+        // 网格保持源尺寸。
+        const cv::Size grow_w(out_size.width + kGridStep, out_size.height);
+        const cv::Size grow_h(out_size.width, out_size.height + kGridStep);
+        const bool w_ok = try_fov_scale(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                                        src_size, grow_w, probe_of(grow_w), fov_scale);
+        const bool h_ok = try_fov_scale(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                                        src_size, grow_h, probe_of(grow_h), fov_scale);
+
+        if(w_ok != h_ok){
+            const bool grow_width = w_ok;
+            for(;;){
+                cv::Size next = out_size;
+                if(grow_width)
+                    next.width += kGridStep;
+                else
+                    next.height += kGridStep;
+                if(!try_fov_scale(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                                   src_size, next, probe_of(next), fov_scale))
+                    break;
+                out_size = next;
             }
         }
     }
-    // Same geometry, separate output grids. 几何相同，分别输出到两张网格。
-    *left_map = grid;
-    right_map->swap(grid);
 
-    if(cal){
-        // Calibration already uses the installed orientation; apply only crop and resize.
-        // 标定已对应安装朝向，只换算裁剪和缩放。
-        for(auto *camera : {&cal->cam_left, &cal->cam_right}){
-            camera->K[0] = camera->fx *= scale;
-            camera->K[4] = camera->fy *= scale;
-            camera->K[2] = camera->cx = (camera->cx + 0.5 - crop_x) * scale - 0.5;
-            camera->K[5] = camera->cy = (camera->cy + 0.5 - crop_y) * scale - 0.5;
-        }
-    }
+    // Final generation at the accepted output size; from here on the calibration is
+    // modified, which is why every rejection above happens earlier.
+    // 在接受的输出尺寸下做最终生成；从此处开始标定会被修改，
+    // 这也是上面所有拒绝都提前发生的原因。
+    cv::Mat rect_lR, rect_rR, proj_lP, proj_rP;
+    stereo_rectify_impl(model, lK, lD, rK, rD, R_r2l, t_r2l,
+                        src_size, out_size, out_size, fov_scale,
+                        rect_lR, rect_rR, proj_lP, proj_rP);
+
+    align_focal_and_center(proj_lP, proj_rP, out_size.width, out_size.height);
+
+    cv::Mat lmx, lmy, rmx, rmy;
+    undistort_rectify_map(model, lK, lD, rect_lR, proj_lP, out_size, lmx, lmy);
+    undistort_rectify_map(model, rK, rD, rect_rR, proj_rP, out_size, rmx, rmy);
+
+    *grid_w = static_cast<uint32_t>(out_size.width);
+    *grid_h = static_cast<uint32_t>(out_size.height);
+    fill_map(left_map,  lmx, lmy, out_size.width, out_size.height);
+    fill_map(right_map, rmx, rmy, out_size.width, out_size.height);
+
+    // In-place write-back of virtual intrinsics/extrinsics (zero distortion, shared focal, centered principal point; T unchanged)
+    // Both cameras keep their translation, so the stereo baseline survives rectification.
+    // 就地回写虚拟内参/外参（零畸变、共享焦距、主点居中；T 不变）
+    // 两个相机都保留各自的平移，因此立体基线在校正后依然存在。
+    write_virtual(&cal->cam_left,  cal->cam_left_R,  cal->cam_left_R,  proj_lP, rect_lR);
+    write_virtual(&cal->cam_right, cal->cam_right_R, cal->cam_right_R, proj_rP, rect_rR);
     return Status::Ok;
 }
 

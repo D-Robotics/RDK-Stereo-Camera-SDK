@@ -4,14 +4,12 @@ Typical use::
 
     import dstereo_cam
 
-    config = dstereo_cam.preset("GS130WI", 30, 200)
-    config["camera_config"].update(
-        native_output_width=544, native_output_height=448,
-        rectify_output_width=544, rectify_output_height=448,
+    config = dstereo_cam.preset(
+        "GS130WI", dstereo_cam.CameraMode.RECT, 544, 448, 30, 200
     )
     with dstereo_cam.Device(config) as dev:
         dev.start()
-        frame = dev.read_image(dstereo_cam.VflowType.RECTIFY)
+        frame = dev.read_image()
 
 ``read_image`` and ``read_imu`` return ``None`` when there is nothing to hand
 back, so a capture loop only has to test for that.  Everything else raises
@@ -28,6 +26,7 @@ from ._types import (
     Calibration,
     CameraIndex,
     CameraIntrinsics,
+    CameraMode,
     DistModel,
     ErrorCode,
     FifoMode,
@@ -36,7 +35,6 @@ from ._types import (
     ImuPacket,
     ReferenceFrame,
     StereoLayout,
-    VflowType,
 )
 
 
@@ -76,7 +74,7 @@ __all__ = [
     "package_version",
     "__version__",
     "ErrorCode",
-    "VflowType",
+    "CameraMode",
     "CameraIndex",
     "StereoLayout",
     "FifoMode",

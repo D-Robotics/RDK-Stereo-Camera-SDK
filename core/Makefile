@@ -196,9 +196,6 @@ confirm:
 	    printf '  %s%s%s\n\n' "$$D" "$$L" "$$R"; \
 	    printf '    %sCheck that the build platform matches the platform you will run on.%s\n\n' \
 	        "$$Y" "$$R"; \
-	    printf '    If you want to build for RDK X5, run:   %smake RDKX5%s\n' "$$C" "$$R"; \
-	    printf '    If you want to build for RDK S100, run: %smake RDKS100%s\n' "$$C" "$$R"; \
-	    printf '    If you want to build for RDK S600, run: %smake RDKS600%s\n\n' "$$C" "$$R"; \
 	    printf '    %sBuild?%s [Y/n] ' "$$B" "$$R"; \
 	} >&2; \
 	read -r a || exit 1; \
@@ -371,14 +368,13 @@ $(DEB_FILE): $(LIB_STATIC) $(LIB_FULL) $(SAMPLE_BINS) $(TOOL_BINS) $(OUT_DIR)/ds
 # Sources are auto-discovered, so adding a file needs no Makefile edit.
 
 # base module
-.PHONY: base fifo file i2c rectify tracker
+.PHONY: base fifo i2c rectify tracker
 
-base:    fifo file i2c rectify tracker
+base:    fifo i2c rectify tracker
 
 fifo:                          # header-only, nothing to compile
 	@echo "fifo: header-only, nothing to compile"
 
-file:    $(call to_obj,$(wildcard src/base/file/*.cpp))
 i2c:     $(call to_obj,$(wildcard src/base/i2c/*.cpp))
 rectify: $(call to_obj,$(wildcard src/base/rectify/*.cpp))
 tracker: $(call to_obj,$(wildcard src/base/tracker/*.cpp))
