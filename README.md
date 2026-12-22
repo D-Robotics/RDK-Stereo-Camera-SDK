@@ -4,8 +4,6 @@
 
 The RDK Stereo Camera SDK supports the RDK stereo camera and its onboard IMU on RDK boards. It consists of a native C library plus Python and ROS 2 wrappers built on it.
 
-> **Developer preview (Alpha).** This release is intended for evaluation. Interfaces, configuration presets and behaviour may change without notice. Feedback and contributions are welcome through the [D-Robotics developer community](https://forum.d-robotics.cc/).
-
 ## Overview
 
 The hardware pipeline is implemented once, in the native library: sensor capture and ISP processing, rectification on the GDC hardware, calibration read from the onboard EEPROM, and IMU sampling aligned to the camera time base through FSYNC.
