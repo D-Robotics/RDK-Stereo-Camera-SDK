@@ -60,6 +60,10 @@ constexpr uint8_t kPacketSize = 16;
 constexpr uint8_t kFsyncMask  = 0x0C;   // packet header bits[3:2] 数据包头 bits[3:2]
 constexpr uint8_t kFsyncVal   = 0x0C;   // 11 = F-SYNC delta; 10 = normal timestamp 11 = F-SYNC 增量；10 = 普通时间戳
 
+// Remember the previous valid FIFO packet to reject a consecutive FSYNC tag.
+// 记录上一个有效 FIFO 包，用于拒绝连续的 FSYNC 标记。
+bool previous_fsync = false;
+
 
 // {physical value, register bits}. Keyed by physical value for easy line-by-line checking against the datasheet.
 // {物理值, 寄存器位}。以物理值为键，便于逐行与数据手册核对。
@@ -205,6 +209,7 @@ Status init(base::I2cDevice &bus, const ImuConfig &cfg)
 
 Status start(base::I2cDevice &bus)
 {
+    previous_fsync = false;
     // Bypass, flush, then stream.  FIFO_FLUSH clears itself and must not be written 0.
     // 先直通、再清空，然后开始出流。FIFO_FLUSH 会自行清零，不得写 0。
     if(bus.update(kFifoConfig1, 0x03, 0x01) != Status::Ok)
@@ -257,7 +262,9 @@ Status read(base::I2cDevice &bus, ImuHwFifo16Packet *out, std::size_t cap, std::
             continue;
 
         ImuHwFifo16Packet &s = out[used];
-        s.is_fsync = (p[0] & kFsyncMask) == kFsyncVal;
+        const bool raw_fsync = (p[0] & kFsyncMask) == kFsyncVal;
+        s.is_fsync = raw_fsync && !previous_fsync;
+        previous_fsync = raw_fsync;
         s.accel[0] = static_cast<int16_t>((p[1]  << 8) | p[2]);
         s.accel[1] = static_cast<int16_t>((p[3]  << 8) | p[4]);
         s.accel[2] = static_cast<int16_t>((p[5]  << 8) | p[6]);
