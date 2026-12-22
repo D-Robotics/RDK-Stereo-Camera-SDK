@@ -22,7 +22,7 @@
 | 型号 | IMU | RDK X5 | RDK S100 | RDK S600 |
 | --- | --- | --- | --- | --- |
 | GS130W | 无 | 支持 | 支持 | 支持 |
-| GS130WI | 有 | 支持 | 支持 | 支持 |
+| GS130WI | 有，ICM-42688-P | 支持 | 支持 | 支持 |
 | A1 | 无 | 支持 | 支持 | 支持 |
 | A1P | 有，ICM-42607-C | 支持 | 支持 | 支持 |
 
@@ -34,12 +34,14 @@
 - **ROS 2**：Humble 或 Jazzy。先 source 板上安装的发行版，TROS 系统上再 source TROS 的 overlay：
 
   ```bash
-  source /opt/ros/humble/setup.bash     # 或：source /opt/ros/jazzy/setup.bash
-  source /opt/tros/humble/setup.bash    # 仅 TROS，发行版与上面保持一致
+  source /opt/ros/*/setup.bash
+  source /opt/tros/*/setup.bash    # 仅 TROS，发行版与上面保持一致
   ```
 
 - **SDK**：`dstereo-cam` 包，提供 `libdstereocam.so`、`libdstereocam.a`、`dstereo_cam.h` 与 `dstereo_cam_define.h`，需要单独安装。
-- **可选**：TROS 的 `hobot_codec` 与 `websocket`（网页预览），以及 `hobot_stereonet`（双目深度）。
+- **hobot_codec**：D-Robotics TROS 功能包，通常 RDK OS 自带，代码仓库见 https://github.com/D-Robotics/hobot_codec。
+- **websocket**：D-Robotics TROS 功能包，网页预览需要，通常 RDK OS 自带。
+- **hobot_stereonet**：D-Robotics TROS 功能包，通常 RDK OS 自带，代码仓库见 https://github.com/D-Robotics/hobot_stereonet。
 
 ## 构建
 
@@ -57,7 +59,8 @@ sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-archite
 
 ```bash
 cd ros2
-source /opt/ros/humble/setup.bash     # 或：source /opt/ros/jazzy/setup.bash
+source /opt/ros/*/setup.bash
+source /opt/tros/*/setup.bash
 colcon build --packages-select dstereo_cam
 source install/setup.bash
 ```
