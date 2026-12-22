@@ -300,22 +300,22 @@ bool full(base::I2cDevice &bus)
     return (val & 0x02) != 0;   // INT_STATUS bit1 = FIFO_FULL (auto-cleared on read) INT_STATUS bit1 = FIFO_FULL（读取时自动清除）
 }
 
-// DC signal-path group delay (Table 3), in milliseconds, including bypass.
-// 表 3 的信号链直流群延迟，单位毫秒，包含旁路档。
+// DC signal-path group delay (Table 3), in 0.1 ms units, including bypass.
+// 表 3 的信号链直流群延迟，单位为 0.1 毫秒，包含旁路档。
 struct DelayRow {
     uint8_t odr;
-    uint8_t ms[kBwSelCount];
+    uint16_t tenths_ms[kBwSelCount];
 };
 constexpr DelayRow kGroupDelay[] = {
     // ODR code (Hz)          UI filter bandwidth code: 0 .. 7
-    {0x05, { 1,  1,  2,  3,  3,  5,  7, 10}}, // 1600 Hz
-    {0x06, { 1,  2,  2,  3,  4,  5,  7, 10}}, //  800 Hz
-    {0x07, { 2,  2,  3,  3,  4,  6,  8, 11}}, //  400 Hz
-    {0x08, { 3,  3,  4,  5,  6,  7,  9, 12}}, //  200 Hz
-    {0x09, { 5,  6,  6,  7,  8, 10, 11, 15}}, //  100 Hz
-    {0x0A, {10, 11, 11, 12, 13, 15, 16, 20}}, //   50 Hz
-    {0x0B, {20, 21, 21, 22, 23, 25, 26, 30}}, //   25 Hz
-    {0x0C, {40, 41, 41, 42, 43, 45, 46, 50}}, // 12.5 Hz
+    {0x05, { 10,  10,  20,  30,  30,  50,  70, 100}}, // 1600 Hz
+    {0x06, { 10,  20,  20,  30,  40,  50,  70, 100}}, //  800 Hz
+    {0x07, {20 + 2, 20 + 16, 30 + 9, 30 + 18, 40 + 14, 60 + 10, 80 + 8, 110 + 10}}, //  400 Hz
+    {0x08, {30 + 4, 30 + 15, 40 + 10, 50 + 8, 60 + 7, 70 + 14, 90 + 11, 120 + 13}}, //  200 Hz
+    {0x09, { 50,  60,  60,  70,  80, 100, 110, 150}}, //  100 Hz
+    {0x0A, {100, 110, 110, 120, 130, 150, 160, 200}}, //   50 Hz
+    {0x0B, {200, 210, 210, 220, 230, 250, 260, 300}}, //   25 Hz
+    {0x0C, {400, 410, 410, 420, 430, 450, 460, 500}}, // 12.5 Hz
 };
 
 Status group_delay_ns(base::I2cDevice &bus, uint64_t *delay_ns)
@@ -334,13 +334,13 @@ Status group_delay_ns(base::I2cDevice &bus, uint64_t *delay_ns)
     const uint8_t gyro_bw   = gyro_config1 & 0x07;
     const uint8_t accel_bw  = accel_config1 & 0x07;
 
-    uint8_t gyro_delay = 0, accel_delay = 0;
+    uint16_t gyro_delay = 0, accel_delay = 0;
     for(const DelayRow &row : kGroupDelay){
-        if(row.odr == gyro_odr)gyro_delay = row.ms[gyro_bw];
-        if(row.odr == accel_odr)accel_delay = row.ms[accel_bw];
+        if(row.odr == gyro_odr)gyro_delay = row.tenths_ms[gyro_bw];
+        if(row.odr == accel_odr)accel_delay = row.tenths_ms[accel_bw];
     }
     if(gyro_delay == 0 || gyro_delay != accel_delay)return Status::Unsupported;
-    *delay_ns = static_cast<uint64_t>(gyro_delay) * 1000000ULL;
+    *delay_ns = static_cast<uint64_t>(gyro_delay) * 100000ULL;
     return Status::Ok;
 }
 
