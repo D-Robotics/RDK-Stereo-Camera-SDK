@@ -165,7 +165,7 @@ The configuration is a plain nested dict with five sections, mirroring `dsc_conf
 | `camera_fifo` | `depth`, `mode` |
 | `imu_fifo` | `depth`, `mode` |
 
-- `bus_mipi_rx` and `bus_reset_gpio` are `{bus: slot}` dicts, since the C arrays behind them are sparse lookup tables. `bus_num` is not a field; it is `len(bus)`.
+- `bus_mipi_rx` and `bus_reset_gpio` are `{bus: mipi_rx}` and `{bus: gpio}` dicts, respectively. `bus_num` is not a field in the dict; it is `len(bus)`.
 - `tuning_file` and `from_file` are `str` paths or `None`; `None` means load no tuning file / read the hardware EEPROM, which is meaningful to the SDK rather than "unset". `from_file` must name a raw `.bin` EEPROM image.
 - Every other `None` is rejected when the `Device` is constructed, so nothing silently stays at zero.
 

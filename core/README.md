@@ -22,7 +22,7 @@ Both streams share the camera frame rate. Each has its own output size and stitc
 | Model | Description | RDK X5 | RDK S100 | RDK S600 |
 | --- | --- | --- | --- | --- |
 | GS130W | Dual SC132GS, no IMU, landscape 1280×1088, 80 mm baseline | Supported | Supported | Supported |
-| GS130WI | Dual SC132GS, IMU model ICM42688-P, portrait 1088×1280, 70 mm baseline | Supported | Supported | Supported |
+| GS130WI | Dual SC132GS, IMU model ICM-42688-P, portrait 1088×1280, 70 mm baseline | Supported | Supported | Supported |
 | A1 | A1P without the IMU | Supported | Supported | Supported |
 | A1P | Dual SC132GS, IMU model ICM-42607-C, portrait 1088×1280, 70 mm baseline | Supported | Supported | Supported |
 
@@ -197,7 +197,7 @@ Errors are returned as `dsc_err_t`:
 | --- | --- |
 | `DSC_OK` | Success |
 | `DSC_PARAM_ERROR` | Invalid argument or state |
-| `DSC_UNSUPPORTED` | Unsupported stream, layout or operation |
+| `DSC_UNSUPPORTED` | Unsupported configuration or operation |
 | `DSC_NOT_FOUND` | Stereo sensors not found or required calibration not recognized |
 | `DSC_HW_ERROR` | Hardware or I/O error |
 | `DSC_TIMEOUT` | A non-blocking read found an empty queue. Try again later. |
@@ -312,7 +312,7 @@ Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enablin
 
 **Image timestamps**
 
-Each eye has its own `timestamp_ns`. The SDK estimates mid-exposure as the midpoint between the LPWM trigger edge and the frame start. If the frame start is not later than the trigger, it uses the trigger time. An invalid trigger yields zero. The timestamp of a stitched image is the midpoint of the two eye timestamps.
+Each eye has its own `timestamp_ns`. The SDK estimates mid-exposure as the midpoint between the LPWM trigger edge and the frame start. If the frame start is not later than the trigger, it uses the trigger time. If the trigger time is invalid, frame reads return `DSC_HW_ERROR`. The timestamp of a stitched image is the midpoint of the two eye timestamps.
 
 ### 4.6 Reading IMU Data
 
