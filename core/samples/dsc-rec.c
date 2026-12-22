@@ -3,22 +3,27 @@
  * @brief Record camera frames and IMU packets into index ranges
  * @brief 把相机帧与 IMU 数据包按索引区间录制下来
  *
- * usage: dsc-rec <cam_from> <cam_to> <imu_from> <imu_to> <out_dir> <stitch>
- *                   <device> <mode> <width> <height> <fps> <odr>
+ * usage: dsc-rec <device> <native_en> <native_width> <native_height>
+ *                <rectify_en> <rectify_width> <rectify_height> <fps> <odr>
+ *                <vflow_type> <cam_from> <cam_to> <imu_from> <imu_to> <dir>
  *
  *   Positional arguments, all required, no flags:
  *
+ *   <device>         device model: GS130W | GS130WI | A1 | A1P
+ *   <native_en>      enable the native stream: 0 | 1
+ *   <native_width>   native output width in pixels, ignored when disabled
+ *   <native_height>  native output height in pixels, ignored when disabled
+ *   <rectify_en>     enable the rectify stream: 0 | 1
+ *   <rectify_width>  rectify output width in pixels, ignored when disabled
+ *   <rectify_height> rectify output height in pixels, ignored when disabled
+ *   <fps>            camera frame rate
+ *   <odr>            IMU output data rate in Hz
+ *   <vflow_type>     which stream to record: native | rectify | all
  *   <cam_from>, <cam_to>  half-open camera index range [from, to) to keep,
  *                         from = -1 records no camera frames
  *   <imu_from>, <imu_to>  the same for IMU packets
- *   <out_dir>             output directory, created when missing
- *   <stitch>              non-zero records one stitched left-right frame per
- *                         camera index, 0 records one file per eye
- *   <device>              device model: GS130W | GS130WI | A1 | A1P
- *   <mode>                pipeline mode: raw | resize | rect (anything else is raw)
- *   <width>, <height>     output size in pixels
- *   <fps>                 camera frame rate
- *   <odr>                 IMU output data rate in Hz
+ *   <dir>            output directory, created when missing; frames land in
+ *                    <dir>/native and/or <dir>/rectify, the IMU in <dir>/imu.csv
  *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
@@ -39,28 +44,29 @@
 
 #define MAX_FRAMES 512   /* the kept range lives in RAM: ~2 GiB at 1088x1280 stereo 保留的区间常驻内存：1088x1280 双目约 2 GiB */
 #define REPORT_US  1000000
+#define MAX_STREAMS 2
 
 static volatile sig_atomic_t stop = 0;
 static void on_sigint(int sig){(void)sig; stop = 1;}
 
 static uint64_t now_us(void);
 static void mkdir_p(const char *path);
-static void report(uint64_t t0, bool keep_cam, size_t ncam, size_t cam_cap,
+static void report(uint64_t t0, const bool *keep_cam, const size_t *ncam, size_t cam_cap,
                    bool keep_imu, size_t nimu, size_t imu_cap);
-static bool get_frame(dsc_device_t *dev, bool stitch, dsc_image_nv12_t f[2]);
-static void save_frame(const char *dir, long index, const char *suffix,
+static bool get_frame(dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t f[2]);
+static void save_frame(const char *dir, const char *stream, long index, const char *suffix,
                        const dsc_image_nv12_t *image);
 static void save_imu(const char *dir, long from, const dsc_imu_packet_t *imu, size_t n);
 
 int main(int argc, char **argv)
 {
-    if(argc < 13)return 1;
+    if(argc < 16)return 1;
     signal(SIGINT, on_sigint);
 
-    const long cam_from = atol(argv[1]), cam_to = atol(argv[2]);
-    const long imu_from = atol(argv[3]), imu_to = atol(argv[4]);
-    const char *dir = argv[5];
-    const bool stitch = (atoi(argv[6]) != 0);
+    const char *device = argv[1];
+    const long cam_from = atol(argv[11]), cam_to = atol(argv[12]);
+    const long imu_from = atol(argv[13]), imu_to = atol(argv[14]);
+    const char *dir = argv[15];
     const bool keep_cam = (cam_from >= 0), keep_imu = (imu_from >= 0);
 
     if(!keep_cam && !keep_imu){
@@ -72,28 +78,55 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* Pick the streams to record from <vflow_type>, then require them to be enabled. */
+    /* 按 <vflow_type> 选出要录的流，并要求它们在配置中已启用。 */
+    const bool all = !strcmp(argv[10], "all");
+    const bool want_native = all || !strcmp(argv[10], "native");
+    const bool want_rectify = all || !strcmp(argv[10], "rectify");
+    if(!want_native && !want_rectify){
+        fprintf(stderr, "vflow_type must be native, rectify or all\n");
+        return 1;
+    }
+    if((want_native && atoi(argv[2]) == 0) || (want_rectify && atoi(argv[5]) == 0)){
+        fprintf(stderr, "vflow_type selects a stream that is not enabled\n");
+        return 1;
+    }
+
+    dsc_vflow_type_t types[MAX_STREAMS];
+    int ntypes = 0;
+    if(want_native)types[ntypes++] = DSC_VFLOW_TYPE_NATIVE;
+    if(want_rectify)types[ntypes++] = DSC_VFLOW_TYPE_RECTIFY;
+
+    dsc_config_t cfg = DSC_CONFIG(device, atoi(argv[8]), atoi(argv[9]));
+    cfg.camera_config.native_vflow_enable = atoi(argv[2]) != 0;
+    cfg.camera_config.native_output_width  = atoi(argv[3]);
+    cfg.camera_config.native_output_height = atoi(argv[4]);
+    cfg.camera_config.rectify_vflow_enable = atoi(argv[5]) != 0;
+    cfg.camera_config.rectify_output_width  = atoi(argv[6]);
+    cfg.camera_config.rectify_output_height = atoi(argv[7]);
+
     const size_t cam_cap = keep_cam ? (size_t)(cam_to - cam_from) : 0;
     const size_t imu_cap = keep_imu ? (size_t)(imu_to - imu_from) : 0;
-    dsc_image_nv12_t (*cam)[2] = cam_cap ? calloc(cam_cap, sizeof(*cam)) : NULL;
+    dsc_image_nv12_t (*cam[MAX_STREAMS])[2] = {NULL, NULL};
+    for(int i = 0; i < ntypes; i++)
+        if(cam_cap)cam[i] = calloc(cam_cap, sizeof(*cam[i]));
     dsc_imu_packet_t *imu = imu_cap ? calloc(imu_cap, sizeof(*imu)) : NULL;
-    if((cam_cap && cam == NULL) || (imu_cap && imu == NULL)){
+    for(int i = 0; i < ntypes; i++)
+        if(cam_cap && cam[i] == NULL){ fprintf(stderr, "out of memory\n"); return 1; }
+    if(imu_cap && imu == NULL){
         fprintf(stderr, "out of memory\n");
         return 1;
     }
-    size_t ncam = 0, nimu = 0;
+    size_t ncam[MAX_STREAMS] = {0, 0};
+    size_t nimu = 0;
 
     mkdir_p(dir);
     char cam_dir[512];
-    snprintf(cam_dir, sizeof(cam_dir), "%s/cam", dir);
-    if(keep_cam)mkdir_p(cam_dir);
-
-    dsc_camera_mode_t mode = !strcmp(argv[8], "rect")   ? DSC_CAMERA_MODE_RECT :
-                               !strcmp(argv[8], "resize") ? DSC_CAMERA_MODE_RESIZE :
-                               DSC_CAMERA_MODE_RAW;
-
-    dsc_config_t cfg = DSC_CONFIG(
-        argv[7], mode, atoi(argv[9]), atoi(argv[10]), atoi(argv[11]), atoi(argv[12]));
-    if(stitch)cfg.camera_config.stereo_layout = DSC_STEREO_LAYOUT_LEFT_RIGHT;
+    for(int i = 0; i < ntypes; i++){
+        const char *name = types[i] == DSC_VFLOW_TYPE_NATIVE ? "native" : "rectify";
+        snprintf(cam_dir, sizeof(cam_dir), "%s/%s", dir, name);
+        if(keep_cam)mkdir_p(cam_dir);
+    }
 
     /* Create Device Handle */
     /* 创建设备句柄 */
@@ -107,24 +140,28 @@ int main(int argc, char **argv)
         ret = 1; goto out;
     }
 
-    printf("recording into %s: cam [%ld, %ld)%s, imu [%ld, %ld)\n", dir, cam_from, cam_to,
-           stitch ? " stitched" : "", imu_from, imu_to);
+    printf("recording into %s: cam [%ld, %ld), imu [%ld, %ld)\n", dir, cam_from, cam_to,
+           imu_from, imu_to);
 
     const uint64_t t0 = now_us();
-    uint64_t cam_idx = 0, imu_idx = 0;
+    uint64_t cam_idx[MAX_STREAMS] = {0, 0};
+    uint64_t imu_idx = 0;
 
     /* Get data */
     /* 获取数据 */
     while(!stop){
         dsc_image_nv12_t f[2];
-        while(get_frame(dev, stitch, f)){
-            const uint64_t i = cam_idx++;
-            if(keep_cam && i >= (uint64_t)cam_from && i < (uint64_t)cam_to){
-                cam[ncam][0] = f[0];
-                cam[ncam][1] = f[1];
-                ncam++;
-            } else {
-                free(f[0].data), free(f[1].data);   /* the buffer is ours to free 缓冲区由我们释放 */
+        for(int i = 0; i < ntypes; i++){
+            while(get_frame(dev, types[i], f)){
+                const uint64_t index = cam_idx[i]++;
+                const bool keep_cam = cam_from >= 0;
+                if(keep_cam && index >= (uint64_t)cam_from && index < (uint64_t)cam_to){
+                    cam[i][ncam[i]][0] = f[0];
+                    cam[i][ncam[i]][1] = f[1];
+                    ncam[i]++;
+                } else {
+                    free(f[0].data), free(f[1].data);   /* the buffer is ours to free 缓冲区由我们释放 */
+                }
             }
         }
         dsc_imu_packet_t p;
@@ -133,7 +170,7 @@ int main(int argc, char **argv)
             if(keep_imu && i >= (uint64_t)imu_from && i < (uint64_t)imu_to)imu[nimu++] = p;
         }
 
-        report(t0, keep_cam, ncam, cam_cap, keep_imu, nimu, imu_cap);
+        report(t0, (const bool[MAX_STREAMS]){keep_cam, keep_cam}, ncam, cam_cap, keep_imu, nimu, imu_cap);
         usleep(1000);
     }
 
@@ -144,16 +181,19 @@ int main(int argc, char **argv)
     dsc_destroy(dev);
     dev = NULL;   /* out: only tears the device down when init/start failed 仅在 init/start 失败时才销毁设备 */
     printf("\nrecorded for %.3fs: kept %zu camera frames and %zu imu packets\n",
-           (double)(now_us() - t0) / 1e6, ncam, nimu);
+           (double)(now_us() - t0) / 1e6, ncam[0], nimu);
 
     /* the kept items are a contiguous run, so entry i is <range>_from + i */
     /* 保留的数据项是连续的一段，因此第 i 项对应 <range>_from + i */
-    for(size_t i = 0; i < ncam; i++)
-        for(int e = 0; e < (stitch ? 1 : 2); e++){
-            save_frame(dir, cam_from + (long)i, stitch ? "" : (e ? "_R" : "_L"), &cam[i][e]);
-            free(cam[i][e].data);
-        }
-    if(keep_cam)printf("wrote %s/cam: %zu frames\n", dir, ncam);
+    for(int i = 0; i < ntypes; i++){
+        const char *name = types[i] == DSC_VFLOW_TYPE_NATIVE ? "native" : "rectify";
+        for(size_t k = 0; k < ncam[i]; k++)
+            for(int e = 0; e < 2; e++){
+                save_frame(dir, name, cam_from + (long)k, e ? "_R" : "_L", &cam[i][k][e]);
+                free(cam[i][k][e].data);
+            }
+        if(keep_cam)printf("wrote %s/%s: %zu frames\n", dir, name, ncam[i]);
+    }
     if(keep_imu)save_imu(dir, imu_from, imu, nimu);
 
 out:
@@ -161,18 +201,16 @@ out:
         dsc_deinit(dev);
         dsc_destroy(dev);
     }
-    free(cam);
+    for(int i = 0; i < ntypes; i++)free(cam[i]);
     free(imu);
     return ret;
 }
 
-/* pull one frame pair; when stitching there is one frame in f[0] and f[1] stays empty */
-/* 取一帧图像对；拼接时只有 f[0] 中有一帧，f[1] 保持为空 */
-static bool get_frame(dsc_device_t *dev, bool stitch, dsc_image_nv12_t f[2])
+/* pull one frame pair, left in f[0] and right in f[1] */
+/* 取一帧图像对，左目放 f[0]，右目放 f[1] */
+static bool get_frame(dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t f[2])
 {
-    f[1] = (dsc_image_nv12_t){0};
-    return stitch ? dsc_get_stereo_nv12_frame(dev, &f[0]) == DSC_OK
-                  : dsc_get_nv12_frame(dev, &f[0], &f[1]) == DSC_OK;
+    return dsc_get_frame_nv12(dev, vflow_type, &f[0], &f[1]) == DSC_OK;
 }
 
 static uint64_t now_us(void)
@@ -196,7 +234,7 @@ static void mkdir_p(const char *path)
     mkdir(tmp, 0777);
 }
 
-static void report(uint64_t t0, bool keep_cam, size_t ncam, size_t cam_cap,
+static void report(uint64_t t0, const bool *keep_cam, const size_t *ncam, size_t cam_cap,
                    bool keep_imu, size_t nimu, size_t imu_cap)
 {
     static uint64_t next_report = 0;
@@ -206,15 +244,17 @@ static void report(uint64_t t0, bool keep_cam, size_t ncam, size_t cam_cap,
     if(next_report <= now)next_report = now + REPORT_US;
 
     printf("[%6.1fs] ", (double)(now - t0) / 1e6);
-    if(keep_cam)printf("cam %zu/%zu   ", ncam, cam_cap);
+    for(int i = 0; i < MAX_STREAMS; i++)
+        if(keep_cam[i])printf("cam%d %zu/%zu   ", i, ncam[i], cam_cap);
     if(keep_imu)printf("imu %zu/%zu", nimu, imu_cap);
     printf("\n");
 }
 
-static void save_frame(const char *dir, long index, const char *suffix, const dsc_image_nv12_t *image)
+static void save_frame(const char *dir, const char *stream, long index, const char *suffix,
+                       const dsc_image_nv12_t *image)
 {
     char path[512];
-    snprintf(path, sizeof(path), "%s/cam/%06ld%s.nv12", dir, index, suffix);
+    snprintf(path, sizeof(path), "%s/%s/%06ld%s.nv12", dir, stream, index, suffix);
 
     if(image->data == NULL)return;
 

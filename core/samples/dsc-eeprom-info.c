@@ -3,16 +3,20 @@
  * @brief Probe the EEPROM and print its model and details
  * @brief 探测 EEPROM 并打印其型号与详细信息
  *
- * usage: dsc-eeprom-info <device> <mode> <width> <height> <fps> <odr>
+ * usage: dsc-eeprom-info <device> <native_en> <native_width> <native_height>
+ *                     <rectify_en> <rectify_width> <rectify_height> <fps> <odr>
  *
  *   Positional arguments, all required, no flags:
  *
- *   <device>  device model: GS130W | GS130WI | A1 | A1P
- *   <mode>    pipeline mode: raw | resize | rect (anything else means raw)
- *   <width>   output width in pixels
- *   <height>  output height in pixels
- *   <fps>     camera frame rate
- *   <odr>     IMU output data rate in Hz
+ *   <device>         device model: GS130W | GS130WI | A1 | A1P
+ *   <native_en>      enable the native stream: 0 | 1
+ *   <native_width>   native output width in pixels, ignored when disabled
+ *   <native_height>  native output height in pixels, ignored when disabled
+ *   <rectify_en>     enable the rectify stream: 0 | 1
+ *   <rectify_width>  rectify output width in pixels, ignored when disabled
+ *   <rectify_height> rectify output height in pixels, ignored when disabled
+ *   <fps>            camera frame rate
+ *   <odr>            IMU output data rate in Hz
  *
  * This file is part of RDK Stereo Camera SDK (https://github.com/D-Robotics/RDK-Stereo-Camera-SDK).
  * Copyright (c) 2026 D-Robotics.
@@ -27,19 +31,25 @@
 
 int main(int argc, char **argv)
 {
-    if(argc < 7)return 1;
-    const char *device   = argv[1];
-    const char *mode_s   = argv[2];
-    int w   = atoi(argv[3]);
-    int h   = atoi(argv[4]);
-    int fps = atoi(argv[5]);
-    int odr = atoi(argv[6]);
+    if(argc < 10)return 1;
+    const char *device = argv[1];
+    const int native_en     = atoi(argv[2]) != 0;
+    const int native_width  = atoi(argv[3]);
+    const int native_height = atoi(argv[4]);
+    const int rectify_en     = atoi(argv[5]) != 0;
+    const int rectify_width  = atoi(argv[6]);
+    const int rectify_height = atoi(argv[7]);
+    const int fps = atoi(argv[8]);
+    const int odr = atoi(argv[9]);
 
-    dsc_camera_mode_t mode = DSC_CAMERA_MODE_RAW;
-    if(!strcmp(mode_s, "resize"))     mode = DSC_CAMERA_MODE_RESIZE;
-    else if(!strcmp(mode_s, "rect"))  mode = DSC_CAMERA_MODE_RECT;
+    dsc_config_t cfg = DSC_CONFIG(device, fps, odr);
+    cfg.camera_config.native_vflow_enable = native_en;
+    cfg.camera_config.native_output_width  = native_width;
+    cfg.camera_config.native_output_height = native_height;
+    cfg.camera_config.rectify_vflow_enable = rectify_en;
+    cfg.camera_config.rectify_output_width  = rectify_width;
+    cfg.camera_config.rectify_output_height = rectify_height;
 
-    dsc_config_t cfg = DSC_CONFIG(device, mode, w, h, fps, odr);
     dsc_device_t *dev = dsc_create();
     if(dsc_init(dev, &cfg) != DSC_OK){ fprintf(stderr, "init failed\n"); dsc_destroy(dev); return 1; }
 

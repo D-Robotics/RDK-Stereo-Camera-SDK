@@ -10,7 +10,7 @@
 
 #include <string.h>
 
-int isp_open(hbn_vnode_handle_t *isp, uint32_t width, uint32_t height)
+int isp_open(hbn_vnode_handle_t *isp, uint32_t width, uint32_t height, uint32_t isp_chn)
 {
     isp_attr_t attr = {
         .input_mode = DDR_MODE,
@@ -36,7 +36,7 @@ int isp_open(hbn_vnode_handle_t *isp, uint32_t width, uint32_t height)
         return -1;
     }
     if (hbn_vnode_set_attr(*isp, &attr) != 0 ||
-        hbn_vnode_set_ochn_attr(*isp, ISP_MAIN_FRAME, &ochn) != 0 ||
+        hbn_vnode_set_ochn_attr(*isp, isp_chn, &ochn) != 0 ||
         hbn_vnode_set_ichn_attr(*isp, 0, &ichn) != 0)
         return -1;
 
@@ -48,7 +48,7 @@ int isp_open(hbn_vnode_handle_t *isp, uint32_t width, uint32_t height)
                  HB_MEM_USAGE_CACHED |
                  HB_MEM_USAGE_GRAPHIC_CONTIGUOUS_BUF,
     };
-    if (hbn_vnode_set_ochn_buf_attr(*isp, ISP_MAIN_FRAME, &alloc) != 0)
+    if (hbn_vnode_set_ochn_buf_attr(*isp, isp_chn, &alloc) != 0)
         return -1;
     return 0;
 }
