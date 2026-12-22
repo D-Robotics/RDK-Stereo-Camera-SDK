@@ -29,10 +29,9 @@ class ErrorCode(IntEnum):
     THREAD_CLOSED: int
 
 
-class CameraMode(IntEnum):
-    RAW: int
-    RESIZE: int
-    RECT: int
+class VflowType(IntEnum):
+    NATIVE: int
+    RECTIFY: int
 
 
 class CameraIndex(IntEnum):
@@ -79,10 +78,14 @@ class CameraConfig(TypedDict):
     line_length: int
     frame_length: int
     tuning_file: str | None
-    output_width: int
-    output_height: int
-    mode: CameraMode
-    stereo_layout: StereoLayout
+    native_vflow_enable: bool
+    native_output_width: int
+    native_output_height: int
+    rectify_vflow_enable: bool
+    rectify_output_width: int
+    rectify_output_height: int
+    native_stereo_layout: StereoLayout
+    rectify_stereo_layout: StereoLayout
     bus_mipi_rx: dict[int, int]
     bus_reset_gpio: dict[int, int]
     fsync_camera: CameraIndex
@@ -100,6 +103,7 @@ class ImuConfig(TypedDict):
 class EepromConfig(TypedDict):
     bus: list[int]
     addr: int
+    from_file: str | None
 
 
 class FifoConfig(TypedDict):
@@ -122,11 +126,8 @@ def config() -> Config:
 
 def preset(
     device: str,
-    mode: CameraMode,
-    width: int,
-    height: int,
-    fps: int,
-    odr: int,
+    fps: int = ...,
+    odr: int = ...,
 ) -> Config:
     """A filled configuration for known hardware on the loaded platform."""
     ...
@@ -213,8 +214,7 @@ class Device:
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool: ...
     @property
     def closed(self) -> bool: ...
-    @property
-    def stitched(self) -> bool: ...
+    def layout(self, vflow_type: VflowType = ...) -> StereoLayout: ...
     @property
     def imu_name(self) -> str | None: ...
     @property
@@ -223,24 +223,34 @@ class Device:
     def eeprom_name(self) -> str | None: ...
     @property
     def eeprom_info(self) -> str | None: ...
-    def available_camera(self) -> int: ...
+    def available_frames(self, vflow_type: VflowType = ...) -> int: ...
+    def available_stereo_frames(self, vflow_type: VflowType = ...) -> int: ...
     def available_imu(self) -> int: ...
-    def read_image(self) -> dict[str, Image] | None: ...
+    def read_image(self, vflow_type: VflowType = ...) -> dict[str, Image] | None: ...
     def read_imu(self) -> ImuPacket | None: ...
-    def calibration(self) -> Calibration: ...
-    def camera_intrinsics(self, camera: CameraIndex) -> CameraIntrinsics: ...
+    def calibration(self, vflow_type: VflowType = ...) -> Calibration: ...
+    def camera_intrinsics(
+        self, camera: CameraIndex, vflow_type: VflowType = ...
+    ) -> CameraIntrinsics: ...
     def imu_intrinsics(self) -> ImuIntrinsics: ...
     def relative_R(
-        self, from_frame: ReferenceFrame, to_frame: ReferenceFrame
+        self,
+        from_frame: ReferenceFrame,
+        to_frame: ReferenceFrame,
+        vflow_type: VflowType = ...,
     ) -> np.ndarray: ...
     def relative_T(
-        self, from_frame: ReferenceFrame, to_frame: ReferenceFrame
+        self,
+        from_frame: ReferenceFrame,
+        to_frame: ReferenceFrame,
+        vflow_type: VflowType = ...,
     ) -> np.ndarray: ...
     def convert_calibration(
         self,
         ref_frame: ReferenceFrame,
         R: Any,
         T: Any,
+        vflow_type: VflowType = ...,
     ) -> None: ...
 
 

@@ -18,7 +18,7 @@ from __future__ import annotations
 import copy
 
 from . import _abi
-from ._types import CameraIndex, CameraMode, FifoMode, StereoLayout
+from ._types import CameraIndex, FifoMode, StereoLayout
 
 
 # ---------------------------------------------------------------------------
@@ -30,6 +30,12 @@ from ._types import CameraIndex, CameraMode, FifoMode, StereoLayout
 def _int(value):
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError("expected an int, got %s" % type(value).__name__)
+    return value
+
+
+def _bool(value):
+    if not isinstance(value, bool):
+        raise TypeError("expected a bool, got %s" % type(value).__name__)
     return value
 
 
@@ -84,10 +90,14 @@ _FIELDS = {
         "line_length": (None, _int),
         "frame_length": (None, _int),
         "tuning_file": (None, _path),
-        "output_width": (None, _int),
-        "output_height": (None, _int),
-        "mode": (None, _enum(CameraMode)),
-        "stereo_layout": (None, _enum(StereoLayout)),
+        "native_vflow_enable": (None, _bool),
+        "native_output_width": (None, _int),
+        "native_output_height": (None, _int),
+        "rectify_vflow_enable": (None, _bool),
+        "rectify_output_width": (None, _int),
+        "rectify_output_height": (None, _int),
+        "native_stereo_layout": (None, _enum(StereoLayout)),
+        "rectify_stereo_layout": (None, _enum(StereoLayout)),
         "bus_mipi_rx": ({}, _slots),
         "bus_reset_gpio": ({}, _slots),
         "fsync_camera": (None, _enum(CameraIndex)),
@@ -103,6 +113,7 @@ _FIELDS = {
     "eeprom_config": {
         "bus": ([], _buses),
         "addr": (None, _int),
+        "from_file": (None, _path),
     },
     "camera_fifo": {
         "depth": (None, _int),
@@ -198,10 +209,14 @@ def to_c(values):
     out.camera_config.tuning_file = (
         camera["tuning_file"].encode() if camera["tuning_file"] else None
     )
-    out.camera_config.output_width = camera["output_width"]
-    out.camera_config.output_height = camera["output_height"]
-    out.camera_config.mode = camera["mode"]
-    out.camera_config.stereo_layout = camera["stereo_layout"]
+    out.camera_config.native_vflow_enable = camera["native_vflow_enable"]
+    out.camera_config.native_output_width = camera["native_output_width"]
+    out.camera_config.native_output_height = camera["native_output_height"]
+    out.camera_config.rectify_vflow_enable = camera["rectify_vflow_enable"]
+    out.camera_config.rectify_output_width = camera["rectify_output_width"]
+    out.camera_config.rectify_output_height = camera["rectify_output_height"]
+    out.camera_config.native_stereo_layout = camera["native_stereo_layout"]
+    out.camera_config.rectify_stereo_layout = camera["rectify_stereo_layout"]
     _fill_slots(out.camera_config.bus_mipi_rx, camera["bus_mipi_rx"], 0xFF)
     _fill_slots(out.camera_config.bus_reset_gpio, camera["bus_reset_gpio"], -1)
     out.camera_config.fsync_camera = camera["fsync_camera"]
@@ -217,6 +232,9 @@ def to_c(values):
     eeprom = values["eeprom_config"]
     _fill_bus(out.eeprom_config, eeprom["bus"])
     out.eeprom_config.addr = eeprom["addr"]
+    out.eeprom_config.from_file = (
+        eeprom["from_file"].encode() if eeprom["from_file"] else None
+    )
 
     for name in ("camera_fifo", "imu_fifo"):
         fifo = values[name]

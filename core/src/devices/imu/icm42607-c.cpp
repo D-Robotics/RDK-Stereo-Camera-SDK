@@ -60,6 +60,10 @@ constexpr uint8_t kPacketSize = 16;
 constexpr uint8_t kFsyncMask  = 0x0C;   // packet header bits[3:2] 数据包头 bits[3:2]
 constexpr uint8_t kFsyncVal   = 0x0C;   // 11 = F-SYNC delta; 10 = normal timestamp 11 = F-SYNC 增量；10 = 普通时间戳
 
+// Remember the previous valid FIFO packet to reject a consecutive FSYNC tag.
+// 记录上一个有效 FIFO 包，用于拒绝连续的 FSYNC 标记。
+bool previous_fsync = false;
+
 
 // {physical value, register bits}. Keyed by physical value for easy line-by-line checking against the datasheet.
 // {物理值, 寄存器位}。以物理值为键，便于逐行与数据手册核对。
@@ -205,6 +209,7 @@ Status init(base::I2cDevice &bus, const ImuConfig &cfg)
 
 Status start(base::I2cDevice &bus)
 {
+    previous_fsync = false;
     // Bypass, flush, then stream.  FIFO_FLUSH clears itself and must not be written 0.
     // 先直通、再清空，然后开始出流。FIFO_FLUSH 会自行清零，不得写 0。
     if(bus.update(kFifoConfig1, 0x03, 0x01) != Status::Ok)
@@ -257,7 +262,9 @@ Status read(base::I2cDevice &bus, ImuHwFifo16Packet *out, std::size_t cap, std::
             continue;
 
         ImuHwFifo16Packet &s = out[used];
-        s.is_fsync = (p[0] & kFsyncMask) == kFsyncVal;
+        const bool raw_fsync = (p[0] & kFsyncMask) == kFsyncVal;
+        s.is_fsync = raw_fsync && !previous_fsync;
+        previous_fsync = raw_fsync;
         s.accel[0] = static_cast<int16_t>((p[1]  << 8) | p[2]);
         s.accel[1] = static_cast<int16_t>((p[3]  << 8) | p[4]);
         s.accel[2] = static_cast<int16_t>((p[5]  << 8) | p[6]);
@@ -293,22 +300,22 @@ bool full(base::I2cDevice &bus)
     return (val & 0x02) != 0;   // INT_STATUS bit1 = FIFO_FULL (auto-cleared on read) INT_STATUS bit1 = FIFO_FULL（读取时自动清除）
 }
 
-// DC signal-path group delay (Table 3), in milliseconds, including bypass.
-// 表 3 的信号链直流群延迟，单位毫秒，包含旁路档。
+// DC signal-path group delay (Table 3), in 0.1 ms units, including bypass.
+// 表 3 的信号链直流群延迟，单位为 0.1 毫秒，包含旁路档。
 struct DelayRow {
     uint8_t odr;
-    uint8_t ms[kBwSelCount];
+    uint16_t tenths_ms[kBwSelCount];
 };
 constexpr DelayRow kGroupDelay[] = {
     // ODR code (Hz)          UI filter bandwidth code: 0 .. 7
-    {0x05, { 1,  1,  2,  3,  3,  5,  7, 10}}, // 1600 Hz
-    {0x06, { 1,  2,  2,  3,  4,  5,  7, 10}}, //  800 Hz
-    {0x07, { 2,  2,  3,  3,  4,  6,  8, 11}}, //  400 Hz
-    {0x08, { 3,  3,  4,  5,  6,  7,  9, 12}}, //  200 Hz
-    {0x09, { 5,  6,  6,  7,  8, 10, 11, 15}}, //  100 Hz
-    {0x0A, {10, 11, 11, 12, 13, 15, 16, 20}}, //   50 Hz
-    {0x0B, {20, 21, 21, 22, 23, 25, 26, 30}}, //   25 Hz
-    {0x0C, {40, 41, 41, 42, 43, 45, 46, 50}}, // 12.5 Hz
+    {0x05, { 10,  10,  20,  30,  30,  50,  70, 100}}, // 1600 Hz
+    {0x06, { 10,  20,  20,  30,  40,  50,  70, 100}}, //  800 Hz
+    {0x07, {20 + 2, 20 + 16, 30 + 9, 30 + 18, 40 + 14, 60 + 10, 80 + 8, 110 + 10}}, //  400 Hz
+    {0x08, {30 + 4, 30 + 15, 40 + 10, 50 + 8, 60 + 7, 70 + 14, 90 + 11, 120 + 13}}, //  200 Hz
+    {0x09, { 50,  60,  60,  70,  80, 100, 110, 150}}, //  100 Hz
+    {0x0A, {100, 110, 110, 120, 130, 150, 160, 200}}, //   50 Hz
+    {0x0B, {200, 210, 210, 220, 230, 250, 260, 300}}, //   25 Hz
+    {0x0C, {400, 410, 410, 420, 430, 450, 460, 500}}, // 12.5 Hz
 };
 
 Status group_delay_ns(base::I2cDevice &bus, uint64_t *delay_ns)
@@ -327,13 +334,13 @@ Status group_delay_ns(base::I2cDevice &bus, uint64_t *delay_ns)
     const uint8_t gyro_bw   = gyro_config1 & 0x07;
     const uint8_t accel_bw  = accel_config1 & 0x07;
 
-    uint8_t gyro_delay = 0, accel_delay = 0;
+    uint16_t gyro_delay = 0, accel_delay = 0;
     for(const DelayRow &row : kGroupDelay){
-        if(row.odr == gyro_odr)gyro_delay = row.ms[gyro_bw];
-        if(row.odr == accel_odr)accel_delay = row.ms[accel_bw];
+        if(row.odr == gyro_odr)gyro_delay = row.tenths_ms[gyro_bw];
+        if(row.odr == accel_odr)accel_delay = row.tenths_ms[accel_bw];
     }
     if(gyro_delay == 0 || gyro_delay != accel_delay)return Status::Unsupported;
-    *delay_ns = static_cast<uint64_t>(gyro_delay) * 1000000ULL;
+    *delay_ns = static_cast<uint64_t>(gyro_delay) * 100000ULL;
     return Status::Ok;
 }
 

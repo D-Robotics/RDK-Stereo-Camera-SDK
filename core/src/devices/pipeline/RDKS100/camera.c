@@ -56,7 +56,7 @@ int camera_open(camera_handle_t *cam_fd, uint8_t i2c_addr,
                 uint32_t width, uint32_t height, uint32_t fps,
                 uint32_t line_length, uint32_t frame_length,
                 uint16_t mipiclk, uint16_t settle, uint16_t mclk,
-                const char *tuning_file)
+                uint8_t eeprom_addr, const char *tuning_file)
 {
     /* The BSP sets nocheck for a receiver started by the sensor stream.
      * 接收端由传感器码流启动，沿用 BSP 的 nocheck 设置。 */
@@ -90,7 +90,7 @@ int camera_open(camera_handle_t *cam_fd, uint8_t i2c_addr,
     camera_config_t cam_cfg = {
         .name = "sc132gs",
         .addr = i2c_addr,
-        .eeprom_addr = 0x51,
+        .eeprom_addr = eeprom_addr,
         .serial_addr = 0x40,
         .sensor_mode = DSC_CAMERA_SENSOR_MODE,
         .fps = fps,
