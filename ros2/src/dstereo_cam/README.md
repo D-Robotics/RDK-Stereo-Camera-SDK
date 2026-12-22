@@ -23,7 +23,7 @@ The main camera models are listed below.
 | Model | IMU | RDK X5 | RDK S100 | RDK S600 |
 | --- | --- | --- | --- | --- |
 | GS130W | No | Supported | Supported | Supported |
-| GS130WI | Yes | Supported | Supported | Supported |
+| GS130WI | Yes, ICM-42688-P | Supported | Supported | Supported |
 | A1 | No | Supported | Supported | Supported |
 | A1P | Yes, ICM-42607-C | Supported | Supported | Supported |
 
@@ -35,12 +35,14 @@ All listed camera models are supported on all three platforms.
 - **ROS 2**: Humble or Jazzy. Source the distribution installed on the board, and on a TROS system source the TROS overlay after it:
 
   ```bash
-  source /opt/ros/humble/setup.bash     # or: source /opt/ros/jazzy/setup.bash
-  source /opt/tros/humble/setup.bash    # only on TROS, matching the distro above
+  source /opt/ros/*/setup.bash
+  source /opt/tros/*/setup.bash    # only on TROS, matching the distro above
   ```
 
 - **SDK**: the `dstereo-cam` package, which provides `libdstereocam.so`, `libdstereocam.a`, `dstereo_cam.h` and `dstereo_cam_define.h`. It has to be installed separately.
-- **Optional**: the TROS packages `hobot_codec` and `websocket` (web preview), and `hobot_stereonet` (stereo depth).
+- **hobot_codec**: D-Robotics TROS package, usually included with RDK OS; repository: https://github.com/D-Robotics/hobot_codec.
+- **websocket**: D-Robotics TROS package required for the web preview, usually included with RDK OS.
+- **hobot_stereonet**: D-Robotics TROS package, usually included with RDK OS; repository: https://github.com/D-Robotics/hobot_stereonet.
 
 ## Build
 
@@ -58,7 +60,8 @@ sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-archite
 
 ```bash
 cd ros2
-source /opt/ros/humble/setup.bash     # or: source /opt/ros/jazzy/setup.bash
+source /opt/ros/*/setup.bash
+source /opt/tros/*/setup.bash
 colcon build --packages-select dstereo_cam
 source install/setup.bash
 ```
