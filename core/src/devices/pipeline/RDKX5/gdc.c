@@ -12,23 +12,39 @@
 #include <string.h>
 
 int gdc_open(hbn_vnode_handle_t *gdc, hb_mem_common_buf_t *gdc_bin,
-             const point_t *map, uint32_t in_w, uint32_t in_h,
-             uint32_t grid_w, uint32_t grid_h, uint32_t gdc_chn)
+             const void *map, uint32_t in_w, uint32_t in_h,
+             uint32_t grid_w, uint32_t grid_h, int install_angle)
 {
-    const size_t npts = (size_t)grid_w * grid_h;
+    const uint32_t npts = grid_w * grid_h;
+    const point_t *m = (const point_t *)map;
+
     const double xmax = (double)in_w - 1.0;
     const double ymax = (double)in_h - 1.0;
-    point_t *points = (point_t *)malloc(npts * sizeof(*points));
-    if (!points)
+    // The map uses rotated axes; swap the clamp bounds for 90° and 270°.
+    // 映射表采用旋转后的坐标轴；90° 和 270° 时交换钳位上界。
+    const int    swap     = (install_angle == 90 || install_angle == 270);
+    const double src_xmax = swap ? ymax : xmax;
+    const double src_ymax = swap ? xmax : ymax;
+
+    point_t *pts = (point_t *)malloc((size_t)npts * sizeof(point_t));
+    if (!pts)
         return -1;
 
-    /* Apply the sampling offset and cap the upper edge in GDC input coordinates.
-       在 GDC 输入坐标系中补偿半像素采样偏移，并钳位上界。 */
-    for (size_t i = 0; i < npts; ++i) {
-        const double x = map[i].x + 0.5;
-        const double y = map[i].y + 0.5;
-        points[i].x = (x > xmax) ? xmax : x;
-        points[i].y = (y > ymax) ? ymax : y;
+    for (uint32_t i = 0; i < npts; ++i) {
+        /* Shift by +0.5 px for bilinear sampling; cap at the upper edge to avoid black borders.
+           双线性采样补偿 +0.5 像素；钳位上界，避免黑边。 */
+        double x = m[i].x + 0.5;
+        double y = m[i].y + 0.5;
+        if (x > src_xmax) x = src_xmax;
+        if (y > src_ymax) y = src_ymax;
+        /* Map the sampling point back into sensor coordinates.
+           将采样点转换回传感器坐标。 */
+        switch (install_angle) {
+        case 90:  pts[i].x = y;        pts[i].y = ymax - x; break;
+        case 180: pts[i].x = xmax - x; pts[i].y = ymax - y; break;
+        case 270: pts[i].x = xmax - y; pts[i].y = x;        break;
+        default:  pts[i].x = x;        pts[i].y = y;        break;
+        }
     }
 
     param_t param = {
@@ -63,16 +79,16 @@ int gdc_open(hbn_vnode_handle_t *gdc, hb_mem_common_buf_t *gdc_bin,
             .h = (int32_t)grid_h - 1,
             .centerx = (double)(grid_w / 2),
             .centery = (double)(grid_h / 2),
-            .points = points,
+            .points = pts,
         },
     };
 
     uint32_t *cfg_buf  = NULL;
     uint64_t  cfg_size = 0;
-    const int gen_ret = hbn_gen_gdc_bin(&param, &win, 1, &cfg_buf, &cfg_size);
-    free(points);
-    if (gen_ret != 0 || cfg_buf == NULL || cfg_size == 0) {
+    if (hbn_gen_gdc_bin(&param, &win, 1, &cfg_buf, &cfg_size) != 0 ||
+        cfg_buf == NULL || cfg_size == 0) {
         free(cfg_buf);
+        free(pts);
         return -1;
     }
 
@@ -85,10 +101,12 @@ int gdc_open(hbn_vnode_handle_t *gdc, hb_mem_common_buf_t *gdc_bin,
     if (hb_mem_alloc_com_buf(cfg_size, flags, gdc_bin) != 0 ||
         gdc_bin->virt_addr == NULL) {
         free(cfg_buf);
+        free(pts);
         return -1;
     }
     memcpy(gdc_bin->virt_addr, cfg_buf, (size_t)cfg_size);
     free(cfg_buf);
+    free(pts);
 
     /* Make the cached binary visible to the GDC before attaching it.
        挂接配置二进制前先刷缓存，使 GDC 能读到配置。 */
@@ -123,7 +141,7 @@ int gdc_open(hbn_vnode_handle_t *gdc, hb_mem_common_buf_t *gdc_bin,
         .output_height = grid_h,
         .output_stride = grid_w,
     };
-    if (hbn_vnode_set_ochn_attr(*gdc, gdc_chn, &ochn) != 0)
+    if (hbn_vnode_set_ochn_attr(*gdc, 0, &ochn) != 0)
         return -1;
 
     hbn_buf_alloc_attr_t alloc = {
@@ -133,7 +151,7 @@ int gdc_open(hbn_vnode_handle_t *gdc, hb_mem_common_buf_t *gdc_bin,
                  HB_MEM_USAGE_CPU_WRITE_OFTEN |
                  HB_MEM_USAGE_CACHED,
     };
-    if (hbn_vnode_set_ochn_buf_attr(*gdc, gdc_chn, &alloc) != 0)
+    if (hbn_vnode_set_ochn_buf_attr(*gdc, 0, &alloc) != 0)
         return -1;
     return 0;
 }

@@ -101,10 +101,7 @@ uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsy
                 const int64_t measured_ns = (anchor_ns - previous_anchor_ns) / slave_.sample_count;
                 const auto correction_ns = static_cast<int64_t>(
                     pi_controller_.update(measured_ns - period_ns, 1.0));
-                // Reject a single-cycle period correction above 5%.
-                // 单周期周期校正超过 5% 时拒绝本次校正。
-                if(correction_ns <= period_ns / 20 && correction_ns >= -(period_ns / 20))
-                    slave_.period_ns = static_cast<uint32_t>(period_ns + correction_ns);
+                slave_.period_ns = static_cast<uint32_t>(period_ns + correction_ns);
             }
 
             // Update the state

@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> A `ctypes` binding that returns images as NumPy arrays, IMU samples as `ImuPacket` objects and calibration data as `Calibration` objects.
+> A `ctypes` binding that exposes the RDK stereo camera, its IMU and its calibration as ordinary numpy arrays.
 
 ## Overview
 
@@ -36,7 +36,7 @@
   2. `ldconfig` (via `ctypes.util.find_library`),
   3. `libdstereocam.so` on the default search path.
 
-  On first load, if the installed Python package version is available, the binding warns when the native library is older than the package and refuses to load it when it is newer. `library_version()` and `library_platform()` report what was actually loaded.
+  The version recorded in the package and the one the library reports are compared the first time the library is loaded: an older library refuses to load, a newer one only warns. `library_version()` and `library_platform()` report what was actually loaded.
 
 ## Install
 
@@ -46,42 +46,37 @@
 # Check whether it is already installed
 dpkg -s dstereo-cam
 
-# If not installed, run from the repository root after building core (S100 example)
-sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-architecture).deb"
+# If not, install the deb built from core/ (`make deb` in the SDK checkout)
+sudo dpkg -i dstereo-cam_<version>+<platform>_<arch>.deb
 ```
 
 **2. Build and install the binding**
 
 ```bash
 # Build on the board (needs setuptools and wheel installed)
-cd python && bash build-wheel.sh
+cd python && ./build-wheel.sh
 
 # Install the wheel just built
 python3 -m pip install dist/dstereo_cam-*.whl
 ```
 
-The script builds with `pip wheel --no-deps --no-build-isolation`, using the `setuptools` and `wheel` already on the board. The version comes from the repository-level `VERSION` file, so build from the checkout. The script removes `build/`, `dist/` and `dstereo_cam.egg-info/` before each build or when you run `bash build-wheel.sh clean`.
+The script builds with `pip wheel --no-deps --no-build-isolation`, so it uses the `setuptools` and `wheel` already on the board and fetches nothing from the network. The version comes from the repository-level `VERSION` file, so build from the checkout. `./build-wheel.sh clean` removes `build/`, `dist/` and `*.egg-info`.
 
 ## Quick start
 
 ```python
 import dstereo_cam
 
-config = dstereo_cam.preset("GS130WI", 30, 200)
-config["camera_config"].update(
-    native_output_width=544, native_output_height=448,
-    rectify_output_width=544, rectify_output_height=448,
+config = dstereo_cam.preset(
+    "GS130WI", dstereo_cam.CameraMode.RECT, 544, 448, 30, 200
 )
 
 with dstereo_cam.Device(config) as device:
     device.start()
 
-    calibration = device.calibration(dstereo_cam.VflowType.NATIVE)
-    while device.available_frames(dstereo_cam.VflowType.NATIVE) == 0:
+    while device.available_camera() == 0:
         pass
-    images = device.read_image(dstereo_cam.VflowType.NATIVE)
-    if images is None:
-        raise RuntimeError("Failed to read the native frame pair")
+    images = device.read_image()
     print(images["left"].shape, images["left"].timestamp_ns)
 
     packet = device.read_imu()
@@ -92,15 +87,14 @@ with dstereo_cam.Device(config) as device:
 `preset()` fills every field for known hardware; `config()` returns the same dict with everything unset if you would rather set the fields yourself. Either way it is an ordinary nested dict you may edit before handing it to `Device`:
 
 ```python
-config["camera_config"]["native_stereo_layout"] = dstereo_cam.StereoLayout.TOP_BOTTOM
-# read_image(VflowType.NATIVE) then returns {"stitched": Image} instead of {"left": ..., "right": ...}
+config["camera_config"]["stereo_layout"] = dstereo_cam.StereoLayout.TOP_BOTTOM
+# read_image() then returns {"stitched": Image} instead of {"left": ..., "right": ...}
 ```
 
-Each flow has its own size and stitch layout: `native_*` and `rectify_*`. `read_image(VflowType.RECTIFY)` returns the rectified frames, and `calibration(VflowType.RECTIFY)` the matching virtual intrinsics and extrinsics.
-
-Use the calibration and left image from the unstitched example above:
+Reading calibration and converting a frame with OpenCV:
 
 ```python
+calibration = device.calibration()
 print(calibration.camera_left.K, calibration.install_angle)
 
 import cv2
@@ -111,13 +105,13 @@ The model name is not a platform argument: `preset()` reads the platform from th
 
 ## API
 
-`read_image()` and `read_imu()` return `None` for any C read result other than `DSC_OK`. `None` alone cannot distinguish an empty queue from a hardware fault. SDK errors during initialization, startup or calibration queries raise `DSCError`.
+`read_image()` and `read_imu()` return `None` only when there is nothing to hand back, so a capture loop just has to test for that. Everything else raises `DSCError`.
 
 ### Module
 
 | Name | Description |
 | --- | --- |
-| `preset(device, fps=30, odr=200)` | Filled configuration for known hardware |
+| `preset(device, mode, width, height, fps, odr)` | Filled configuration for known hardware |
 | `config()` | Empty configuration, every field unset |
 | `library_version()` / `library_platform()` | Version and platform of the loaded `libdstereocam` |
 | `package_version()` / `__version__` | Version recorded when the wheel was built, or `None` |
@@ -129,17 +123,17 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `Device(config)` | Validate the configuration, initialize the hardware, detect the IMU |
 | `start()` / `stop()` | Begin and end capture; `start()` returns `self` |
 | `close()` | Stop capture and release every resource; safe to call twice |
-| `closed`, `layout(vflow_type)` | Whether the device is released, and the stitch layout of one flow |
+| `closed`, `stitched` | Whether the device is released, and whether frames are stitched |
 | `imu_name`, `imu_info`, `eeprom_name`, `eeprom_info` | Identity strings, or `None` when absent |
-| `available_frames(vflow_type)`, `available_stereo_frames(vflow_type)`, `available_imu()` | Queue depths; `0` while capture is not running |
-| `read_image(vflow_type)` | `{"stitched": Image}` or `{"left": Image, "right": Image}`, else `None` |
+| `available_camera()`, `available_imu()` | Queue depths; `0` while capture is not running |
+| `read_image()` | `{"stitched": Image}` or `{"left": Image, "right": Image}`, else `None` |
 | `read_imu()` | One `ImuPacket`, else `None` |
-| `calibration(vflow_type)` | Full stereo and IMU calibration of one flow |
-| `camera_intrinsics(camera, vflow_type)`, `imu_intrinsics()` | One eye's intrinsics of one flow, or the IMU's |
-| `relative_R(from_frame, to_frame, vflow_type)`, `relative_T(from_frame, to_frame, vflow_type)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
-| `convert_calibration(ref_frame, R, T, vflow_type)` | Change the reference frame for one flow, preserving relative poses |
+| `calibration()` | Full stereo and IMU calibration from the EEPROM |
+| `camera_intrinsics(camera)`, `imu_intrinsics()` | One eye's intrinsics, or the IMU's |
+| `relative_R(from, to)`, `relative_T(from, to)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
+| `convert_calibration(ref_frame, R, T)` | Move the reference frame, keeping every device pose fixed |
 
-`relative_R`/`relative_T`/`convert_calibration` take a `ReferenceFrame`; `R` must hold 9 values and `T` three, and a wrong length raises `ValueError` before the C call. `vflow_type` defaults to `VflowType.NATIVE` everywhere it is optional.
+`relative_R`/`relative_T`/`convert_calibration` take a `ReferenceFrame`; `R` must hold 9 values and `T` three, and a wrong length raises `ValueError` before the C call.
 
 ### Values
 
@@ -151,7 +145,7 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `ImuIntrinsics` | Misalignment, scale, bias, noise and random walk for accelerometer and gyroscope |
 | `Calibration` | The two camera intrinsics, the `R` / `T` poses, and `install_angle` |
 | `DSCError` | A failed call: `.code`, `.reason`, `.func`; a `RuntimeError` subclass |
-| Enums | `ErrorCode`, `VflowType`, `CameraIndex`, `StereoLayout`, `FifoMode`, `DistModel`, `ReferenceFrame` |
+| Enums | `ErrorCode`, `CameraMode`, `CameraIndex`, `StereoLayout`, `FifoMode`, `DistModel`, `ReferenceFrame` |
 
 ## Configuration
 
@@ -159,14 +153,14 @@ The configuration is a plain nested dict with five sections, mirroring `dsc_conf
 
 | Section | Fields |
 | --- | --- |
-| `camera_config` | `bus`, `left_addr`, `right_addr`, `sensor_width`, `sensor_height`, `fps`, `line_length`, `frame_length`, `tuning_file`, `native_vflow_enable`, `native_output_width`, `native_output_height`, `rectify_vflow_enable`, `rectify_output_width`, `rectify_output_height`, `native_stereo_layout`, `rectify_stereo_layout`, `bus_mipi_rx`, `bus_reset_gpio`, `fsync_camera` |
+| `camera_config` | `bus`, `left_addr`, `right_addr`, `sensor_width`, `sensor_height`, `fps`, `line_length`, `frame_length`, `tuning_file`, `output_width`, `output_height`, `mode`, `stereo_layout`, `bus_mipi_rx`, `bus_reset_gpio`, `fsync_camera` |
 | `imu_config` | `bus`, `addr`, `odr_hz`, `accel_fsr_g`, `gyro_fsr_dps`, `bw_sel` |
-| `eeprom_config` | `bus`, `addr`, `from_file` |
+| `eeprom_config` | `bus`, `addr` |
 | `camera_fifo` | `depth`, `mode` |
 | `imu_fifo` | `depth`, `mode` |
 
 - `bus_mipi_rx` and `bus_reset_gpio` are `{bus: slot}` dicts, since the C arrays behind them are sparse lookup tables. `bus_num` is not a field; it is `len(bus)`.
-- `tuning_file` and `from_file` are `str` paths or `None`; `None` means load no tuning file / read the hardware EEPROM, which is meaningful to the SDK rather than "unset". `from_file` must name a raw `.bin` EEPROM image.
+- `tuning_file` is a `str` path or `None`; `None` means load no tuning file, which is meaningful to the SDK rather than "unset".
 - Every other `None` is rejected when the `Device` is constructed, so nothing silently stays at zero.
 
 ## Features
@@ -174,8 +168,8 @@ The configuration is a plain nested dict with five sections, mirroring `dsc_conf
 - **numpy-native frames**: a frame is an `np.ndarray` shaped `(height * 3 // 2, width)`, and `y_plane()` / `uv_plane()` are zero-copy views, so no pixel data is copied on the way out of the SDK.
 - **Explicit buffer ownership**: the SDK allocates the frame with `malloc` and hands ownership over; the `Image` frees it once the last reference is gone, so a frame stays valid as long as any view or slice of it is alive.
 - **Timestamp that survives slicing**: `timestamp_ns` is carried by `Image` and its views. An operation returning a plain `numpy.ndarray` (`cv2.cvtColor`, for instance) drops it, so read the timestamp first.
-- **Non-blocking reads**: if no data is available, `read_image()` and `read_imu()` return `None` without waiting for the next frame or sample.
-- **Enum values**: `_abi.py` mirrors the values in `dstereo_cam.h`. Importing the enums does not load the native library.
+- **Loop-friendly reads**: `read_image()` and `read_imu()` return `None` instead of raising when nothing is available; a real failure raises `DSCError` from the other calls, carrying the SDK's own code, reason and function name.
+- **Enums read from the loaded library**: every enum value is taken from `libdstereocam` at import, so the Python names cannot drift from `dstereo_cam.h`.
 - **Safe lifetime**: `Device` is a context manager and also warns with a `ResourceWarning` if it is left unclosed; a failure while closing never masks the exception already propagating.
 - **Typed**: the package ships `py.typed` and `__init__.pyi`, so editors and type checkers see the full API.
 
@@ -188,8 +182,7 @@ Not implemented: image processing, stereo matching, IMU filtering, recording, or
 ```bash
 cd python
 python3 -m pip install '.[test]'                     # the test needs OpenCV
-python3 test/test_dstereo_cam.py GS130WI 30 200
-python3 test/test_dstereo_cam.py GS130WI 30 200 --native 544x448 --rectify 544x448 --stitch top_bottom --output-dir dsc_images_stitched
+python3 test/test_dstereo_cam.py GS130WI rect 544 448 30 200
 ```
 
-The positional arguments are `device`, `fps` and `odr`. `--native`, `--rectify` and `--stitch` change the preset defaults; both flows are exercised. The test can run from the checkout without installing the Python package, but requires the native library and a stereo camera. It skips IMU capture if no IMU is detected. Frames go to `dsc_images/` by default; use `--output-dir` to choose another directory. `--overwrite` first deletes existing `*.png` files in the target directory.
+The positional arguments are `device`, `mode` (`raw`, `resize` or `rect`), `width`, `height`, `fps` and `odr`. It runs straight from the checkout whether or not the package was installed, and skips the sections whose hardware this unit does not carry instead of failing the run. Frames go to `dsc_images/` by default; use `--output-dir` to choose another directory, and `--overwrite` to write into a non-empty one.

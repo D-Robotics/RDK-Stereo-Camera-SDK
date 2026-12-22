@@ -56,7 +56,7 @@ int camera_open(camera_handle_t *cam_fd, uint8_t i2c_addr,
                 uint32_t width, uint32_t height, uint32_t fps,
                 uint32_t line_length, uint32_t frame_length,
                 uint16_t mipiclk, uint16_t settle, uint16_t mclk,
-                uint8_t eeprom_addr, const char *tuning_file)
+                const char *tuning_file)
 {
     /* The BSP sets nocheck for a receiver started by the sensor stream.
      * 接收端由传感器码流启动，沿用 BSP 的 nocheck 设置。 */
@@ -84,15 +84,13 @@ int camera_open(camera_handle_t *cam_fd, uint8_t i2c_addr,
         .end_flag = MIPI_CONFIG_END_FLAG,
     };
 
-    /* The EEPROM address comes from the probed EEPROM; the serializer address keeps
-     * its BSP default. sensor_power() owns reset; the camera driver must not toggle
-     * the GPIO.
-     * EEPROM 地址取自探测到的 EEPROM；串行器地址沿用 BSP 默认值。复位由
-     * sensor_power() 控制，不交给相机驱动。 */
+    /* EEPROM and serializer addresses are BSP defaults. sensor_power() owns reset;
+     * the camera driver must not toggle the GPIO.
+     * EEPROM 和串行器地址沿用 BSP 默认值。复位由 sensor_power() 控制，不交给相机驱动。 */
     camera_config_t cam_cfg = {
         .name = "sc132gs",
         .addr = i2c_addr,
-        .eeprom_addr = eeprom_addr,
+        .eeprom_addr = 0x51,
         .serial_addr = 0x40,
         .sensor_mode = DSC_CAMERA_SENSOR_MODE,
         .fps = fps,

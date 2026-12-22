@@ -11,7 +11,7 @@
 #include <string.h>
 
 int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
-             uint32_t width, uint32_t height, uint32_t fps, uint32_t vin_chn)
+             uint32_t width, uint32_t height, uint32_t fps)
 {
     /* Use whole-microsecond periods to match the IMU FSYNC tracker. The phase centers
        the 1 ms pulse and accounts for rounding, so the 1 Hz retrigger falls between
@@ -80,7 +80,7 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
     }
     if (hbn_vnode_set_attr(*vin, &node) != 0 ||
         hbn_vnode_set_ichn_attr(*vin, 0, &ichn) != 0 ||
-        hbn_vnode_set_ochn_attr(*vin, vin_chn, &ochn) != 0)
+        hbn_vnode_set_ochn_attr(*vin, 0, &ochn) != 0)
         return -1;
 
     hbn_buf_alloc_attr_t alloc = {
@@ -90,7 +90,7 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
                  HB_MEM_USAGE_CPU_WRITE_OFTEN |
                  HB_MEM_USAGE_CACHED,
     };
-    if (hbn_vnode_set_ochn_buf_attr(*vin, vin_chn, &alloc) != 0)
+    if (hbn_vnode_set_ochn_buf_attr(*vin, 0, &alloc) != 0)
         return -1;
     return 0;
 }

@@ -6,7 +6,7 @@
 
 ## Overview
 
-`dstereo_cam` publishes the RDK stereo camera and its IMU as **standard ROS 2 messages**. The node calls the SDK C API directly (linking `libdstereocam.so`) and performs no image processing, stereo matching or filtering of its own; the SDK uses the GDC hardware to undistort and rectify the `rectify` stream.
+`dstereo_cam` publishes the RDK stereo camera and its IMU as **standard ROS 2 messages**. The node calls the SDK C API directly (linking `libdstereocam.so`) and performs no image processing, stereo matching or filtering of its own; in `rect` mode the undistortion and rectification are done by the SDK on the GDC hardware.
 
 | Item | Description |
 | --- | --- |
@@ -24,10 +24,11 @@ The main camera models are listed below.
 | --- | --- | --- | --- | --- |
 | GS130W | No | Supported | Supported | Supported |
 | GS130WI | Yes | Supported | Supported | Supported |
-| A1 | No | Supported | Supported | Supported |
-| A1P | Yes, ICM-42607-C | Supported | Supported | Supported |
+| A1 | No | Supported | Preset | Preset |
+| A1P | Yes, ICM-42607-C | Supported | Preset | Preset |
 
-All listed camera models are supported on all three platforms.
+**Supported** means built and run on that platform; **Preset** means the configuration is
+available but hardware validation is pending.
 
 ## Dependencies
 
@@ -50,8 +51,8 @@ All listed camera models are supported on all three platforms.
 # Check whether it is already installed
 dpkg -s dstereo-cam
 
-# If not installed, run from the repository root after building core (S100 example)
-sudo dpkg -i "core/out/dstereo-cam_$(cat VERSION)+RDKS100_$(dpkg --print-architecture).deb"
+# If not, install the deb built from core/ (`make deb` in the SDK checkout)
+sudo dpkg -i dstereo-cam_<version>+<platform>_<arch>.deb
 ```
 
 **2. Build the ROS 2 package**
@@ -75,64 +76,77 @@ colcon build --packages-select dstereo_cam --cmake-args \
 
 ```bash
 # Run the node directly
-ros2 run dstereo_cam dstereo_cam_node --ros-args -p device:=A1P
+ros2 run dstereo_cam dstereo_cam_node --ros-args -p camera_mode:=rect -p stitch:=top_bottom
 
 # Or use the base launch file (recommended)
-ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam.launch.py
 ```
 
-The executable is `dstereo_cam_node` and the node name is `dstereo_cam`. The launch files require `device` because each camera model has its own bus, I2C address and IMU configuration; the node itself falls back to its own defaults. Invalid parameters or a failed SDK initialization make the node log an error and exit.
+The executable is `dstereo_cam_node` and the node name is `dsc`. Invalid parameters or a failed SDK initialization make the node log an error and exit.
 
 ## Topics
 
-Each enabled stream (`native`, `rectify`) publishes under `/camera/<stream>`:
+With `stitch` other than `none`, both eyes arrive in a single frame:
 
 | Topic | Type | Notes |
 | --- | --- | --- |
-| `/camera/<stream>/left` | `sensor_msgs/msg/Image` | Left eye, `nv12` |
-| `/camera/<stream>/right` | `sensor_msgs/msg/Image` | Right eye, `nv12` |
-| `/camera/<stream>/combined` | `sensor_msgs/msg/Image` | Only when that stream's stitch layout is not `none` |
-| `/camera/<stream>/left/camera_info` | `sensor_msgs/msg/CameraInfo` | Left eye intrinsics, sized for one eye; only when the stream has calibration |
-| `/camera/<stream>/right/camera_info` | `sensor_msgs/msg/CameraInfo` | Right eye intrinsics; `p[3] = fx * Tx + cx * Tz` in the projection matrix, where `T` is the left-to-right translation; only when the stream has calibration |
+| `image_combine` | `sensor_msgs/Image` | Combined frame, `nv12` |
+| `image_combine/left/camera_info` | `sensor_msgs/CameraInfo` | Left eye intrinsics, sized for one eye |
+| `image_combine/right/camera_info` | `sensor_msgs/CameraInfo` | Right eye intrinsics; `P[3]` carries the baseline |
+| `image_combine/gray` | `sensor_msgs/Image` | Optional, `mono8` |
 
-For example, with both streams enabled and a stitch layout set, the names are `/camera/native/left`, `/camera/native/right`, `/camera/native/combined`, `/camera/rectify/left`, `/camera/rectify/right`, `/camera/rectify/combined`, and the two `camera_info` topics per stream. There is no `camera_info` topic for a combined image.
-
-The node also publishes:
+With `stitch: none`, each eye gets its own frame:
 
 | Topic | Type | Notes |
 | --- | --- | --- |
-| `/imu` | `sensor_msgs/msg/Imu` | Angular velocity and linear acceleration; not published on devices without an IMU |
-| `/tf_static` | `tf2_msgs/msg/TFMessage` | Native: `camera_link` → `camera_left_link` → `camera_right_link`; Rectify: `camera_link` → `camera_rectify_left` → `camera_rectify_right`; only enabled streams publish branches. Rectify requires both native and rectified calibration; `camera_link` → `imu_link` requires a detected IMU and native calibration |
+| `image_left` / `image_right` | `sensor_msgs/Image` | Left / right eye, `nv12` |
+| `image_left/camera_info` / `image_right/camera_info` | `sensor_msgs/CameraInfo` | Left / right eye intrinsics |
+| `image_left/gray` / `image_right/gray` | `sensor_msgs/Image` | Optional, `mono8` |
+
+The image topic names above are all parameters. The `camera_info` topic names are derived from the image topic they describe and are not parameters.
+
+Either way the node also publishes:
+
+| Topic | Type | Notes |
+| --- | --- | --- |
+| `/imu_data` | `sensor_msgs/Imu` | Angular velocity and linear acceleration; not published on devices without an IMU |
+| `/tf_static` | `tf2_msgs/TFMessage` | `camera_link` → `camera_right_link`, plus `imu_link` when an IMU is present |
+
+`/tf_static` is a reserved ROS topic; remap it if it needs to move.
 
 ## Parameters
 
-The base launch accepts the following arguments; each maps one-to-one to a node parameter of the same name. An empty size follows the camera model (GS130W is landscape; the other models are portrait).
-
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `device` | (required by launch) | Camera model: `GS130W`, `GS130WI`, `A1` or `A1P` |
-| `eeprom_file` | empty | Raw `.bin` EEPROM image to use instead of the hardware EEPROM |
+| `device` | `GS130WI` | Camera model: `GS130W`, `GS130WI`, `A1` or `A1P` |
+| `camera_mode` | `rect` | `raw` / `resize` / `rect` |
+| `stitch` | `none` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
+| `output_width` | `544` | Output width of one eye, in pixels |
+| `output_height` | `448` | Output height of one eye, in pixels |
 | `fps` | `30` | Camera frame rate |
 | `odr` | `200` | IMU sample rate, in Hz |
-| `native_enable` | `true` | Enable the native stream |
-| `native_width` | empty (1088 portrait / 1280 landscape) | Native output width per eye |
-| `native_height` | empty (1280 portrait / 1088 landscape) | Native output height per eye |
-| `native_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
-| `rectify_enable` | `true` | Enable the rectify stream |
-| `rectify_width` | empty (1088 portrait / 1280 landscape) | Rectify output width per eye |
-| `rectify_height` | empty (1280 portrait / 1088 landscape) | Rectify output height per eye |
-| `rectify_stitch` | `left_right` | `none` / `left_right` / `right_left` / `top_bottom` / `bottom_top` |
+| `publish_gray` | `false` | Also publish each image as `mono8` |
+| `image_topic` | `image_combine` | Combined frame topic (used when `stitch` is not `none`) |
+| `left_image_topic` | `image_left` | Left eye topic (used when `stitch` is `none`) |
+| `right_image_topic` | `image_right` | Right eye topic (used when `stitch` is `none`) |
+| `imu_topic` | `/imu_data` | IMU topic |
+| `timer_period_ms` | `1` | Publish timer period, in milliseconds |
+| `frame_id` | `camera_link` | Frame of the left eye and of the combined frame |
+| `right_frame_id` | `camera_right_link` | Frame of the right eye |
+| `imu_frame_id` | `imu_link` | Frame the IMU samples are stamped with |
+| `tuning_file` | empty | ISP effect library; **empty keeps the platform preset** (`lib_sc132gs_linear.so` on S100), `disable` loads **no tuning**, any other value loads that library (resolved by name under `/usr/hobot/lib/sensor/`, no full path needed) |
 
-When run directly, the node defaults to `device:=GS130WI`, with `none` for both stitch layouts and 1088×1280 per eye for both streams. Width and height must be even positive integers; the SDK validates the model-specific limits and fails initialization otherwise.
+`output_width`, `output_height`, `fps` and `odr` must be positive integers, and `timer_period_ms` must be positive. `camera_mode` and `stitch` must be one of the values listed above; otherwise the node fails at startup.
 
 ## Features
 
-- **Hardware rectification**: the rectify stream is undistorted and rectified by the SDK on the GDC hardware; the node itself does no image processing.
-- **Dual streams**: native and rectify streams can be enabled and sized independently, each with its own stitch layout (separate eyes or 4 stitched layouts).
-- **Calibration output**: after loading calibration from the EEPROM or a `.bin` image, the node publishes both eyes' `CameraInfo` and static transforms.
-- **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/msg/Imu` convention.
-- **Standard interfaces**: images, camera information, inertial data and static transforms are published as standard messages; no custom message types are used.
-- **QoS**: images and `CameraInfo` use RELIABLE with a history depth of 10. The IMU uses RELIABLE with a depth of 400 samples (about 2 seconds at the default 200 Hz).
+- **Hardware rectification**: in `rect` mode the undistortion and rectification are done by the SDK on the GDC hardware; the node itself does no image processing.
+- **Selectable stereo layout**: separate eyes plus 4 stitched layouts, 5 in total.
+- **Calibration output**: when an EEPROM is present the node publishes both eyes' `CameraInfo` (the right eye carries the baseline in `P[3]`) and the static transforms. RAW mode still produces images without calibration but publishes no `CameraInfo` and no TF; RESIZE and RECT modes require calibration.
+- **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/Imu` convention (first covariance element `-1`).
+- **Ordered publishing**: a single timer emits one message per period, interleaving images and IMU samples by their SDK timestamps, which preserves sampling order and keeps a shallow subscriber queue from dropping the tail.
+- **Timestamps**: message stamps come from the SDK device clock. The first message anchors that clock to ROS time and later messages reuse the same offset, so the camera and IMU stamps keep their relative timing.
+- **QoS**: image queue depth 5 and IMU queue depth 10, matching the `hobot_mipi_cam` convention.
 
 Not implemented: zero-copy (`hbm_img_msgs` over shared memory), custom messages, IMU filtering, dynamic parameters, and multi-device synchronisation.
 
@@ -141,70 +155,57 @@ Not implemented: zero-copy (`hbm_img_msgs` over shared memory), custom messages,
 ### 1. `dstereo_cam.launch.py` — base startup and parameter mapping
 
 ```bash
-ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
-ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P native_width:=544 native_height:=448
+ros2 launch dstereo_cam dstereo_cam.launch.py
+ros2 launch dstereo_cam dstereo_cam.launch.py stitch:=top_bottom publish_gray:=true
 ros2 launch dstereo_cam dstereo_cam.launch.py --show-args      # list every argument and default
 ```
 
-The launch file converts each command-line argument to the type the node expects (string, integer or boolean).
+Mapping rule: **each launch argument corresponds one-to-one to the node parameter of the same name**. The launch file also declares the target type of every argument (integer or boolean), so a value typed on the command line is converted to the type the node expects before it is passed down; the defaults match the table above.
 
 ### 2. `dstereo_cam_websocket.launch.py` — web preview
 
 ```bash
-ros2 launch dstereo_cam dstereo_cam_websocket.launch.py device:=A1P
-ros2 launch dstereo_cam dstereo_cam_websocket.launch.py device:=A1P view:=native_independent
+ros2 launch dstereo_cam dstereo_cam_websocket.launch.py
 ```
 
-This includes the base launch (so every camera argument is accepted here) and starts `hobot_codec` (`nv12` → `jpeg`) and `websocket` nodes (which also bring up nginx). It serves one image mode; open the page in a browser:
+This includes the base launch and additionally starts `hobot_codec` (`nv12` → `jpeg`) and a `websocket` streaming node (which also brings up nginx). Open the page in a browser:
 
 ```text
 http://<board-ip>:8000
 ```
 
-- `view` is `auto` (default), `rectify_combined`, `rectify_independent`, `native_combined` or `native_independent`.
-- `auto` picks the first available mode in this order: `rectify_combined`, `rectify_independent`, `native_combined`, `native_independent`.
-- A combined mode needs that stream's stitch layout to be set; an independent mode needs the stream enabled.
-- An independent mode puts the left eye on channel 0 and the right eye on channel 1; combined modes use channel 0.
-- JPEG topics are `/image_jpeg_<stream>_<eye>` (for example `/image_jpeg_rectify_combined` or `/image_jpeg_native_left`).
+- `stitch` other than `none`: the combined frame uses channel 0.
+- `stitch: none`: the left eye uses channel 0 and the right eye channel 1.
 
-The only launch arguments of its own are `device` and `view`; the camera arguments are those of the base launch.
+The parameters that shape the preview are:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `stitch` | `none` | `none` previews one channel per eye; any other value previews the combined frame |
+| `image_topic` | `image_combine` | Topic previewed when `stitch` is not `none` |
+| `left_image_topic` | `image_left` | Left eye topic previewed when `stitch` is `none` |
+| `right_image_topic` | `image_right` | Right eye topic previewed when `stitch` is `none` |
+| `fps` | `30` | Frame rate handed to the encoder |
+
+It declares no arguments of its own: every camera parameter listed above is accepted and passed straight through to the node.
 
 ### 3. `dstereo_cam_stereonet.launch.py` — stereo depth
 
 ```bash
-ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py
 ```
 
-This includes the base launch (with `native_enable:=false` and `rectify_stitch:=top_bottom`, because `hobot_stereonet` requires the left eye in the top half) and starts the `hobot_stereonet` depth model and its visualisation node. The coloured depth view is likewise watched in the browser:
+This includes the base launch (with `stitch` pinned to `top_bottom`, because `hobot_stereonet` requires the left eye in the top half) and starts the `hobot_stereonet` depth model and its visualisation node. The coloured depth view is likewise watched in the browser:
 
 ```text
 http://<board-ip>:8000
 ```
 
-It requires `hobot_stereonet` (TROS) to be installed. Its parameters are:
+It requires `hobot_stereonet` (TROS) to be installed. Its own parameters are:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `device` | (required) | Camera model, e.g. `A1P`; forwarded to the base launch |
-| `stereonet_model` | per platform | Model file under the platform's model directory, or an absolute path |
+| `stereonet_model` | `DStereoV2.4_int8_544_448.bin` | Model file under `hobot_stereonet/config`, sized for one eye |
+| `render_type` | `indoor` | Depth colouring: `indoor`, `outdoor`, `indoor-reverse`, `outdoor-reverse`, `distance`, `distance-reverse` |
 
-The model's per-eye input size is read from the file with `hrt_model_exec`, and the camera rectify stream is configured to that size with a top-bottom stitch. Rectified frames go straight to StereoNet: its own rectification is disabled (`calib_method:=none`) and the camera calibration comes from the camera_info topics. Results stay on the topics and on the web page and are not saved to disk.
-
-| Platform | Default model | Model directory |
-| --- | --- | --- |
-| X5 | `DStereoV2.4_int8_544_448.bin` | `hobot_stereonet/config` |
-| S100 | `dstereo_s100_320_640_352_v2.4.hbm` | `hobot_stereonet/model` |
-| S600 | `S600_DStereoV2.4_352x640.hbm` | `hobot_stereonet/model` (source build) |
-
-On RDK S600, the packaged `tros-jazzy-hobot-stereonet` 2.4.6 predates the S600 tensor-stride handling and ships no S600 model. Build `hobot_stereonet` from source with `-DPLATFORM_S600=ON` and source that workspace before launching; the packaged `tros-jazzy-hobot-stereonet` can stay installed for its other files.
-
-```bash
-source /opt/tros/jazzy/setup.bash
-mkdir -p ~/hobot_stereonet_ws/src
-git clone https://github.com/D-Robotics/hobot_stereonet.git ~/hobot_stereonet_ws/src/hobot_stereonet
-cd ~/hobot_stereonet_ws
-colcon build --packages-select hobot_stereonet --cmake-args -DPLATFORM_S600=ON
-source install/setup.bash
-```
-
-The build installs the S600 models under `hobot_stereonet/model`. Install `git-lfs`, or copy `model/s600/*.hbm` into the source tree, if the model files were cloned as LFS pointers. Source the overlay (and the `dstereo_cam` workspace) before starting the camera launch.
+The model input is a **single eye** of `544×448`, which matches the default `output_width` / `output_height`, so change the model and the two sizes together. The camera parameters are accepted as well; `image_topic`, `frame_id` and `right_frame_id` are forwarded to `hobot_stereonet`.

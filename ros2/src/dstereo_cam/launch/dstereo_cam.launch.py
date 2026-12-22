@@ -3,101 +3,86 @@
 # SPDX-License-Identifier: MIT
 # See the LICENSE file in the project root for the full license text.
 
-"""Launch the RDK stereo camera ROS 2 node.
+"""Launch the RDK stereo camera and optional IMU ROS 2 node.
 
     ros2 launch dstereo_cam dstereo_cam.launch.py
-    ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1 native_width:=544 native_height:=640
-    ros2 launch dstereo_cam dstereo_cam.launch.py eeprom_file:=/root/eeprom.bin
+    ros2 launch dstereo_cam dstereo_cam.launch.py stitch:=top_bottom publish_gray:=true
 
 Each launch argument is passed to the node as a parameter with the same name.
-ARGUMENTS is the authoritative launch-level list of defaults and types; the node
-declares matching defaults for direct execution.
+ARGUMENTS is therefore the authoritative launch-level list of defaults and types;
+the node independently declares matching defaults for direct execution.
 """
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.descriptions import ParameterValue
 
 
 # Tuple fields: name, default string, target parameter type, and user-facing
-# description. An empty default for an output size means "pick it from the device
-# model": GS130W is mounted landscape, every other model portrait.
-
-PORTRAIT_SIZE = (1088, 1280)
-LANDSCAPE_SIZE = (1280, 1088)
-SIZE_ARGUMENTS = ("native_width", "native_height", "rectify_width", "rectify_height")
+# description. Launch arguments begin as strings; ParameterValue performs the
+# explicit conversion before the parameter reaches the node. The order mirrors
+# declare_parameters() in src/dstereo_cam_node.cpp.
 ARGUMENTS = (
-    ("device", "", str, "Camera model, required (GS130W, GS130WI, A1 or A1P)"),
+    ("device", "GS130WI", str, "Camera model (GS130W, GS130WI, A1 or A1P)"),
+    ("camera_mode", "rect", str, "Camera mode (raw, rect, or resize)"),
     (
-        "eeprom_file",
-        "",
+        "stitch",
+        "none",
         str,
-        "Raw .bin EEPROM image to use instead of the hardware EEPROM; "
-        "empty reads the hardware",
+        "Both eyes in one frame (none, left_right, right_left, top_bottom, bottom_top)",
     ),
+    ("image_topic", "image_combine", str, "Stitched frame topic, used when stitch is not none"),
+    ("left_image_topic", "image_left", str, "Left eye topic, used when stitch is none"),
+    ("right_image_topic", "image_right", str, "Right eye topic, used when stitch is none"),
+    ("imu_topic", "/imu_data", str, "IMU topic, used when the device has an IMU"),
+    ("output_width", "544", int, "Output width of one eye"),
+    ("output_height", "448", int, "Output height of one eye"),
     ("fps", "30", int, "Camera frames per second"),
     ("odr", "200", int, "IMU output data rate, in Hz"),
-    ("native_enable", "true", bool, "Enable the native stream"),
-    ("native_width", "", int, "Native stream output width per eye; empty follows the device"),
-    ("native_height", "", int, "Native stream output height per eye; empty follows the device"),
     (
-        "native_stitch",
-        "left_right",
-        str,
-        "Native stitch layout (none, left_right, right_left, top_bottom, bottom_top)",
+        "timer_period_ms",
+        "1",
+        int,
+        "Publish period in milliseconds; one message goes out per period, so this "
+        "also caps the combined stream rate and has to stay well under it",
     ),
-    ("rectify_enable", "true", bool, "Enable the rectify stream"),
-    ("rectify_width", "", int, "Rectify stream output width per eye; empty follows the device"),
-    ("rectify_height", "", int, "Rectify stream output height per eye; empty follows the device"),
+    ("publish_gray", "false", bool, "Also publish each image as mono8"),
+    ("frame_id", "camera_link", str, "Frame of the left eye and of the stitched frame"),
+    ("right_frame_id", "camera_right_link", str, "Frame of the right eye"),
+    ("imu_frame_id", "imu_link", str, "Frame the IMU samples are stamped with"),
     (
-        "rectify_stitch",
-        "left_right",
+        "tuning_file",
+        "",
         str,
-        "Rectify stitch layout (none, left_right, right_left, top_bottom, bottom_top)",
+        "ISP effect library to load; empty keeps the platform default, "
+        "'disable' loads none",
     ),
 )
 
 
-def _node(context):
-    """Resolve the launch arguments to typed parameters and create the node."""
-    device = LaunchConfiguration("device").perform(context)
-    if device == "":
-        raise RuntimeError(
-            "device is required, for example:\n"
-            "  ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1")
-    width, height = LANDSCAPE_SIZE if device == "GS130W" else PORTRAIT_SIZE
+def generate_launch_description():
+    """Declare all node parameters and return the camera launch description."""
+    arguments = [
+        DeclareLaunchArgument(name, default_value=default, description=description)
+        for name, default, _, description in ARGUMENTS
+    ]
 
-    parameters = {}
-    for name, _, value_type, _ in ARGUMENTS:
-        value = LaunchConfiguration(name).perform(context)
-        if value_type is bool:
-            parameters[name] = value.lower() == "true"
-        elif value_type is int:
-            if value == "":
-                parameters[name] = width if name.endswith("_width") else height
-            else:
-                parameters[name] = int(value)
-        else:
-            parameters[name] = value
+    # Preserve integer and boolean parameter types instead of forwarding every
+    # command-line launch argument as a string.
+    parameters = {
+        name: ParameterValue(LaunchConfiguration(name), value_type=value_type)
+        for name, _, value_type, _ in ARGUMENTS
+    }
 
-    return [Node(
+    node = Node(
         package="dstereo_cam",
         executable="dstereo_cam_node",
         name="dstereo_cam",
         parameters=[parameters],
         output="screen",
         emulate_tty=True,
-    )]
+    )
 
-
-def generate_launch_description():
-    """Declare all node arguments and return the camera launch description."""
-    arguments = [
-        DeclareLaunchArgument(name, default_value=default, description=description)
-        for name, default, _, description in ARGUMENTS
-    ]
-
-    # The size defaults depend on the device model, so the node is created from an
-    # opaque function once the device argument has a value.
-    return LaunchDescription(arguments + [OpaqueFunction(function=_node)])
+    return LaunchDescription(arguments + [node])

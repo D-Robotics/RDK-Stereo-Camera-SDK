@@ -2,17 +2,11 @@
 
 Usage on the board, from the ``python/`` directory:
 
-    python3 test/test_dstereo_cam.py GS130WI 30 200
+    python3 test/test_dstereo_cam.py GS130WI rect 544 448 30 200
 
 It runs straight from the checkout, installed or not.  It walks the public API
-once and prints what it finds: configuration, device identity, calibration of
-both flows, extrinsics, and then a short capture run that saves the frames as
-PNG.
-
-Optional arguments change the preset defaults: ``--native WxH`` and
-``--rectify WxH`` set the per-eye output sizes, ``--stitch LAYOUT`` applies a
-stitch layout (none, left_right, right_left, top_bottom, bottom_top) to both
-flows.
+once and prints what it finds: configuration, device identity, calibration,
+extrinsics, and then a short capture run that saves the frames as PNG.
 
 It drives the real camera, so this is a hardware test rather than a unit test.
 Sections that need hardware this unit may not have are skipped with a note
@@ -38,19 +32,6 @@ CAMERA_ROUNDS = 10
 IMU_ROUNDS = 10
 DEFAULT_OUTPUT_DIR = "dsc_images"
 
-FLOWS = (
-    dstereo_cam.VflowType.NATIVE,
-    dstereo_cam.VflowType.RECTIFY,
-)
-
-LAYOUTS = {
-    "none": dstereo_cam.StereoLayout.NONE,
-    "left_right": dstereo_cam.StereoLayout.LEFT_RIGHT,
-    "right_left": dstereo_cam.StereoLayout.RIGHT_LEFT,
-    "top_bottom": dstereo_cam.StereoLayout.TOP_BOTTOM,
-    "bottom_top": dstereo_cam.StereoLayout.BOTTOM_TOP,
-}
-
 
 def section(title):
     print("\n" + SEPARATOR)
@@ -58,9 +39,11 @@ def section(title):
     print(SEPARATOR)
 
 
-def parse_size(text):
-    width, _, height = text.lower().partition("x")
-    return int(width), int(height)
+MODES = {
+    "raw": dstereo_cam.CameraMode.RAW,
+    "resize": dstereo_cam.CameraMode.RESIZE,
+    "rect": dstereo_cam.CameraMode.RECT,
+}
 
 
 def parse_args(argv):
@@ -68,26 +51,11 @@ def parse_args(argv):
         description="Walk the dsc public API once against real hardware.",
     )
     parser.add_argument("device", help="camera model, GS130W, GS130WI, A1 or A1P")
+    parser.add_argument("mode", choices=sorted(MODES), help="how frames are made")
+    parser.add_argument("width", type=int, help="output width of one eye")
+    parser.add_argument("height", type=int, help="output height of one eye")
     parser.add_argument("fps", type=int, help="camera frames per second")
     parser.add_argument("odr", type=int, help="IMU output data rate, in Hz")
-    parser.add_argument(
-        "--native",
-        type=parse_size,
-        default=None,
-        help="native flow per-eye size as WxH (default: preset)",
-    )
-    parser.add_argument(
-        "--rectify",
-        type=parse_size,
-        default=None,
-        help="rectify flow per-eye size as WxH (default: preset)",
-    )
-    parser.add_argument(
-        "--stitch",
-        choices=sorted(LAYOUTS),
-        default="none",
-        help="stitch layout applied to both flows (default: none)",
-    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -103,7 +71,12 @@ def parse_args(argv):
 
 
 def prepare_output_dir(path, overwrite):
-    """Make the PNG directory, refusing to clobber unrelated files."""
+    """Make the PNG directory, refusing to clobber unrelated files.
+
+    The frames are a side effect of a diagnostic run, so an existing directory
+    is only reused when it is empty or ``--overwrite`` was given; previous
+    ``*.png`` files are removed either way.
+    """
     if path.exists() and not path.is_dir():
         raise SystemExit("%s exists and is not a directory" % path)
     if path.is_dir() and any(path.iterdir()) and not overwrite:
@@ -121,15 +94,15 @@ def prepare_output_dir(path, overwrite):
 # ---------------------------------------------------------------------------
 
 
-def next_image(device, flow):
-    """Wait for the next frame of flow, then take it."""
-    if device.layout(flow) != dstereo_cam.StereoLayout.NONE:
-        while device.available_stereo_frames(flow) == 0:
-            time.sleep(0.005)
-    else:
-        while device.available_frames(flow) == 0:
-            time.sleep(0.005)
-    return device.read_image(flow)
+def next_image(device):
+    """Wait for the next frame, then take it.
+
+    available_camera() is the queue depth, so ask it first: read_image() on an
+    empty queue returns None, and polling it blindly burns almost every call.
+    """
+    while device.available_camera() == 0:
+        time.sleep(0.005)
+    return device.read_image()
 
 
 def next_imu(device):
@@ -139,7 +112,12 @@ def next_imu(device):
 
 
 def imu_fill_rate(device, seconds):
-    """How fast the IMU queue fills over a window."""
+    """How fast the IMU queue fills over a window.
+
+    The camera queue caps at a few frames, so its depth stops growing once it
+    is full and a fill rate would say nothing.  The IMU queue caps far later,
+    so this is a real measurement.
+    """
     before = device.available_imu()
     start = time.time()
     time.sleep(seconds)
@@ -147,24 +125,16 @@ def imu_fill_rate(device, seconds):
     return (device.available_imu() - before) / elapsed
 
 
-def collect_frames(device, flow, count):
-    """Read ``count`` frames of flow as they arrive, without per-frame work."""
-    if device.layout(flow) != dstereo_cam.StereoLayout.NONE:
-        while device.available_stereo_frames(flow) > 0:
-            device.read_image(flow)
-    else:
-        while device.available_frames(flow) > 0:
-            device.read_image(flow)
+def collect_frames(device, count):
+    """Read ``count`` frames as they arrive, without any per-frame work."""
+    while device.available_camera() > 0:  # start from an empty queue
+        device.read_image()
 
     timestamps = []
     for _ in range(count):
-        if device.layout(flow) != dstereo_cam.StereoLayout.NONE:
-            while device.available_stereo_frames(flow) == 0:
-                time.sleep(0.002)
-        else:
-            while device.available_frames(flow) == 0:
-                time.sleep(0.002)
-        images = device.read_image(flow)
+        while device.available_camera() == 0:
+            time.sleep(0.002)
+        images = device.read_image()
         timestamps.append(next(iter(images.values())).timestamp_ns)
     return timestamps
 
@@ -199,15 +169,20 @@ def rate_from(timestamps):
 # ---------------------------------------------------------------------------
 
 
-def report_calibration(device, flow):
-    """Print the intrinsic data of one flow and return its calibration."""
-    left = device.camera_intrinsics(dstereo_cam.CameraIndex.LEFT, flow)
-    right = device.camera_intrinsics(dstereo_cam.CameraIndex.RIGHT, flow)
+def report_calibration(device):
+    """Print the intrinsic data, or explain why there is none.
+
+    Returns the full calibration, or None when the unit carries no EEPROM.
+    Note that the IMU intrinsics come out of the EEPROM too, so they are
+    available even on a unit with no IMU fitted.
+    """
+    left = device.camera_intrinsics(dstereo_cam.CameraIndex.LEFT)
+    right = device.camera_intrinsics(dstereo_cam.CameraIndex.RIGHT)
     imu = device.imu_intrinsics()
 
-    print("%s left intrinsics:\n" % flow.name, left.K)
+    print("left intrinsics:\n", left.K)
     print("left distortion:", left.dist_model.name, left.dist_coeffs)
-    print("%s right intrinsics:\n" % flow.name, right.K)
+    print("right intrinsics:\n", right.K)
     print("right distortion:", right.dist_model.name, right.dist_coeffs)
     print("accelerometer misalign:\n", imu.accel_misalign)
     print("accelerometer scale:", imu.accel_scale)
@@ -220,34 +195,30 @@ def report_calibration(device, flow):
     print("gyroscope noise:", imu.gyro_noise)
     print("gyroscope random walk:", imu.gyro_random_walk)
 
-    return device.calibration(flow)
+    return device.calibration()
 
 
-def report_extrinsics(device, flow):
-    """Every device pose relative to every other one, both ways, for one flow."""
+def report_extrinsics(device):
+    """Every device pose relative to every other one, both ways."""
     for source in dstereo_cam.ReferenceFrame:
         for target in dstereo_cam.ReferenceFrame:
-            print("%s %s -> %s" % (flow.name, source.name, target.name))
+            print("%s -> %s" % (source.name, target.name))
             print("  R =")
-            print(device.relative_R(source, target, flow))
+            print(device.relative_R(source, target))
             print("  T =")
-            print(device.relative_T(source, target, flow))
+            print(device.relative_T(source, target))
 
 
-def capture_camera(device, flow, output_dir):
-    """Save CAMERA_ROUNDS frames of one flow as PNG and report the rate."""
+def capture_camera(device, output_dir):
+    """Save CAMERA_ROUNDS frames as PNG and report the achieved rate."""
     timestamps = []
     for index in range(CAMERA_ROUNDS):
-        if device.layout(flow) != dstereo_cam.StereoLayout.NONE:
-            depth = device.available_stereo_frames(flow)
-        else:
-            depth = device.available_frames(flow)
-        print("%s round %d: queue depth=%d" % (flow.name, index + 1, depth))
-        images = next_image(device, flow)
+        print("round %d: queue depth=%d" % (index + 1, device.available_camera()))
+        images = next_image(device)
         timestamps.append(next(iter(images.values())).timestamp_ns)
         for name, image in images.items():
             bgr = cv2.cvtColor(image, cv2.COLOR_YUV2BGR_NV12)
-            output = output_dir / ("%s_%s_%02d.png" % (flow.name.lower(), name, index + 1))
+            output = output_dir / ("%s_%02d.png" % (name, index + 1))
             if not cv2.imwrite(str(output), bgr):
                 raise RuntimeError("failed to save %s" % output)
             print(
@@ -263,9 +234,9 @@ def capture_camera(device, flow, output_dir):
             )
 
     print(
-        "%s rate from %d frames with PNG saving: %.1f Hz (limited by the PNG"
-        " write, not the sensor; the queue caps at a few frames and drops the rest)"
-        % (flow.name.lower(), len(timestamps), rate_from(timestamps))
+        "camera rate from %d frames with PNG saving: %.1f Hz (limited by the PNG"
+        " write, not the sensor; the queue caps at 4 and drops the rest)"
+        % (len(timestamps), rate_from(timestamps))
     )
 
 
@@ -303,29 +274,25 @@ def capture_imu(device):
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
+    device_name = args.device
+    mode_name = args.mode
+    width, height, fps, odr = args.width, args.height, args.fps, args.odr
+    mode = MODES[mode_name]
+
     section("Configuration")
-    print("device:", args.device)
-    print("fps:", args.fps)
-    print("imu odr:", args.odr)
-    print("stitch:", args.stitch)
+    print("device:", device_name)
+    print("mode:", mode_name)
+    print("size: %d x %d" % (width, height))
+    print("fps:", fps)
+    print("imu odr:", odr)
     print("python package:", dstereo_cam.__version__)
     print("libdstereocam:", dstereo_cam.library_version(), "(%s)" % dstereo_cam.library_platform())
 
-    config = dstereo_cam.preset(args.device, args.fps, args.odr)
-    camera = config["camera_config"]
-    if args.native:
-        camera["native_output_width"], camera["native_output_height"] = args.native
-    if args.rectify:
-        camera["rectify_output_width"], camera["rectify_output_height"] = args.rectify
-    camera["native_stereo_layout"] = LAYOUTS[args.stitch]
-    camera["rectify_stereo_layout"] = LAYOUTS[args.stitch]
-    print("native size: %dx%d" % (camera["native_output_width"], camera["native_output_height"]))
-    print("rectify size: %dx%d" % (camera["rectify_output_width"], camera["rectify_output_height"]))
+    config = dstereo_cam.preset(device_name, mode, width, height, fps, odr)
 
     with dstereo_cam.Device(config) as dev:
         section("Device")
-        for flow in FLOWS:
-            print("%s layout: %s" % (flow.name, dev.layout(flow).name))
+        print("stitched:", dev.stitched)
         print("imu name:", dev.imu_name)
         print("eeprom name:", dev.eeprom_name)
         if dev.imu_info:
@@ -334,25 +301,24 @@ def main(argv=None):
             print("eeprom info:\n", dev.eeprom_info)
 
         section("Reads before start")
-        for flow in FLOWS:
-            print("read_image(%s): %r" % (flow.name, dev.read_image(flow)))
+        # Capture has not been started, so the SDK answers THREAD_CLOSED here.
+        # The read functions turn any non-OK code into None, which is what a
+        # capture loop wants; only start/close and the calibration calls raise.
+        print("read_image(): %r" % dev.read_image())
         print("read_imu(): %r" % dev.read_imu())
 
+        calibration = None
         section("Calibration")
-        calibrations = {}
-        for flow in FLOWS:
-            try:
-                calibrations[flow] = report_calibration(dev, flow)
-            except dstereo_cam.DSCError as error:
-                print("no calibration available for %s: %s" % (flow.name, error))
+        try:
+            calibration = report_calibration(dev)
+        except dstereo_cam.DSCError as error:
+            print("no calibration available: %s" % error)
 
         section("Extrinsics")
-        if not calibrations:
+        if calibration is None:
             print("skipped, no calibration")
         else:
-            for flow in calibrations:
-                report_extrinsics(dev, flow)
-            calibration = calibrations[FLOWS[0]]
+            report_extrinsics(dev)
             dev.convert_calibration(
                 dstereo_cam.ReferenceFrame.IMU,
                 calibration.imu_R,
@@ -363,22 +329,16 @@ def main(argv=None):
         dev.start()
         section("Streaming")
 
+        # Both queues are empty until the stream runs, so available_camera()
+        # and available_imu() only mean something from here on.
         print(
-            "queue depth at start: native=%d rectify=%d imu=%d"
-            % (
-                dev.available_frames(dstereo_cam.VflowType.NATIVE),
-                dev.available_frames(dstereo_cam.VflowType.RECTIFY),
-                dev.available_imu(),
-            )
+            "queue depth at start: camera=%d imu=%d"
+            % (dev.available_camera(), dev.available_imu())
         )
         time.sleep(1.0)
         print(
-            "queue depth after 1 s: native=%d rectify=%d imu=%d"
-            % (
-                dev.available_frames(dstereo_cam.VflowType.NATIVE),
-                dev.available_frames(dstereo_cam.VflowType.RECTIFY),
-                dev.available_imu(),
-            )
+            "queue depth after 1 s: camera=%d imu=%d"
+            % (dev.available_camera(), dev.available_imu())
         )
 
         if dev.imu_name is None:
@@ -386,11 +346,10 @@ def main(argv=None):
         else:
             print("imu queue-fill rate over 2 s: %.1f Hz" % imu_fill_rate(dev, 2.0))
 
-        for flow in FLOWS:
-            print(
-                "%s rate from 20 frames: %.1f Hz"
-                % (flow.name.lower(), rate_from(collect_frames(dev, flow, 20)))
-            )
+        print(
+            "camera rate from 20 frames: %.1f Hz"
+            % rate_from(collect_frames(dev, 20))
+        )
         if dev.imu_name:
             print(
                 "imu rate from 200 packets: %.1f Hz"
@@ -400,8 +359,7 @@ def main(argv=None):
         section("Camera")
         output_dir = prepare_output_dir(args.output_dir, args.overwrite)
         print("saving PNG images to:", output_dir.resolve())
-        for flow in FLOWS:
-            capture_camera(dev, flow, output_dir)
+        capture_camera(dev, output_dir)
 
         section("IMU")
         if dev.imu_name is None:

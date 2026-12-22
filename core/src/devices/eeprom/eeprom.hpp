@@ -12,17 +12,12 @@
 #define DSC_DEVICES_EEPROM_EEPROM_HPP
 
 #include <cstdint>
-#include <memory>
-#include <variant>
 
-#include "base/file/file.hpp"
 #include "base/i2c/i2c.hpp"
 #include "types.hpp"
 
 namespace dsc {
 namespace eeprom {
-
-using Source = std::variant<base::I2cDevice *, base::FileDevice *>;
 
 /**
  * One EEPROM layout (vendor + model + version), used as the vtable of a detected device.
@@ -46,24 +41,28 @@ struct ModelDesc{
      * on a mismatching device (it is called for every registered model in turn).
      * 探测函数，用于探测 EEPROM，由各驱动实现
      */
-    bool (*probe)(Source &source);
+    bool   (*probe)(base::I2cDevice &bus);
 
     /**
      * Read hook: fill @p out completely, see Eeprom::read() for the contract.
      * 读取函数：完整填充 @p out，具体契约见 Eeprom::read()。
      */
-    Status (*read)(Source &source, StereoImuModel *out);
+    Status (*read) (base::I2cDevice &bus, StereoImuModel *out);
 };
 
 /**
- * EEPROM Class.
+ * Calibration EEPROM attached to an I2C bus.
  * EEPROM 类
  */
 class Eeprom {
 public:
+    /**
+     * @param bus  I2C bus number the EEPROM is wired to.
+     * @param bus  EEPROM 所接的 I2C 总线编号。
+     * @param addr 7-bit I2C address of the EEPROM (typically 0x50).
+     * @param addr EEPROM 的 7 位 I2C 地址（通常为 0x50）。
+     */
     Eeprom(uint8_t bus, uint8_t addr);
-    explicit Eeprom(const char *path);
-
     ~Eeprom() = default;
 
     // non-copyable
@@ -106,8 +105,6 @@ public:
 
 private:
     base::I2cDevice  bus_;
-    base::FileDevice file_;
-    Source           source_ = &bus_;
     const ModelDesc *desc_ = nullptr;
 };
 
