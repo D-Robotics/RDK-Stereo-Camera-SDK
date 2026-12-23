@@ -45,7 +45,7 @@ constexpr uint8_t kFdrConfig     = 0x66;   // 0x00: no FIFO decimation 0x00：FI
 constexpr uint8_t kTmstConfig1   = 0x00;   // 0x03: timestamp on, F-SYNC capture on, 1 us 0x03：开启时间戳，开启 F-SYNC 捕获，1 us
 constexpr uint8_t kFifoConfig5   = 0x01;   // 0x37: accel+gyro+FSYNC time, partial read resume 0x37：加速度计+陀螺仪+FSYNC 时间，支持部分读取续读
 constexpr uint8_t kFifoConfig6   = 0x02;   // 0x01: 0xFF when empty, no watermark RCOSC wake 0x01：空时返回 0xFF，水印不触发 RCOSC 唤醒
-constexpr uint8_t kFsyncConfig   = 0x03;   // 0x10: temperature LSB as UI marker, rising edge 0x10：温度最低位作 UI 标记，上升沿
+constexpr uint8_t kFsyncConfig   = 0x03;   // 0x10: temperature LSB as UI marker, rising edge; bit0 selects the falling edge 0x10：温度最低位作 UI 标记，上升沿；bit0 置 1 选下降沿
 
 // FIFO count: the low byte latches both halves, so it has to be read first
 // FIFO 计数：低字节会把两半一起锁存，因此必须先读低字节
@@ -194,15 +194,15 @@ Status init(base::I2cDevice &bus, const ImuConfig &cfg)
         return Status::HwError;
 
     // MREG1: APEX off, no FIFO decimation, timestamp and the three FIFO fields on,
-    // empty-FIFO marker, F-SYNC on the rising edge of the temperature UI marker
+    // empty-FIFO marker, F-SYNC edge from the configuration, tagged into the temperature UI marker
     // MREG1：关闭 APEX，FIFO 不做抽取，开启时间戳与三个 FIFO 字段，设置空 FIFO 标记，
-    // F-SYNC 取温度 UI 标记的上升沿
+    // F-SYNC 边沿由配置决定，并标记进温度 UI 位
     if(mreg1_write(bus, kSensorConfig3, 0x40) != Status::Ok)   return Status::HwError;
     if(mreg1_write(bus, kFdrConfig,     0x00) != Status::Ok)   return Status::HwError;
     if(mreg1_write(bus, kTmstConfig1,   0x03) != Status::Ok)   return Status::HwError;
     if(mreg1_write(bus, kFifoConfig5,   0x37) != Status::Ok)   return Status::HwError;
     if(mreg1_write(bus, kFifoConfig6,   0x01) != Status::Ok)   return Status::HwError;
-    if(mreg1_write(bus, kFsyncConfig,   0x10) != Status::Ok)   return Status::HwError;
+    if(mreg1_write(bus, kFsyncConfig,   cfg.fsync_falling_edge ? 0x11 : 0x10) != Status::Ok)   return Status::HwError;
 
     return Status::Ok;
 }

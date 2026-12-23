@@ -117,6 +117,7 @@ The base launch accepts the following arguments; each maps one-to-one to a node 
 | `eeprom_file` | empty | Raw `.bin` EEPROM image to use instead of the hardware EEPROM |
 | `fps` | `30` | Camera frame rate |
 | `odr` | `200` | IMU sample rate, in Hz |
+| `imu_fsync_falling_edge` | `false` | Latch the IMU FSYNC on the falling edge of the trigger pulse |
 | `native_enable` | `true` | Enable the native stream |
 | `native_width` | empty (1088 portrait / 1280 landscape) | Native output width per eye |
 | `native_height` | empty (1280 portrait / 1088 landscape) | Native output height per eye |

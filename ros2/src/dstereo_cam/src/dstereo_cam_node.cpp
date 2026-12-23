@@ -8,6 +8,7 @@
  * See the LICENSE file in the project root for the full license text.
  */
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -41,6 +42,8 @@ constexpr int kImuQosDepth = 400;
 constexpr std::size_t kStreams = 2;
 constexpr std::chrono::milliseconds kCameraPeriod(1);
 constexpr std::chrono::milliseconds kImuPeriod(2);
+// Camera stamps share the IMU clock offset; frames wait this long for the IMU anchor.
+constexpr std::chrono::seconds kAnchorWait(2);
 
 const char kNodeName[] = "dstereo_cam";
 
@@ -65,6 +68,37 @@ const char * stream_name(dsc_vflow_type_t type)
 std::size_t nv12_size(const dsc_image_nv12_t & frame)
 {
   return static_cast<std::size_t>(frame.width) * frame.height * 3 / 2;
+}
+
+template<typename T>
+bool subscribed(const std::shared_ptr<T> & publisher)
+{
+  return publisher && publisher->get_subscription_count() > 0;
+}
+
+// Keep only the newest queued frame so an idle stream does not resume with stale frames.
+void discard_older_frames(dsc_device_t * device, dsc_vflow_type_t type)
+{
+  while (dsc_available_frames(device, type) > 1) {
+    dsc_image_nv12_t left = {};
+    dsc_image_nv12_t right = {};
+    if (dsc_get_frame_nv12(device, type, &left, &right) != DSC_OK) {
+      break;
+    }
+    free(left.data);
+    free(right.data);
+  }
+}
+
+void discard_older_stereo_frames(dsc_device_t * device, dsc_vflow_type_t type)
+{
+  while (dsc_available_stereo_frames(device, type) > 1) {
+    dsc_image_nv12_t frame = {};
+    if (dsc_get_stereo_frame_nv12(device, type, &frame) != DSC_OK) {
+      break;
+    }
+    free(frame.data);
+  }
 }
 
 std::unique_ptr<sensor_msgs::msg::Image> make_image(
@@ -211,6 +245,19 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr combined_publisher;
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr left_info_publisher;
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr right_info_publisher;
+
+    bool pair_wanted() const
+    {
+      return subscribed(left_publisher) || subscribed(right_publisher);
+    }
+    bool combined_wanted() const
+    {
+      return stitched && subscribed(combined_publisher);
+    }
+    bool info_wanted() const
+    {
+      return subscribed(left_info_publisher) || subscribed(right_info_publisher);
+    }
   };
 
   void read_parameters();
@@ -234,6 +281,7 @@ private:
   std::string eeprom_file_;
   uint32_t fps_ = 30;
   uint32_t odr_ = 200;
+  bool imu_fsync_falling_edge_ = false;
   dsc_stereo_layout_t native_layout_ = DSC_STEREO_LAYOUT_NONE;
   dsc_stereo_layout_t rectify_layout_ = DSC_STEREO_LAYOUT_NONE;
 
@@ -249,6 +297,9 @@ private:
 
   std::once_flag stamp_offset_once_;
   int64_t stamp_offset_ns_ = 0;
+  std::atomic<bool> time_anchored_{false};
+  std::vector<dsc_imu_packet_t> imu_batch_;
+  std::chrono::steady_clock::time_point start_tp_;
 
   Stream streams_[kStreams];
 
@@ -292,6 +343,7 @@ void DstereoCamNode::read_parameters()
   rectify_layout_ = stitch_of(declare_parameter<std::string>("rectify_stitch", "none"));
   fps_ = static_cast<uint32_t>(declare_parameter<int64_t>("fps", 30));
   odr_ = static_cast<uint32_t>(declare_parameter<int64_t>("odr", 200));
+  imu_fsync_falling_edge_ = declare_parameter<bool>("imu_fsync_falling_edge", false);
 
   Stream & native = streams_[0];
   native.type = kStreamTypes[0];
@@ -342,6 +394,7 @@ void DstereoCamNode::open_device()
     streams_[1].enabled, streams_[1].width, streams_[1].height,
     fps_, odr_,
     static_cast<int>(native_layout_), static_cast<int>(rectify_layout_));
+  config.imu_config.fsync_falling_edge = imu_fsync_falling_edge_;
 
   if (!streams_[0].enabled) {
     dsc_config_t raw_config = dstereo_cam_config_from_define(
@@ -350,6 +403,7 @@ void DstereoCamNode::open_device()
       false, 0, 0, fps_, odr_,
       static_cast<int>(DSC_STEREO_LAYOUT_NONE),
       static_cast<int>(DSC_STEREO_LAYOUT_NONE));
+    raw_config.imu_config.fsync_falling_edge = imu_fsync_falling_edge_;
     dsc_device_t * raw_device = dsc_create();
     if (raw_device != nullptr) {
       if (dsc_init(raw_device, &raw_config) == DSC_OK) {
@@ -515,6 +569,7 @@ rclcpp::Time DstereoCamNode::device_stamp(uint64_t device_nanoseconds)
 {
   std::call_once(stamp_offset_once_, [this, device_nanoseconds]() {
     stamp_offset_ns_ = now().nanoseconds() - static_cast<int64_t>(device_nanoseconds);
+    time_anchored_.store(true, std::memory_order_release);
   });
   return rclcpp::Time(static_cast<int64_t>(device_nanoseconds) + stamp_offset_ns_);
 }
@@ -563,42 +618,59 @@ void DstereoCamNode::publish_stream(Stream & stream)
 {
   const rclcpp::Time stamp = device_stamp(stream.left.timestamp_ns);
 
-  if (stream.calibrated) {
+  if (subscribed(stream.left_info_publisher)) {
     stream.left_info_publisher->publish(camera_info_for(stream, true, stamp));
+  }
+  if (subscribed(stream.right_info_publisher)) {
     stream.right_info_publisher->publish(camera_info_for(stream, false, stamp));
   }
-
-  if (stream.stitched) {
+  if (stream.combined_wanted()) {
     stream.combined_publisher->publish(
       make_image(stream.combined, "nv12", nv12_size(stream.combined),
         stream.left_frame, stamp));
   }
-  stream.left_publisher->publish(
-    make_image(stream.left, "nv12", nv12_size(stream.left), stream.left_frame, stamp));
-  stream.right_publisher->publish(
-    make_image(stream.right, "nv12", nv12_size(stream.right), stream.right_frame, stamp));
+  if (subscribed(stream.left_publisher)) {
+    stream.left_publisher->publish(
+      make_image(stream.left, "nv12", nv12_size(stream.left), stream.left_frame, stamp));
+  }
+  if (subscribed(stream.right_publisher)) {
+    stream.right_publisher->publish(
+      make_image(stream.right, "nv12", nv12_size(stream.right), stream.right_frame, stamp));
+  }
 }
 
 void DstereoCamNode::camera_callback()
 {
+  // Frames would otherwise anchor the clock offset on a FIFO-aged image.
+  if (!time_anchored_.load(std::memory_order_acquire) &&
+    std::chrono::steady_clock::now() - start_tp_ < kAnchorWait)
+  {
+    return;
+  }
+
   for (auto & stream : streams_) {
     if (!stream.enabled) {
       continue;
     }
-    if (!stream.has_pair && dsc_available_frames(device_, stream.type) > 0) {
-      stream.has_pair =
+    // camera_info needs the frame stamp, so the pair is fetched for it alone.
+    const bool pair_wanted = stream.pair_wanted() || stream.info_wanted();
+    const bool combined_wanted = stream.combined_wanted();
+    if (!pair_wanted && !combined_wanted) {
+      continue;
+    }
+    if (!stream.has_pair) {
+      discard_older_frames(device_, stream.type);
+      stream.has_pair = dsc_available_frames(device_, stream.type) > 0 &&
         dsc_get_frame_nv12(device_, stream.type, &stream.left, &stream.right) == DSC_OK;
     }
-    if (stream.stitched && !stream.has_combined &&
+    if (combined_wanted && !stream.has_combined &&
       dsc_available_stereo_frames(device_, stream.type) > 0)
     {
+      discard_older_stereo_frames(device_, stream.type);
       stream.has_combined =
         dsc_get_stereo_frame_nv12(device_, stream.type, &stream.combined) == DSC_OK;
     }
-    if (!stream.has_pair) {
-      continue;
-    }
-    if (stream.stitched && !stream.has_combined) {
+    if (!stream.has_pair || (combined_wanted && !stream.has_combined)) {
       continue;
     }
     publish_stream(stream);
@@ -608,17 +680,29 @@ void DstereoCamNode::camera_callback()
 
 void DstereoCamNode::imu_callback()
 {
+  imu_batch_.clear();
   for (auto pending = dsc_available_imu(device_); pending > 0; --pending) {
     dsc_imu_packet_t packet = {};
     if (dsc_get_imu_packet(device_, &packet) != DSC_OK) {
-      return;
+      break;
     }
+    imu_batch_.push_back(packet);
+  }
+  // Anchor the clock offset on the newest sample: its age is the only lag the stamps carry.
+  if (!imu_batch_.empty()) {
+    device_stamp(imu_batch_.back().timestamp_ns);
+  }
+  for (const auto & packet : imu_batch_) {
     publish_imu(packet);
   }
 }
 
 void DstereoCamNode::publish_imu(const dsc_imu_packet_t & packet)
 {
+  if (!subscribed(imu_publisher_)) {
+    return;
+  }
+
   sensor_msgs::msg::Imu message;
   message.header.stamp = device_stamp(packet.timestamp_ns);
   message.header.frame_id = kImuFrame;
@@ -644,6 +728,7 @@ void DstereoCamNode::start()
     throw std::runtime_error("dsc_start failed: " + std::to_string(static_cast<int>(error)));
   }
   started_ = true;
+  start_tp_ = std::chrono::steady_clock::now();
 
   camera_timer_ = create_wall_timer(kCameraPeriod, [this]() {camera_callback();});
   if (imu_present_) {

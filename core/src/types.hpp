@@ -106,6 +106,7 @@ struct ImuConfig {
     uint16_t accel_fsr_g;   // 1 g = 9.80665 m/s^2（标准重力加速度）
     uint16_t gyro_fsr_dps;  // Degrees per second. 度/秒。
     uint8_t  bw_sel;   // Shared accel/gyro UI filter selector. 加速度计和陀螺仪共用的 UI 滤波器选择值。
+    bool     fsync_falling_edge;   // Latch FSYNC on the falling edge of the trigger pulse. 在触发脉冲的下降沿锁存 FSYNC。
 };
 
 // OpenCV dist_coeffs order; unused entries are zero.

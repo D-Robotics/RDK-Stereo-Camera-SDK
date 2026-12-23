@@ -17,8 +17,14 @@
 
 #include "types.hpp"
 
+#include "devices/pipeline/trigger_pulse.h"
+
 namespace dsc {
 namespace pipeline {
+
+// High time of the LPWM trigger pulse that drives both the camera trigger and the IMU FSYNC input, in ns.
+// 同时驱动相机触发和 IMU FSYNC 输入的 LPWM 触发脉冲高电平时长，单位纳秒。
+constexpr uint64_t kTriggerPulseNs = DSC_TRIGGER_PULSE_US * 1000ULL;
 
 // Serialize calls on the same instance; Pipeline is not thread-safe.
 // Pipeline 不是线程安全的；同一实例的调用必须串行。

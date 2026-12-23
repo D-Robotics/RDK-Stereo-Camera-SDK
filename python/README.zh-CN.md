@@ -160,12 +160,13 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 | 节 | 字段 |
 | --- | --- |
 | `camera_config` | `bus`、`left_addr`、`right_addr`、`sensor_width`、`sensor_height`、`fps`、`line_length`、`frame_length`、`tuning_file`、`native_vflow_enable`、`native_output_width`、`native_output_height`、`rectify_vflow_enable`、`rectify_output_width`、`rectify_output_height`、`native_stereo_layout`、`rectify_stereo_layout`、`bus_mipi_rx`、`bus_reset_gpio`、`fsync_camera` |
-| `imu_config` | `bus`、`addr`、`odr_hz`、`accel_fsr_g`、`gyro_fsr_dps`、`bw_sel` |
+| `imu_config` | `bus`、`addr`、`odr_hz`、`accel_fsr_g`、`gyro_fsr_dps`、`bw_sel`、`fsync_falling_edge` |
 | `eeprom_config` | `bus`、`addr`、`from_file` |
 | `camera_fifo` | `depth`、`mode` |
 | `imu_fifo` | `depth`、`mode` |
 
 - `bus_mipi_rx` 与 `bus_reset_gpio` 分别是 `{总线号: MIPI RX 号}` 和 `{总线号: 复位 GPIO 号}` 形式的字典。字典中没有 `bus_num` 字段，其值为 `len(bus)`。
+- `imu_config.fsync_falling_edge` 初值为 `False`（所有预设都在触发脉冲的上升沿锁存 FSYNC）。置 `True` 则在下降沿锁存；SDK 会把触发脉宽加回去，IMU 时间戳仍落在相机时间戳所用的上升沿上。
 - `tuning_file` 与 `from_file` 是路径字符串或 `None`；`None` 分别表示不加载调优文件、读取硬件 EEPROM，这对 SDK 是有意义的取值，而不是"未设置"。`from_file` 须指向原始 `.bin` EEPROM 镜像。
 - 其余字段取 `None` 都会在构造 `Device` 时被拒绝，避免悄悄停留在零值。
 

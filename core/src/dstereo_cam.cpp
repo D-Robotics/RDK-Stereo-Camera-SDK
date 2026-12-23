@@ -93,6 +93,9 @@ struct dsc_device_s {
     std::unique_ptr<base::TimestampTracker> tracker;
 
     uint64_t imu_group_delay_ns = 0;
+    // Camera-trigger rising edge to the FSYNC latch edge (the LPWM pulse width); 0 when FSYNC latches on the rising edge.
+    // 相机触发上升沿到 FSYNC 锁存边沿的时长（LPWM 脉宽）；FSYNC 锁存上升沿时为 0。
+    uint64_t imu_fsync_edge_delay_ns = 0;
     uint32_t fps = 0;
     uint16_t accel_fsr_g = 0, gyro_fsr_dps = 0;
     CamIndex fsync_camera = CamIndex::Right;
@@ -170,7 +173,9 @@ static void imu_thread_func(dsc_device_t *dev)
 
         for(std::size_t i = 0; i < n; ++i){
             const auto &p = raw[i];
-            uint64_t delta_ns = static_cast<uint64_t>(p.delta_time_us) * 1000;
+            // delta_time_us counts from the latched FSYNC edge; place the sample on the rising edge the camera stamps use.
+            // delta_time_us 从锁存的 FSYNC 边沿起算；这里把采样落到相机时间戳所用的上升沿上。
+            uint64_t delta_ns = static_cast<uint64_t>(p.delta_time_us) * 1000 + dev->imu_fsync_edge_delay_ns;
             uint64_t timestamp_ns;
             {
                 std::lock_guard<std::mutex> lock(dev->tracker_mtx);
@@ -565,6 +570,7 @@ dsc_err_t dsc_init(
         ic.accel_fsr_g  = cfg->imu_config.accel_fsr_g;
         ic.gyro_fsr_dps = cfg->imu_config.gyro_fsr_dps;
         ic.bw_sel       = cfg->imu_config.bw_sel;
+        ic.fsync_falling_edge = cfg->imu_config.fsync_falling_edge;
         Status st = dev->imu->init(ic);
         if(st != Status::Ok)return to_err(st);
         // Read the delay before the IMU thread takes over I2C. Unsupported means no compensation.
@@ -572,6 +578,7 @@ dsc_err_t dsc_init(
         dev->imu_group_delay_ns = 0;
         st = dev->imu->group_delay_ns(&dev->imu_group_delay_ns);
         if(st != Status::Ok && st != Status::Unsupported)return to_err(st);
+        dev->imu_fsync_edge_delay_ns = ic.fsync_falling_edge ? pipeline::kTriggerPulseNs : 0;
     }
 
     dev->fps      = cc.fps;

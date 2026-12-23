@@ -126,6 +126,7 @@ typedef struct dsc_imu_config_s{
     uint16_t accel_fsr_g; /**< Accelerometer full-scale range in g. 加速度计量程，单位为 g。 */
     uint16_t gyro_fsr_dps; /**< Gyroscope full-scale range in degrees per second. 陀螺仪量程，单位为度每秒。 */
     uint8_t bw_sel; /**< Shared accel/gyro UI-filter bandwidth selector; see dsc_get_imu_info(). 加速度计/陀螺仪共用的 UI 滤波器带宽选择；详见 dsc_get_imu_info()。 */
+    bool fsync_falling_edge; /**< Latch FSYNC on the falling edge of the trigger pulse; timestamps stay on the rising edge. 在触发脉冲下降沿锁存 FSYNC；时间戳仍以上升沿为基准。 */
 }dsc_imu_config_t;
 
 /**
