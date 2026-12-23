@@ -38,6 +38,7 @@ ARGUMENTS = (
     ),
     ("fps", "30", int, "Camera frames per second"),
     ("odr", "200", int, "IMU output data rate, in Hz"),
+    ("imu_fsync_falling_edge", "false", bool, "Latch the IMU FSYNC on the falling edge of the trigger pulse"),
     ("native_enable", "true", bool, "Enable the native stream"),
     ("native_width", "", int, "Native stream output width per eye; empty follows the device"),
     ("native_height", "", int, "Native stream output height per eye; empty follows the device"),

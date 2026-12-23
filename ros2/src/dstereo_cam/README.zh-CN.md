@@ -116,6 +116,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 | `eeprom_file` | 空 | 用原始 `.bin` EEPROM 镜像代替硬件 EEPROM |
 | `fps` | `30` | 相机帧率 |
 | `odr` | `200` | IMU 采样率，单位 Hz |
+| `imu_fsync_falling_edge` | `false` | IMU FSYNC 在触发脉冲的下降沿锁存 |
 | `native_enable` | `true` | 启用 native 流 |
 | `native_width` | 空（竖版 1088 / 横版 1280） | native 单目输出宽度 |
 | `native_height` | 空（竖版 1280 / 横版 1088） | native 单目输出高度 |
