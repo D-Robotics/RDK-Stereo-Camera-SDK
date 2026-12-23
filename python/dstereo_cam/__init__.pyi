@@ -98,6 +98,7 @@ class ImuConfig(TypedDict):
     accel_fsr_g: int
     gyro_fsr_dps: int
     bw_sel: int
+    fsync_falling_edge: bool
 
 
 class EepromConfig(TypedDict):

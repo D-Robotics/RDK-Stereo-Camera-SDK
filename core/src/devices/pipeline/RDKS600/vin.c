@@ -7,6 +7,8 @@
  */
 #include "RDKS600.h"
 
+#include "devices/pipeline/trigger_pulse.h"
+
 #include <string.h>
 
 #define DSC_VIN_RAW10 0x2B
@@ -35,7 +37,7 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
      * 将 1 ms 脉冲放在帧窗口中央，并补上整除余数，让每秒一次的重触发落在脉冲之间。
      * 驱动的周期填 N - 1，相位填 N + 1，单位为微秒。 */
     const uint32_t pulse_period_us = 1000000U / fps;
-    const uint32_t high_us = 1000U;
+    const uint32_t high_us = DSC_TRIGGER_PULSE_US;
     const uint32_t remainder_us = 1000000U - pulse_period_us * fps;
     const uint32_t phase_us = remainder_us + (pulse_period_us - high_us) / 2U;
     const uint32_t period_us = pulse_period_us - 1U;

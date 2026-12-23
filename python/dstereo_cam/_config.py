@@ -11,6 +11,8 @@ that exist in the header purely as sparse lookup tables are dicts here::
 
 ``None`` means "not set" and is rejected, except for ``tuning_file`` (NULL,
 load no tuning file), whose unset state is meaningful to the SDK.
+``imu_config.fsync_falling_edge`` is the one scalar that starts set: ``False``
+(rising edge), the same as every preset and the C zero value.
 """
 
 from __future__ import annotations
@@ -109,6 +111,7 @@ _FIELDS = {
         "accel_fsr_g": (None, _int),
         "gyro_fsr_dps": (None, _int),
         "bw_sel": (None, _int),
+        "fsync_falling_edge": (False, _bool),
     },
     "eeprom_config": {
         "bus": ([], _buses),
@@ -228,6 +231,7 @@ def to_c(values):
     out.imu_config.accel_fsr_g = imu["accel_fsr_g"]
     out.imu_config.gyro_fsr_dps = imu["gyro_fsr_dps"]
     out.imu_config.bw_sel = imu["bw_sel"]
+    out.imu_config.fsync_falling_edge = imu["fsync_falling_edge"]
 
     eeprom = values["eeprom_config"]
     _fill_bus(out.eeprom_config, eeprom["bus"])

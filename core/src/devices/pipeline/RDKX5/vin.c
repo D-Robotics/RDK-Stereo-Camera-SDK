@@ -8,6 +8,8 @@
  */
 #include "RDKX5.h"
 
+#include "devices/pipeline/trigger_pulse.h"
+
 #include <string.h>
 
 int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
@@ -21,7 +23,7 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
        让每秒一次的重触发落在脉冲之间，保持设定的脉冲数。驱动用周期和脉宽减一、
        相位加一的值配置 period、duty 和 offset。 */
     const uint32_t pulse_period_us = 1000000U / fps;
-    const uint32_t high_us = 1000U;
+    const uint32_t high_us = DSC_TRIGGER_PULSE_US;
     const uint32_t remainder_us = 1000000U - pulse_period_us * fps;
     const uint32_t phase_us = remainder_us + (pulse_period_us - high_us) / 2U;
     const uint32_t period_us = pulse_period_us - 1U;

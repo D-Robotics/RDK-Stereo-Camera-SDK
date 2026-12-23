@@ -232,7 +232,7 @@ Status init(base::I2cDevice &bus, const ImuConfig &cfg)
         return Status::HwError;
     if(bus.write(kTmstConfig, 0x23) != Status::Ok)      // timestamp + delta mode 时间戳 + delta 模式
         return Status::HwError;
-    if(bus.write(kFsyncConfig, 0x10) != Status::Ok)     // FSYNC rising edge FSYNC 上升沿
+    if(bus.write(kFsyncConfig, cfg.fsync_falling_edge ? 0x11 : 0x10) != Status::Ok)     // FSYNC edge from the configuration, bit0 = falling FSYNC 边沿由配置决定，bit0 为下降沿
         return Status::HwError;
     if(bus.write(kFifoConfig1, 0x4F) != Status::Ok)     // TMST_FSYNC+TEMP+GYRO+ACCEL 时间戳+温度+陀螺仪+加速度计
         return Status::HwError;

@@ -160,12 +160,13 @@ The configuration is a plain nested dict with five sections, mirroring `dsc_conf
 | Section | Fields |
 | --- | --- |
 | `camera_config` | `bus`, `left_addr`, `right_addr`, `sensor_width`, `sensor_height`, `fps`, `line_length`, `frame_length`, `tuning_file`, `native_vflow_enable`, `native_output_width`, `native_output_height`, `rectify_vflow_enable`, `rectify_output_width`, `rectify_output_height`, `native_stereo_layout`, `rectify_stereo_layout`, `bus_mipi_rx`, `bus_reset_gpio`, `fsync_camera` |
-| `imu_config` | `bus`, `addr`, `odr_hz`, `accel_fsr_g`, `gyro_fsr_dps`, `bw_sel` |
+| `imu_config` | `bus`, `addr`, `odr_hz`, `accel_fsr_g`, `gyro_fsr_dps`, `bw_sel`, `fsync_falling_edge` |
 | `eeprom_config` | `bus`, `addr`, `from_file` |
 | `camera_fifo` | `depth`, `mode` |
 | `imu_fifo` | `depth`, `mode` |
 
 - `bus_mipi_rx` and `bus_reset_gpio` are `{bus: mipi_rx}` and `{bus: gpio}` dicts, respectively. `bus_num` is not a field in the dict; it is `len(bus)`.
+- `imu_config.fsync_falling_edge` starts at `False` (every preset latches FSYNC on the rising edge of the trigger pulse). `True` latches on the falling edge; the SDK adds the trigger pulse width back, so IMU timestamps stay on the rising edge the camera stamps use.
 - `tuning_file` and `from_file` are `str` paths or `None`; `None` means load no tuning file / read the hardware EEPROM, which is meaningful to the SDK rather than "unset". `from_file` must name a raw `.bin` EEPROM image.
 - Every other `None` is rejected when the `Device` is constructed, so nothing silently stays at zero.
 
