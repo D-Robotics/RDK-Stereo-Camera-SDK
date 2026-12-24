@@ -8,9 +8,11 @@
  * See the LICENSE file in the project root for the full license text.
  */
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -40,6 +42,9 @@ constexpr int kImuQosDepth = 400;
 constexpr std::size_t kStreams = 2;
 constexpr std::chrono::milliseconds kCameraPeriod(1);
 constexpr std::chrono::milliseconds kImuPeriod(2);
+// Publish-rate log cadence, matching livox_ros_driver2's FPS line.
+// 发布频率日志周期，与 livox_ros_driver2 的 FPS 行一致。
+constexpr int kFpsLogIntervalSec = 5;
 
 const char kNodeName[] = "dstereo_cam";
 
@@ -220,6 +225,7 @@ private:
 
   void camera_callback();
   void imu_callback();
+  void log_fps();
   void publish_stream(Stream & stream);
   void release_stream(Stream & stream);
 
@@ -232,12 +238,17 @@ private:
   std::string eeprom_file_;
   uint32_t fps_ = 30;
   uint32_t odr_ = 200;
+  bool timestamp_exposure_start_ = false;
+  bool grid_lock_ = false;
+  int64_t grid_phase_us_ = 0;
+  int64_t grid_latency_us_ = -1;
   dsc_stereo_layout_t native_layout_ = DSC_STEREO_LAYOUT_NONE;
   dsc_stereo_layout_t rectify_layout_ = DSC_STEREO_LAYOUT_NONE;
 
   dsc_device_t * device_ = nullptr;
   bool started_ = false;
   bool imu_present_ = false;
+  std::string imu_name_; /**< Model probed via WHO_AM_I at dsc_init, e.g. ICM-42607-C. dsc_init 时经 WHO_AM_I 探测出的型号名，如 ICM-42607-C。 */
   bool calibrated_ = false;
 
   dsc_calibration_t native_calibration_ = {};
@@ -254,6 +265,12 @@ private:
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> tf_broadcaster_;
   rclcpp::TimerBase::SharedPtr camera_timer_;
   rclcpp::TimerBase::SharedPtr imu_timer_;
+  rclcpp::TimerBase::SharedPtr fps_timer_;
+  // Per-interval publish counters feeding log_fps(); atomic in case the node
+  // ever runs on a multi-threaded executor. 供 log_fps() 用的每周期发布计数；
+  // 原子类型以兼容多线程执行器。
+  std::atomic<uint64_t> stream_publish_count_[kStreams]{};
+  std::atomic<uint64_t> imu_publish_count_{0};
 };
 
 DstereoCamNode::DstereoCamNode()
@@ -265,12 +282,17 @@ DstereoCamNode::DstereoCamNode()
   create_publishers();
   publish_static_transforms();
 
+  // Present prints the probed model name so a working IMU is distinguishable
+  // from a failed probe at a glance in logs.
+  // 存在时打印探测出的型号名，日志里一眼可区分「探测成功（带型号）」与「探测失败」。
+  const std::string imu_desc =
+      imu_present_ ? ("present (" + imu_name_ + ")") : "absent";
   RCLCPP_INFO(
     get_logger(), "device %s, eeprom %s, calibration %s, IMU %s",
     device_model_.c_str(),
     eeprom_file_.empty() ? "hardware" : eeprom_file_.c_str(),
     calibrated_ ? "loaded" : "unavailable",
-    imu_present_ ? "present" : "absent");
+    imu_desc.c_str());
   for (const auto & stream : streams_) {
     if (!stream.enabled) {
       continue;
@@ -289,6 +311,20 @@ void DstereoCamNode::read_parameters()
   rectify_layout_ = stitch_of(declare_parameter<std::string>("rectify_stitch", "none"));
   fps_ = static_cast<uint32_t>(declare_parameter<int64_t>("fps", 30));
   odr_ = static_cast<uint32_t>(declare_parameter<int64_t>("odr", 200));
+  timestamp_exposure_start_ = declare_parameter<bool>("timestamp_exposure_start", false);
+  RCLCPP_INFO(get_logger(), "image timestamp semantics: %s",
+              timestamp_exposure_start_ ? "exposure start" : "mid-exposure");
+  grid_lock_ = declare_parameter<bool>("grid_lock", false);
+  grid_phase_us_ = declare_parameter<int64_t>("grid_phase_us", 0);
+  grid_latency_us_ = declare_parameter<int64_t>("grid_latency_us", -1);
+  if (grid_lock_) {
+    const std::string latency_desc =
+        grid_latency_us_ < 0 ? "auto" : std::to_string(grid_latency_us_);
+    RCLCPP_INFO(get_logger(),
+                "grid phase servo enabled: target %lld us on the 100 ms grid, latency seed %s",
+                static_cast<long long>(grid_phase_us_),
+                latency_desc.c_str());
+  }
 
   Stream & native = streams_[0];
   native.type = kStreamTypes[0];
@@ -339,6 +375,10 @@ void DstereoCamNode::open_device()
     streams_[1].enabled, streams_[1].width, streams_[1].height,
     fps_, odr_,
     static_cast<int>(native_layout_), static_cast<int>(rectify_layout_));
+  config.camera_config.timestamp_exposure_start = timestamp_exposure_start_;
+  config.camera_config.grid_lock = grid_lock_;
+  config.camera_config.grid_phase_us = grid_phase_us_;
+  config.camera_config.grid_latency_us = grid_latency_us_;
 
   if (!streams_[0].enabled) {
     dsc_config_t raw_config = dstereo_cam_config_from_define(
@@ -371,7 +411,8 @@ void DstereoCamNode::open_device()
   }
 
   const char * imu_name = dsc_get_imu_name(device_);
-  imu_present_ = imu_name != nullptr && imu_name[0] != '\0';
+  imu_name_ = imu_name != nullptr ? imu_name : "";
+  imu_present_ = !imu_name_.empty();
   const char * eeprom_name = dsc_get_eeprom_name(device_);
   calibrated_ = eeprom_name != nullptr && eeprom_name[0] != '\0';
 }
@@ -513,6 +554,14 @@ rclcpp::Time DstereoCamNode::device_stamp(uint64_t device_nanoseconds)
   if (!stamp_offset_valid_) {
     stamp_offset_ns_ = now().nanoseconds() - static_cast<int64_t>(device_nanoseconds);
     stamp_offset_valid_ = true;
+    if (std::getenv("DSC_NODE_STAMP_DEBUG")) {
+      printf("[ds-lock] device_ts=%llu now=%lld offset=%lld (%.3f ms)\n",
+             static_cast<unsigned long long>(device_nanoseconds),
+             static_cast<long long>(now().nanoseconds()),
+             static_cast<long long>(stamp_offset_ns_),
+             static_cast<double>(stamp_offset_ns_) / 1e6);
+      fflush(stdout);
+    }
   }
   return rclcpp::Time(static_cast<int64_t>(device_nanoseconds) + stamp_offset_ns_);
 }
@@ -559,7 +608,23 @@ sensor_msgs::msg::CameraInfo DstereoCamNode::camera_info_for(
 
 void DstereoCamNode::publish_stream(Stream & stream)
 {
-  const rclcpp::Time stamp = device_stamp(stream.left.timestamp_ns);
+  // The core shifted the boot-epoch latch into the PTP-disciplined system
+  // clock domain ONLY when the grid servo's anchor-pair calibration ran
+  // (RDKX5, grid_lock=true, flag comes back per frame). Then publish
+  // verbatim: device_stamp() would add a session-constant trigger-to-publish
+  // offset (~18 ms) that pushes every image stamp off the 100 ms grid. Every
+  // other path (no grid servo, or pipelines without wall mapping) keeps the
+  // boot-epoch latch and goes through device_stamp(), which stays consistent
+  // with the IMU path. 内核只在网格伺服的锚点对校准运行过时（RDKX5、
+  // grid_lock=true，标志随帧回传）把开机纪元门闩平移进 PTP 纪律系统钟域，
+  // 此时原样直发——device_stamp() 会叠加一个会话常量的触发→发布偏移
+  // （~18ms），把每帧图像戳推离 100ms 网格。其余路径（未开网格伺服，或无
+  // 墙上映射的平台）仍是开机纪元门闩，走 device_stamp()，与 IMU 路径保持
+  // 一致。
+  const rclcpp::Time stamp =
+      stream.left.wall_domain
+          ? rclcpp::Time(static_cast<int64_t>(stream.left.timestamp_ns))
+          : device_stamp(stream.left.timestamp_ns);
 
   if (stream.calibrated) {
     stream.left_info_publisher->publish(camera_info_for(stream, true, stamp));
@@ -600,6 +665,7 @@ void DstereoCamNode::camera_callback()
       continue;
     }
     publish_stream(stream);
+    ++stream_publish_count_[&stream - &streams_[0]];
     release_stream(stream);
   }
 }
@@ -613,6 +679,14 @@ void DstereoCamNode::imu_callback()
   dsc_imu_packet_t packet = {};
   if (dsc_get_imu_packet(device_, &packet) != DSC_OK) {
     return;
+  }
+
+  static bool first_imu_logged = false;
+  if (!first_imu_logged && std::getenv("DSC_NODE_STAMP_DEBUG")) {
+    first_imu_logged = true;
+    printf("[imu-first] raw ts=%llu\n",
+           static_cast<unsigned long long>(packet.timestamp_ns));
+    fflush(stdout);
   }
 
   sensor_msgs::msg::Imu message;
@@ -631,6 +705,44 @@ void DstereoCamNode::imu_callback()
   message.angular_velocity_covariance[0] = -1.0;
   message.linear_acceleration_covariance[0] = -1.0;
   imu_publisher_->publish(message);
+  ++imu_publish_count_;
+}
+
+void DstereoCamNode::log_fps()
+{
+  // Publish-rate observability, mirroring livox_ros_driver2's 5 s FPS line:
+  // rate = count since the previous line / interval. Disabled streams and an
+  // absent IMU are simply left out of the line.
+  // 发布频率观察，仿 livox_ros_driver2 每 5 秒一行：Hz = 本周期发布数 / 周期，
+  // 未开启的流与不存在 IMU 时对应字段不打印。
+  std::string line;
+  for (std::size_t i = 0; i < kStreams; ++i) {
+    if (!streams_[i].enabled) {
+      continue;
+    }
+    const double hz = static_cast<double>(stream_publish_count_[i].exchange(0))
+                      / kFpsLogIntervalSec;
+    char part[24];
+    std::snprintf(part, sizeof(part), "%.1f Hz", hz);
+    line += stream_name(streams_[i].type);
+    line += " = ";
+    line += part;
+    line += ", ";
+  }
+  if (imu_present_) {
+    const double hz = static_cast<double>(imu_publish_count_.exchange(0))
+                      / kFpsLogIntervalSec;
+    char part[24];
+    std::snprintf(part, sizeof(part), "%.1f Hz", hz);
+    line += "imu = ";
+    line += part;
+  } else if (!line.empty()) {
+    line.erase(line.size() - 2);  // drop the trailing ", "
+  }
+  if (line.empty()) {
+    return;
+  }
+  RCLCPP_INFO(get_logger(), "publish FPS: %s", line.c_str());
 }
 
 void DstereoCamNode::start()
@@ -645,6 +757,8 @@ void DstereoCamNode::start()
   if (imu_present_) {
     imu_timer_ = create_wall_timer(kImuPeriod, [this]() {imu_callback();});
   }
+  fps_timer_ = create_wall_timer(std::chrono::seconds(kFpsLogIntervalSec),
+                                 [this]() {log_fps();});
 }
 
 DstereoCamNode::~DstereoCamNode()
@@ -654,6 +768,9 @@ DstereoCamNode::~DstereoCamNode()
   }
   if (imu_timer_) {
     imu_timer_->cancel();
+  }
+  if (fps_timer_) {
+    fps_timer_->cancel();
   }
   for (auto & stream : streams_) {
     release_stream(stream);

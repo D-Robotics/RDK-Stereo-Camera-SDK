@@ -63,9 +63,10 @@ int64_t trigger_ts_ns(const hbn_frame_info_t &info)
 // Estimate the exposure midpoint from the trigger and frame-start times.
 // The IMU tracker uses the trigger edge itself.
 // 用触发时间和帧开始时间估算曝光中点；IMU 跟踪器使用触发沿本身。
-uint64_t frame_ts_ns(const hbn_frame_info_t &info)
+uint64_t frame_ts_ns(const hbn_frame_info_t &info, bool exposure_start)
 {
     const int64_t trigger_ns = trigger_ts_ns(info);
+    if(exposure_start)return static_cast<uint64_t>(trigger_ns > 0 ? trigger_ns : 0);
     const int64_t frame_start_ns = static_cast<int64_t>(info.tv.tv_sec) * 1000000000LL +
                                    static_cast<int64_t>(info.tv.tv_usec) * 1000LL;
     if(trigger_ns <= 0 || frame_start_ns <= trigger_ns)return static_cast<uint64_t>(trigger_ns > 0 ? trigger_ns : 0);
@@ -222,6 +223,7 @@ struct Pipeline::Impl {
     } cam[static_cast<std::size_t>(CamIndex::Num)];
 
     uint32_t input_w = 0, input_h = 0;
+    bool timestamp_exposure_start = false;
 
     struct Stream {
         bool     enabled = false;
@@ -377,6 +379,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
 
     impl_->input_w = cfg.sensor_width;
     impl_->input_h = cfg.sensor_height;
+    impl_->timestamp_exposure_start = cfg.timestamp_exposure_start;
 
     auto &native_stream = impl_->stream[native_idx];
     native_stream.enabled = cfg.native_enable;
@@ -587,6 +590,16 @@ void Pipeline::deinit()
     }
 }
 
+// No wall-domain mapping on this pipeline: frame stamps are raw boot-epoch
+// latches and the caller must shift them (node device_stamp). RDKX5-only
+// grid servo calibration is the sole source of wall-domain stamps (B1).
+// 本平台无墙上映射：帧戳是裸开机纪元门闩，需调用方自行平移（节点
+// device_stamp）。墙上域戳仅来自 RDKX5 网格伺服校准（B1）。
+bool Pipeline::frame_stamp_wall_domain() const
+{
+    return false;
+}
+
 Status Pipeline::start(CamIndex first)
 {
     if(!impl_->inited)
@@ -702,7 +715,7 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
     // Without an LPWM edge, the frame cannot be paired with IMU samples. Do not substitute another clock.
     // 缺少 LPWM 触发沿就无法与 IMU 采样对齐，不能用其他时钟补时间戳。
     const int64_t trigger_value_ns = trigger_ts_ns(from_pym ? grp.info : img.info);
-    const uint64_t ts_ns = frame_ts_ns(from_pym ? grp.info : img.info);
+    const uint64_t ts_ns = frame_ts_ns(from_pym ? grp.info : img.info, impl_->timestamp_exposure_start);
     if(ts_ns == 0){
         if(from_pym)hbn_vnode_releaseframe_group(c.pym[s], 0, &grp);
         else        hbn_vnode_releaseframe(c.gdc[s], 0, &img);

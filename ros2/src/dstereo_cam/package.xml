@@ -29,6 +29,16 @@
   <depend>builtin_interfaces</depend>
   <depend>tf2_ros</depend>
 
+  <!-- sync_check_node ApproximateTime-syncs the Livox CustomMsg stream. The
+       camera node itself builds without the driver (CMake find_package is
+       QUIET and the observer is skipped); this dependency pulls it in for
+       environments that ship it, e.g. the radar-camera-IMU sync stack.
+       sync_check_node 用 ApproximateTime 同步 Livox CustomMsg 流。相机节点
+       本身不依赖它即可构建（CMake find_package 为 QUIET，缺包时跳过观察节
+       点）；此依赖为搭载该驱动的环境（如雷达-相机-IMU 同步栈）拉取它。 -->
+  <depend>message_filters</depend>
+  <depend>livox_ros_driver2</depend>
+
   <!-- Declare the package build type to the ament index. -->
   <export>
     <build_type>ament_cmake</build_type>

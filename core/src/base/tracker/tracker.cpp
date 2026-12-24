@@ -10,6 +10,7 @@
  */
 #include "base/tracker/tracker.hpp"
 #include <cstdio>
+#include <cstdlib>
 
 namespace dsc {
 namespace base {
@@ -30,13 +31,39 @@ void TimestampTracker::update_master_timestamp_ns(
     master_.last_ts_ns = timestamp_ns;
 }
 
-uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsync_dt_ns)
+bool TimestampTracker::fsync_measured_is_outlier(int64_t measured_ns)
 {
-    // Discard every packet until the first fsync appears; record dt when it does
-    // 首个 fsync 出现前丢弃所有包，首个 fsync 出现时记录 dt。
-    if(slave_.first_trig_fsync_dt_ns == UINT64_MAX && is_fsync)
-        slave_.first_trig_fsync_dt_ns = *trig_fsync_dt_ns;
-    if(slave_.first_trig_fsync_dt_ns == UINT64_MAX)return 0;
+    // Every measurement joins the window; a genuine fps change then converges over a few
+    // FSYNCs instead of being rejected forever against a stale median.
+    // 每个实测都进窗：真实的 fps 变化会在几个 FSYNC 内聚合成新中值，而不是被旧中值
+    // 永久拒绝。
+    slave_.measured_ring[slave_.measured_ring_count % 5] = measured_ns;
+    ++slave_.measured_ring_count;
+
+    if(slave_.measured_ring_count < 5)return false; // 窗未满时先积累基线，不设门。
+
+    int64_t sorted[5];
+    for(int i = 0; i < 5; ++i)sorted[i] = slave_.measured_ring[i];
+    for(int i = 1; i < 5; ++i){
+        const int64_t v = sorted[i];
+        int j = i - 1;
+        while(j >= 0 && sorted[j] > v){sorted[j + 1] = sorted[j]; --j;}
+        sorted[j + 1] = v;
+    }
+    const int64_t median_ns = sorted[2];
+    const int64_t deviation_ns = measured_ns > median_ns
+                                      ? measured_ns - median_ns
+                                      : median_ns - measured_ns;
+    return deviation_ns > median_ns / 2;
+}
+
+uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *fsync_edge_phase_ns)
+{
+    // Discard every packet until the first fsync appears; record the edge phase when it does
+    // 首个 fsync 出现前丢弃所有包，首个 fsync 出现时记录沿相位。
+    if(slave_.first_fsync_edge_phase_ns == UINT64_MAX && is_fsync)
+        slave_.first_fsync_edge_phase_ns = *fsync_edge_phase_ns;
+    if(slave_.first_fsync_edge_phase_ns == UINT64_MAX)return 0;
 
     ++slave_.sample_count;
 
@@ -46,8 +73,8 @@ uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsy
     // 主时钟有效后的第一个 fsync 开始才有正常的计算逻辑。
     if(master_.first_ts_ns == 0)return 0;
 
-    // FSYNC frame: compute the correct timestamp of this frame first, then update dt
-    // fsync 帧：先计算本帧正确时间戳，再更新 dt。
+    // FSYNC frame: compute the correct timestamp of this frame first, then update the edge phase
+    // fsync 帧：先计算本帧正确时间戳，再更新沿相位。
     if(is_fsync){
         // Logic under the first fsync
         // 首个 fsync 下的逻辑。
@@ -63,17 +90,17 @@ uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsy
             uint64_t tmp_trigger_ts_ns = master_.last_ts_ns;
             while(tmp_trigger_ts_ns < trigger_ts_ns - master_cycle_ns_ / 2)tmp_trigger_ts_ns += master_cycle_ns_;
             while(tmp_trigger_ts_ns > trigger_ts_ns + master_cycle_ns_ / 2)tmp_trigger_ts_ns -= master_cycle_ns_;
-            uint64_t ts_ns = tmp_trigger_ts_ns + *trig_fsync_dt_ns;
+            uint64_t ts_ns = tmp_trigger_ts_ns + *fsync_edge_phase_ns;
 
             // Compute the slave period
             // 计算 slave 周期。
-            slave_.period_ns = (ts_ns - master_.first_ts_ns - slave_.first_trig_fsync_dt_ns) / slave_.sample_count;
+            slave_.period_ns = (ts_ns - master_.first_ts_ns - slave_.first_fsync_edge_phase_ns) / slave_.sample_count;
 
             // Update the state
             // 更新状态。
             slave_.last_ts_ns = ts_ns;
             slave_.last_fsync_ts_ns = ts_ns;
-            slave_.last_trig_fsync_dt_ns = *trig_fsync_dt_ns;
+            slave_.last_fsync_edge_phase_ns = *fsync_edge_phase_ns;
             slave_.sample_count = 0;
 
             return ts_ns;
@@ -83,14 +110,14 @@ uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsy
         else{
             // Compute the current timestamp
             // 计算当前时间戳。
-            uint64_t trigger_ts_ns = slave_.last_fsync_ts_ns - slave_.last_trig_fsync_dt_ns + master_cycle_ns_;
+            uint64_t trigger_ts_ns = slave_.last_fsync_ts_ns - slave_.last_fsync_edge_phase_ns + master_cycle_ns_;
 
             // Correct to the newest master clock phase within one period
             // 周期内矫正到最新主时钟相位。
             uint64_t tmp_trigger_ts_ns = master_.last_ts_ns;
             while(tmp_trigger_ts_ns < trigger_ts_ns - master_cycle_ns_ / 2)tmp_trigger_ts_ns += master_cycle_ns_;
             while(tmp_trigger_ts_ns > trigger_ts_ns + master_cycle_ns_ / 2)tmp_trigger_ts_ns -= master_cycle_ns_;
-            uint64_t ts_ns = tmp_trigger_ts_ns + *trig_fsync_dt_ns;
+            uint64_t ts_ns = tmp_trigger_ts_ns + *fsync_edge_phase_ns;
 
             // Period error = measured period - current period
             // 周期误差 = 实测周期 - 当前周期。
@@ -99,16 +126,51 @@ uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsy
                 const int64_t previous_anchor_ns = slave_.last_fsync_ts_ns;
                 const int64_t period_ns = slave_.period_ns;
                 const int64_t measured_ns = (anchor_ns - previous_anchor_ns) / slave_.sample_count;
-                const auto correction_ns = static_cast<int64_t>(
-                    pi_controller_.update(measured_ns - period_ns, 1.0));
-                slave_.period_ns = static_cast<uint32_t>(period_ns + correction_ns);
+
+                // A glitch here (sample-count collapse / dt wrap) would feed a ~20x
+                // measurement into the PI loop and push a permanent multi-second step into
+                // every downstream stamp (test4/test5). Gate it out before the PI update;
+                // the state below still advances so the rejection leaves no residue.
+                // 此处毛刺（sample_count 塌缩 / dt 包装）会把 ~20 倍实测喂进 PI，给下游
+                // 所有戳永久注入数秒阶跃（test4/test5）。进 PI 前先过野值门；下方状态
+                // 照常推进，被拒的修正不残留。
+                if(fsync_measured_is_outlier(measured_ns)){
+                    // Reject lines always print; accept lines are gated by DSC_TRACKER_FSYNC_DEBUG.
+                    // 拒绝行常开打印；例常行由环境变量 DSC_TRACKER_FSYNC_DEBUG 开启。
+                    printf("[tracker] fsync#%u imu_samples_per_fsync=%u"
+                                    " fsync_edge_phase=%.3fms imu_measured_period=%.6fms"
+                                    " imu_estimated_period=%.6fms reject\n",
+                            slave_.fsync_count, slave_.sample_count,
+                            static_cast<double>(*fsync_edge_phase_ns) / 1e6,
+                            static_cast<double>(measured_ns) / 1e6,
+                            static_cast<double>(period_ns) / 1e6);
+                    fflush(stdout);
+                } else {
+                    // "0" (or unset) keeps accept lines quiet; any non-zero value
+                    // enables them. Reject lines always print (above).
+                    // "0"（或未设置）关闭例常行；非零值（如 "1"）开启。拒绝行常开（见上）。
+                    const char* fsync_dbg = std::getenv("DSC_TRACKER_FSYNC_DEBUG");
+                    if(fsync_dbg && std::atoi(fsync_dbg) != 0){
+                        printf("[tracker] fsync#%u imu_samples_per_fsync=%u"
+                                        " fsync_edge_phase=%.3fms imu_measured_period=%.6fms"
+                                        " imu_estimated_period=%.6fms accept\n",
+                                slave_.fsync_count, slave_.sample_count,
+                                static_cast<double>(*fsync_edge_phase_ns) / 1e6,
+                                static_cast<double>(measured_ns) / 1e6,
+                                static_cast<double>(period_ns) / 1e6);
+                        fflush(stdout);
+                    }
+                    const auto correction_ns = static_cast<int64_t>(
+                        pi_controller_.update(measured_ns - period_ns, 1.0));
+                    slave_.period_ns = static_cast<uint32_t>(period_ns + correction_ns);
+                }
             }
 
             // Update the state
             // 更新状态。
             slave_.last_ts_ns += slave_.period_ns;
             slave_.last_fsync_ts_ns = slave_.last_ts_ns;
-            slave_.last_trig_fsync_dt_ns = *trig_fsync_dt_ns;
+            slave_.last_fsync_edge_phase_ns = *fsync_edge_phase_ns;
             slave_.sample_count = 0;
 
             return slave_.last_ts_ns;

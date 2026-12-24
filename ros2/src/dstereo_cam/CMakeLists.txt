@@ -25,6 +25,11 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(message_filters REQUIRED)
+# Optional: the stamp-sync observer needs the Livox ROS driver; environments
+# without it still build the camera node itself. 可选依赖：戳同步观察节点需要
+# Livox ROS 驱动；没有它的环境仍可构建相机节点。
+find_package(livox_ros_driver2 QUIET)
 
 # libdstereocam does not export a CMake package configuration, so locate its library
 # and public header independently. A checkout build finds the sibling core header.
@@ -53,9 +58,51 @@ target_link_libraries(dstereo_cam_node ${DSC_LIBRARY})
 ament_target_dependencies(dstereo_cam_node
   rclcpp sensor_msgs geometry_msgs builtin_interfaces tf2_ros)
 
-# Install the executable where ros2 run expects package executables and copy all
-# launch files into the package share directory.
+# Stamp-sync observer: ApproximateTime-syncs the camera image stream against
+# the Livox LiDAR CustomMsg stream and prints the stamp delta of every pair.
+# Built only when the Livox driver package is present (B2).
+# 时间戳同步观察节点：ApproximateTime 同步图像与雷达流，逐对打印戳差。
+# 仅在存在 Livox 驱动包时构建（B2）。
+if(livox_ros_driver2_FOUND)
+  add_executable(sync_check_node src/sync_check_node.cpp)
+  ament_target_dependencies(sync_check_node
+    rclcpp sensor_msgs message_filters livox_ros_driver2)
+  install(TARGETS sync_check_node DESTINATION lib/${PROJECT_NAME})
+  install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+else()
+  message(STATUS "livox_ros_driver2 not found; sync_check_node will not be built")
+  install(DIRECTORY launch DESTINATION share/${PROJECT_NAME}
+          PATTERN "sync_check.launch.py" EXCLUDE)
+endif()
+
+# Install the executable where ros2 run expects package executables.
 install(TARGETS dstereo_cam_node DESTINATION lib/${PROJECT_NAME})
-install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+
+# Ship the SDK runtime library into <prefix>/lib as well (livox does the same
+# with install(FILES ... DESTINATION lib)): sourcing install/setup.bash runs the
+# package ament hook (ld_library_path_lib.dsv) that prepends <prefix>/lib to
+# LD_LIBRARY_PATH, so run scripts no longer need a hand-written
+# LD_LIBRARY_PATH export to make the deployed .so win over the system copy.
+# The node's DT_NEEDED records SONAME libdstereocam.so.0, so next to the
+# versioned file we must also (re)create the .so.0 symlink the loader asks for;
+# the bare .so link keeps manual linking working.
+# 把 SDK 运行库一并装进 <prefix>/lib（与 livox 包 install(FILES) 的做法一致）：
+# source install/setup.bash 时包自带的 ament 钩子（ld_library_path_lib.dsv）会把
+# <prefix>/lib 前置进 LD_LIBRARY_PATH，运行脚本无需再手写 LD_LIBRARY_PATH export，
+# 部署的 .so 就会优先于系统旧库。节点 DT_NEEDED 里的 SONAME 是 libdstereocam.so.0，
+# 因此带版本号的 .so 之外还要（重）建 loader 查找的 .so.0 软链；裸 .so 软链留作手工链接。
+get_filename_component(_dsc_so_real "${DSC_LIBRARY}" REALPATH)
+get_filename_component(_dsc_so_name "${_dsc_so_real}" NAME)
+set(_dsc_so_link_code "
+  execute_process(COMMAND \"\${CMAKE_COMMAND}\" -E rm -f
+    \"\${CMAKE_INSTALL_PREFIX}/lib/libdstereocam.so.0\"
+    \"\${CMAKE_INSTALL_PREFIX}/lib/libdstereocam.so\")
+  execute_process(COMMAND \"\${CMAKE_COMMAND}\" -E create_symlink
+    ${_dsc_so_name} \"\${CMAKE_INSTALL_PREFIX}/lib/libdstereocam.so.0\")
+  execute_process(COMMAND \"\${CMAKE_COMMAND}\" -E create_symlink
+    libdstereocam.so.0 \"\${CMAKE_INSTALL_PREFIX}/lib/libdstereocam.so\")
+")
+install(FILES "${_dsc_so_real}" DESTINATION lib)
+install(CODE ${_dsc_so_link_code})
 
 ament_package()

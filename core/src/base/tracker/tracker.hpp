@@ -65,9 +65,18 @@ public:
 
     void update_master_timestamp_ns(uint64_t timestamp_ns);
 
-    uint64_t get_slave_timestamp(bool is_fsync, uint64_t *trig_fsync_dt_ns);
+    uint64_t get_slave_timestamp(bool is_fsync, uint64_t *fsync_edge_phase_ns);
 
 private:
+    // Median-of-5 outlier gate for the FSYNC period measurement. A measurement deviating
+    // more than 50% from the recent median (sample-count collapse, dt wrap) is treated as
+    // a glitch: the PI correction is skipped, the state still advances normally, and keys
+    // are pushed into the window either way so a genuine fps change converges over a few
+    // FSYNCs. The first FSYNC calibration (last_fsync_ts_ns == 0) is exempt.
+    // FSYNC 周期测量的中值野值门：偏离最近中值超 50% 的实测（sample_count 塌缩、
+    // dt 包装）视为毛刺，跳过 PI 修正，状态照常推进；窗口按例收纳每个实测，真实的
+    // fps 变化也会在几个 FSYNC 内通过。首个 FSYNC 的标定不受其限。
+    bool fsync_measured_is_outlier(int64_t measured_ns);
     struct MasterState {
         uint64_t first_ts_ns = 0; // the first master timestamp seen (phase reference) 看到的第一个主时间戳（相位参考）
         uint64_t last_ts_ns  = 0; // the last master timestamp seen 最后看到的主时间戳。
@@ -76,11 +85,14 @@ private:
     struct SlaveState {
         uint64_t last_ts_ns = 0;                      // the last slave timestamp produced 最后产出的从时间戳
         uint64_t last_fsync_ts_ns = 0;                // the IMU timestamp of the previous FSYNC frame 上一帧 FSYNC 帧的 IMU 时间戳
-        uint64_t last_trig_fsync_dt_ns = 0;           // the trigger-time delta of the previous FSYNC frame 上一帧 FSYNC 帧的触发时间间隔
-        uint64_t first_trig_fsync_dt_ns = UINT64_MAX; // the first dt 第一个 dt。
+        uint64_t last_fsync_edge_phase_ns  = 0;          // the F-SYNC delta (edge phase within the sample grid) of the previous FSYNC 上一帧 FSYNC 的 F-SYNC delta（沿在采样网格内的相位）
+        uint64_t first_fsync_edge_phase_ns = UINT64_MAX; // the first F-SYNC delta 第一个 F-SYNC delta。
 
         uint32_t sample_count = 0;                    // slave clock sample count, used for the PTP computation slave 时钟数量统计，用于 PTP 计算
         uint32_t fsync_count = 0;                     // slave clock FSYNC count, used for the PTP computation slave 时钟数量统计，用于 PTP 计算。
+
+        int64_t  measured_ring[5] = {};               // recent FSYNC period measurements for the median outlier gate 中值野值门的近期 FSYNC 实测周期
+        uint32_t measured_ring_count = 0;             // how many ring entries have been filled 已填入的窗样本数
 
         uint32_t period_ns = 0;                       // slave clock period, updated in real time slave 时钟周期，实时更新。
     };

@@ -112,6 +112,12 @@ typedef struct dsc_camera_config_s{
     dsc_stereo_layout_t rectify_stereo_layout;
 
     dsc_camera_index_t fsync_camera; /**< IMU FSYNC signal is attached to the left or right LPWM. IMU FSYNC 信号挂载于左目或右目 LPWM。 */
+
+    bool timestamp_exposure_start; /**< Publish the trigger edge (exposure start) as the frame timestamp instead of the mid-exposure approximation. 以曝光起点（触发沿）而非曝光中点近似作为帧时间戳。 */
+
+    bool    grid_lock;         /**< Servo the exposure-start phase onto the PTP 100 ms grid while opening (RDKX5; ignored on other pipelines). 开流时把曝光起点相位伺服到 PTP 100ms 网格（RDKX5；其它平台忽略）。 */
+    int64_t grid_phase_us;     /**< Target phase on the grid, microseconds; used when grid_lock is true. 网格上的目标相位（µs），grid_lock 为真时生效。 */
+    int64_t grid_latency_us;   /**< Known set_attr->exposure-start latency seed, microseconds; -1 = auto-calibrate inside dsc_init (up to six opens). 已知 set_attr→曝光起点延迟初值（µs）；-1 表示在 dsc_init 内自动校准（最多六次开流）。 */
 }dsc_camera_config_t;
 
 /**
@@ -279,6 +285,7 @@ typedef struct dsc_image_nv12_s{
     uint8_t *data; /**< SDK-allocated buffer: Y plane followed by interleaved UV; caller must free(). SDK 分配的缓冲区：Y 平面后跟交错的 UV 平面；调用方必须调用 free()。 */
     uint32_t width, height; /**< Image dimensions in pixels. 图像尺寸，单位为像素。 */
     uint64_t timestamp_ns; /**< Capture timestamp in nanoseconds, aligned to the camera clock. 采集时间戳，单位为纳秒，对齐到相机时钟。 */
+    bool     wall_domain; /**< True when timestamp_ns is already in the disciplined wall-clock (PTP) domain; false means a boot-epoch latch that the caller must map to the wall itself. timestamp_ns 已处于被纪律的墙钟（PTP）域时为真；为假则是开机纪元门闩，需调用方自行映射到墙上。 */
 }dsc_image_nv12_t;
 
 /**

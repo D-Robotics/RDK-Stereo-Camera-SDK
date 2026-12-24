@@ -38,6 +38,33 @@ ARGUMENTS = (
     ),
     ("fps", "30", int, "Camera frames per second"),
     ("odr", "200", int, "IMU output data rate, in Hz"),
+    (
+        "timestamp_exposure_start",
+        "false",
+        bool,
+        "Image timestamp semantics: true publishes the exposure start (trigger "
+        "edge), false keeps the mid-exposure approximation",
+    ),
+    (
+        "grid_lock",
+        "false",
+        bool,
+        "Servo the image exposure-start phase onto the PTP 100 ms grid at "
+        "startup (RDKX5; up to six opens)",
+    ),
+    (
+        "grid_phase_us",
+        "0",
+        int,
+        "Target exposure-start phase on the 100 ms grid, in microseconds",
+    ),
+    (
+        "grid_latency_us",
+        "-1",
+        int,
+        "Known set_attr -> exposure-start latency seed, in microseconds; "
+        "-1 auto-calibrates inside init",
+    ),
     ("native_enable", "true", bool, "Enable the native stream"),
     ("native_width", "", int, "Native stream output width per eye; empty follows the device"),
     ("native_height", "", int, "Native stream output height per eye; empty follows the device"),

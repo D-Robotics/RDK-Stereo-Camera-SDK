@@ -62,6 +62,19 @@ public:
                      uint64_t *trigger_ns,
                      uint32_t timeout_ms);
 
+    /**
+     * True when the frame stamps produced by get_frame are already in the
+     * disciplined wall-clock domain (RDKX5 with the grid servo's anchor-pair
+     * calibration); false means they are raw boot-epoch latches that the caller
+     * must map to the wall itself (every other path, including the RDKX5
+     * REALTIME-MONOTONIC fallback, which cannot remove the boot-variable
+     * whole-second latch-epoch offset).
+     * get_frame 产出的帧戳已在纪律墙钟域时为真（RDKX5 网格伺服的锚点对校准
+     * 路径）；为假则是裸开机纪元门闩，需调用方自行映射（包括 RDKX5 的
+     * REALTIME-MONOTONIC 兜底——它除不掉开机可变的整秒门闩纪元偏移）。
+     */
+    bool frame_stamp_wall_domain() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

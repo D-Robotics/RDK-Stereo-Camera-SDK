@@ -1,0 +1,760 @@
+# 1 修改文件清单
+
+> 基准 develop @ 0d13ea4（工作区未提交）。同步链改动：**15 个已跟踪文件（+647/−57）**
+> + 3 个新增未跟踪代码文件 + 板端不随仓的配套文件。
+> **雷达两仓（livox_ros_driver2 / Livox-SDK2）零改码**，全部改动落在
+> RDK-Stereo-Camera-SDK 一仓。
+
+## 1.1 core 同步逻辑
+
+| 文件                                            | 行数 | 改了什么 / 作用                                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core/src/devices/pipeline/RDKX5/RDKX5.cpp`     | +242 | **同步核心**。开流时自动把曝光起点相位伺服到 PTP 100ms 网格：dsc_init 内把开流包装成可重入流程，最多尝试 6 次「开流→取单帧测相位→按锚定公式反推延迟并重校准→重开」，目标相位 `grid_phase_us`（默认 250µs）、收敛判据 ±50µs；同时把帧戳从开机纪元平移到 PTP 墙钟域（纪元校准）；帧戳语义改为曝光起点（触发沿，绕开曝光中点近似）；增加伺服过程日志 |
+| `core/src/devices/pipeline/RDKX5/RDKX5.h`       | +18  | Impl 增伺服状态、纪元校准偏移等状态字段                                                                                                                                                                                                                                                                                                           |
+| `core/src/devices/pipeline/RDKX5/vin.c`         | +131 | fps 恰整除场景给触发相位减一个实测静态偏移 26.776ms，让相位伺服从低残差起点出发；增加伺服测量用访问器；LPWM 相位修正量钳位到合法范围（防越界挂死）；开流时打印相位相关日志                                                                                                                                                                        |
+| `core/src/base/tracker/tracker.cpp`             | +79/−17 | IMU FSYNC 周期野值过滤：5 样本中值门（偏离最近中值 >50% 的样本视为毛刺，不参与修正，但采样状态照常推进；真实帧率变化几个 FSYNC 内收敛；首标定豁免），防止 IMU 跟踪被毛刺带偏；增加 `[tracker]` 调试打印（env `DSC_TRACKER_FSYNC_DEBUG` 门控：0/未设=只打印拒绝行，非零=例常行也打印）                                                                                                    |
+| `core/src/base/tracker/tracker.hpp`             | +18  | 野值过滤所需状态字段                                                                                                                                                                                                                                                                                                                              |
+| `core/src/types.hpp`                            | +16  | `PipelineConfig` 增 `grid_lock / grid_phase_us / grid_latency_us / timestamp_exposure_start` 四字段                                                                                                                                                                                                                                               |
+| `core/include/dstereo_cam.h`                    | +7   | `dsc_camera_config_t` 增同四字段；`dsc_image_nv12_t` 增 `wall_domain` 标志（帧戳是否已在 PTP 墙钟域）                                                                                                                                                                                                                                             |
+| `core/src/dstereo_cam.cpp`                      | +8   | 配置管线拷贝打通（config → PipelineConfig）                                                                                                                                                                                                                                                                                                       |
+| `core/src/devices/pipeline/pipeline.hpp`        | +13  | 增加 `frame_stamp_wall_domain()` 查询接口：帧戳已在纪律墙钟域时返回真，否则需调用方自行映射                                                                                                                                                                                                                                                       |
+| `core/src/devices/pipeline/RDKS100/RDKS100.cpp` | ±17  | 帧戳语义与 X5 对齐（曝光起点），三平台 API 一致                                                                                                                                                                                                                                                                                                   |
+| `core/src/devices/pipeline/RDKS600/RDKS600.cpp` | ±17  | 同上                                                                                                                                                                                                                                                                                                                                              |
+
+## 1.2 ros2 节点 / launch / 构建
+
+| 文件                                                | 改了什么 / 作用                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ros2/src/dstereo_cam/src/dstereo_cam_node.cpp`     | +62。声明并透传四个新参数；**图像帧戳按 `wall_domain` 标志决定发布方式**：帧戳已在 PTP 墙钟域时直接发布（免去设备钟映射的 +~18ms 固定偏移）；不在时自动退回原有设备钟映射（S100/S600 与兜底路径不受影响）；IMU 路径保持原有设备钟映射（首 IMU 包一次性偏移锁）；启动日志打印 IMU 状态与型号（`IMU present (ICM-42607-C)`，探测失败则 `IMU absent`）；`DSC_NODE_STAMP_DEBUG` 门控调试打印 |
+| `ros2/src/dstereo_cam/launch/dstereo_cam.launch.py` | +27。四个新参数声明（默认 `grid_lock=false`，通用启动保持原行为）                                                                                                                                                                                                                                                                                  |
+| `ros2/src/dstereo_cam/CMakeLists.txt`               | +26。`find_package(livox_ros_driver2 QUIET)`：有 livox 包才编/装观察节点，缺包环境连启动文件一起排除并打 STATUS（避免破坏无 livox 环境的构建）                                                                                                                                                                                                     |
+| `ros2/src/dstereo_cam/package.xml`                  | +10。`depend` message_filters + livox_ros_driver2                                                                                                                                                                                                                                                                                                  |
+| `ros2/src/dstereo_cam/launch/sync_all.launch.py`    | **新增（untracked）**。同步部署统一启动：一个 launch 拉起雷达驱动 + 相机节点，默认 fps=10、grid_lock=true、**grid_phase_us=250**、timestamp_exposure_start=true、native 1088×1280 + rectify 640×352 均 top_bottom、domain=52、`LD_LIBRARY_PATH=install/lib 优先`                                                                                   |
+| `ros2/src/dstereo_cam/launch/sync_check.launch.py`  | **新增（untracked）**。观察节点启动（话题参数化，默认 native/combined + /livox/lidar）                                                                                                                                                                                                                                                             |
+| `ros2/src/dstereo_cam/src/sync_check_node.cpp`      | **新增（untracked）**。观察节点：ApproximateTime 把两条 10Hz 流逐帧配对（相机 /camera/native/combined + 雷达 /livox/lidar），每配上一对打印一行 `[sync] img=… lidar=… delta=…`；不做统计、不设阈值、不进链路                                                                                                                                       |
+
+## 1.3 本仓库外配套（随板走，不进仓）
+
+- 板端 systemd（`/etc/systemd/system/`）：`livox-ptp4l.service`（PTP 主钟，eth0/PHC0）
+  + `livox-phc2sys.service`（把系统钟纪律到 PTP 域，`-O 0 -m`；两 unit 均含开机等
+  `/dev/ptp0` 就绪的 ExecStartPre + `RestartSec=5` + `StartLimitIntervalSec=0`）。
+- `/etc/linuxptp.cfg`：L2 + E2E、硬件时间戳、OC 主钟。
+- 板端 `/root/zhikang.zeng/mid360/`：`run_sync_all.sh`（sync_all.launch.py 封装，
+  两路分辨率与 IMU odr 可 `--参数` 手动覆写，见 §4.3）、
+  `run_sync_check.sh`（sync_check.launch.py 薄封装）、
+  `run_dstereo_cam.sh`（单独起相机的既有脚本，与同步栈相机互斥，见 §5）、
+  `run_mid360s.sh`（单独起雷达驱动）。
+- 上述四脚本已镜像进仓库 `ros2/src/dstereo_cam/scripts/`（md5 与板端现役一致；
+  板端目录仍是运行源，仓库侧为版本化存档）。
+- 部署/诊断细节见 skill `x5-lidar-cam-imu-sync`。
+
+# 2 同步实现流程图
+
+图拆成两张：图 2-1 画相机 ↔ 雷达两条采集链（本仓改动的主体在相机链）；图 2-2 单画
+相机 ↔ IMU 支路——两者的同步靠共享同一触发沿的硬件锁相，软件改动只有 tracker 加固，
+从主线单拆出来更清楚。
+
+图 2-1 相机 ↔ 雷达：两条采集链共用 PTP 时间地基
+
+```text
+┌───────────────────────────────────────────────────────────────────────────────────────────┐
+│ PTP 时间体系 —— 板端 systemd 常驻（两条链共用时间地基）                                   │
+│ livox-ptp4l 任 PTP 主钟（eth0 硬件时间戳）；livox-phc2sys 纪律系统钟 → 与 PHC 同域        │
+└─────────────────────┬───────────────────────────────────────────────┬─────────────────────┘
+                      │ ① 雷达链（零改码）                            │ ② 相机链（本仓改码） 
+┌───────────────────────────────────────────┐   ┌───────────────────────────────────────────┐
+│ ① 固件锁 PTP 主钟（线上有主钟即锁）       │   │ LPWM 触发发生器：脉冲 100.000ms           │
+└─────────────────────┬─────────────────────┘   │ （10Hz 整微秒零截断），静态预偏 26.776ms  │
+                      │                         └─────────────────────┬─────────────────────┘
+┌───────────────────────────────────────────┐                         │                      
+│ ② 帧起点格锁 100ms 网格（固件行为）       │   ┌───────────────────────────────────────────┐
+└─────────────────────┬─────────────────────┘   │ FSIN → 双目曝光（SC132GS×2）              │
+                      │                         │ VIN 双门闩原始戳=开机纪元（差整秒常数）   │
+┌───────────────────────────────────────────┐   └─────────────────────┬─────────────────────┘
+│ ③ 时间戳 = 帧内首点 → 恒落格点 +246µs     │                         │                      
+└─────────────────────┬─────────────────────┘   ┌───────────────────────────────────────────┐
+                      │                         │ 相位伺服（最多 6 次开流校准）             │
+┌───────────────────────────────────────────┐   │ 曝光起点相位 → 「格点 +250µs」±50µs       │
+│ ④ 原样发布 /livox/lidar 10Hz，戳永不改    │   └─────────────────────┬─────────────────────┘
+└─────────────────────┬─────────────────────┘                         │                      
+                      │                         ┌───────────────────────────────────────────┐
+                      │                         │ 纪元校准：原始戳 → PTP 墙钟域             │
+                      │                         │ 图像戳=墙钟域曝光起点→直发（IMU 见 2-2）  │
+                      │                         └─────────────────────┬─────────────────────┘
+                      └───────────────────────────────────────────────┘
+                                              ┤
+┌─────────────────────────────────────────────┴─────────────────────────────────────────────┐
+│ sync_check_node —— 独立观察者（不进链路、不改任何时间戳）                                 │
+│ ApproximateTime 逐帧配对，打印 delta = 图戳 − 雷达戳；实测亚 ms（±0.3ms 内）              │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+图 2-2 相机 ↔ IMU：同沿分出，零软件对齐
+
+```text
+┌───────────────────────────────────────────────────────────────────────────┐
+│ 同一 LPWM 触发沿 —— FSYNC 支路（与图 2-1 的 FSIN 同沿分出）               │
+└─────────────────────────────────────┬─────────────────────────────────────┘
+                                      │                                      
+┌───────────────────────────────────────────────────────────────────────────┐
+│ ICM-42688-P：FSYNC 沿采样（odr=200Hz）                                    │
+│ 采样相位 = 相机曝光相位 —— 硬件锁相，零软件对齐                           │
+└─────────────────────────────────────┬─────────────────────────────────────┘
+                                      │                                      
+┌───────────────────────────────────────────────────────────────────────────┐
+│ tracker.cpp：FSYNC 周期锁相（PI 修正）                                    │
+│ 5 样本中值门滤毛刺（首标定豁免），防毛刺带偏跟踪                          │
+└─────────────────────────────────────┬─────────────────────────────────────┘
+                                      │                                      
+┌───────────────────────────────────────────────────────────────────────────┐
+│ 节点发布 /imu：戳仍走 device_stamp()（首包偏移锁）                        │
+│ 设备钟 → 墙钟常量映射；不受图像戳直发影响                                 │
+└───────────────────────────────────────────────────────────────────────────┘
+
+相机↔IMU 锁相由硬件保证：只整体平移触发相位，同沿关系不变
+本侧软件改动仅 tracker 野值加固；不引入任何软件层时间对齐
+```
+
+图注：
+
+1. **「网格」** = 以 PTP 秒为基准、每 100ms 一个的刻度。要对齐的物理量是「格点之后的
+   相位」：雷达帧戳天然落在格点 +246µs（固件：帧起点格锁 + 戳=帧内首点）；相机用软件
+   伺服把人造目标定在 **+250µs**，两者均值对齐。
+2. **雷达侧零改码**：固件自己锁 PTP 主钟、自己格锁、戳永不改——板端只靠
+   `livox-phc2sys` 把系统钟拉进同一时间域，两流戳即可比对。
+3. **相位伺服只发生在开流时**（最多 6 次「开流→测相位→重校准→重开」），运行期不再动
+   相位；26.776ms 静态预偏让每次开流的起点就挨着目标带。
+4. **纪元校准是相机戳进 PTP 域的关键**：相机门闩原始戳属「开机纪元」（与墙钟差一个
+   开机可变的整秒常数），伺服窗口内用锚点对算出平移量，此后每帧图像戳直接是 PTP 墙钟
+   域的值。
+5. **相机 ↔ IMU 看图 2-2**：硬件锁相同沿保证，伺服只整体平移触发相位、不影响锁相；
+   软件改动仅 tracker 野值加固，IMU 戳仍走设备钟映射（首包偏移锁）。
+6. **sync_check_node 是纯观察者**：不进数据链路、不改任何时间戳，只把两流按时间戳
+   逐帧配对并打印差值，供操作者人工判读。
+
+# 3 同步是怎么实现的
+
+一句话概括：雷达、相机、IMU 三路数据的时间戳最终都挂在同一面「PTP 墙钟」上，并且
+相机曝光起点被伺服到与雷达帧起点相邻的网格相位——融合端拿到的数据按时间戳即可直接
+配对，不需要各自补一个测量出来的固定偏移。
+
+## 3.1 时间基准：把两个时间域并成一个
+
+雷达说话用的是 PTP 时间：Mid-360s 固件本身就是 PTP 从钟，网线上只要有主钟广播就
+自动锁上，帧戳来自锁相后的硬件计时。相机和 IMU 是另一套：它们的门闩时间戳挂在
+板端系统钟（REALTIME 墙钟）上，与 PTP 域互不相干——两域直接比对会差出几十亿秒。
+
+板端靠两个常驻 systemd 服务把两域并成一个：
+
+- `livox-ptp4l`：板端自己担任 PTP 主钟（eth0 硬件时间戳）；
+- `livox-phc2sys`：持续把系统钟纪律到板端硬件时钟 PHC，让系统钟跟住 PTP 域
+  （收敛后残差亚 µs 级）。
+
+phc2sys 一活，相机戳域 = 系统钟域 = PHC 域 = 雷达戳域，四个域变成一个，这就是
+「同域」。注意绝对纪元并不重要：本板 RTC 是坏的，开机时钟停在 2000 年，phc2sys
+会把系统钟一步带到 PTP 主钟的时基上——同步关心的是域一致与相位对齐，不是钟面上
+的绝对日期。
+
+## 3.2 雷达侧：零改码，天然对齐
+
+雷达固件本来就做好了三件事：① 帧起点锁 100ms 网格，每帧起始采样边一定落在整
+100ms 刻度上；② 时间戳 = 帧内首点；③ 戳永不改——驱动端的发布门只决定什么时刻把
+数据发出去，不碰时间戳。
+
+因此雷达帧戳天然等于「格点 + ε」，ε 实测均值 +246µs（固件内部三帧一循环的相位
+模式带来 123~443µs 的小幅波动）。结论：雷达链一行代码都不用改。「对齐雷达」这件
+事全部折算到相机侧完成——把图像曝光起点也编进这个网格，并把目标相位定在雷达实际
+落点附近，两流均值对齐。
+
+## 3.3 相机侧：本仓改动的核心
+
+相机自己没有网格概念：触发由板端内核的 LPWM 脉冲发生器产生，开机相位是随意的。
+要让它落格，本仓加了三层。
+
+**第一层 —— 触发与门闩。** fps=10 时 LPWM 输出 100.000ms 周期的触发脉冲（恰好
+整除、整微秒零截断）；同一触发沿分两路，FSIN 给双目曝光、FSYNC 给 IMU 采样（这也
+是相机↔IMU 硬件锁相的来源）。曝光起点时刻由 VIN 双门闩原样记下，但这个原始戳挂在
+「开机纪元」上——与墙钟差一个开机可变的整秒常数，不能直接与雷达戳比较。
+
+**第二层 —— 开流时的相位伺服。** 每次开流后，相机启动流程实际会「开流→取一帧测
+相位→按锚点对公式反推触发延迟并重新校准→重开流」最多 6 个回合，直到曝光起点相位
+收敛到格点 +250µs（判据 ±50µs）。两个设计点让它又快又稳：一是静态预偏 26.776ms，
+每次开流先把触发相位扣掉这个实测常量，从低残差起点出发，通常一两个回合就收敛；
+二是伺服只在开流时做，运行期相位不再动，长期零漂交给 PTP 纪律兜底（长稳由对应
+验收测试确认）。
+
+**第三层 —— 纪元校准与发布。** 用伺服窗口里的锚点对算出「开机纪元 → 墙钟」的
+平移量，此后每帧的图像戳 = 墙钟域的真实曝光起点，直接发布。发布路径必须绕开原有
+的设备钟映射——旧映射带一个 +~18ms 的固定偏移，会把人造好的格点相位又推走。
+
+## 3.4 IMU 侧：锁相靠硬件，改码只是加固
+
+板载 IMU（odr=200Hz）与相机共享同一个 FSYNC 触发沿，采样相位天然与相机曝光
+锁死。伺服只把整个触发相位整体平移，两条支路的相对关系不动——相机↔IMU 因而不
+需要任何软件层对齐。
+
+本仓对 IMU 的改动只有一处加固：tracker 增加 FSYNC 周期野值过滤（5 样本中值门），
+防止偶发异常周期把锁相跟踪带偏；发布仍走原有的设备钟首包偏移锁映射。
+
+## 3.5 汇合后的效果与观察
+
+两条链完成后对拍：雷达戳 = 格点 +246µs（均值），图像戳 = 格点 +250µs，逐帧配对
+delta 在亚毫秒级（实测 ±0.3ms 内，含雷达固件三帧循环波动）；IMU 与相机同沿同相。
+
+sync_check_node 是与链路无关的观察者：ApproximateTime 把两条 10Hz 流逐帧配对，
+每对打印一行戳差，供操作者人工判读——不进链路、不改任何戳。
+
+整套机制不需要额外硬接线，代价只是每次开流多花几秒标定；板端唯一的常驻依赖就是
+3.1 节那两个服务。
+
+# 4 部署与启动流程
+
+> 环境速查：37 板 `10.112.148.37`（root / root，SSH：`sshpass -p root ssh root@10.112.148.37`）；
+> TROS `/opt/tros/humble`；栈部署目录 `/root/zhikang.zeng/mid360/`（`install/` + 两个 run
+> 脚本）；雷达 Mid-360s 与板同网段。
+
+完整流程五步：
+
+1. **开机自启**（systemd 托管第 1 层，上电即起，无需人工介入）；
+2. SSH 上板，**验证两个 PTP 服务**正常工作（§4.2）；
+3. 终端 A 起**同步栈** `bash run_sync_all.sh`，看收敛日志（§4.3）；
+4. 终端 B 起**观察节点** `bash run_sync_check.sh`，看逐帧戳差（§4.4）；
+5. 按 §4.5 核对清单判定「雷达-相机-IMU 正常同步」。
+
+## 4.1 服务创建与开机自启（一次性；37 板已部署，本节是「怎么建」）
+
+前置：板端装有 linuxptp（`/usr/sbin/ptp4l / phc2sys / phc_ctl`，缺失则
+`apt install linuxptp`）。在板端新建三个文件（内容如下全文照抄；本机编辑后 scp 或
+ssh 到板端编辑均可）。
+
+### 4.1.1 `/etc/linuxptp.cfg`（ptp4l 主钟配置）
+
+```ini
+[global]
+twoStepFlag             1
+slaveOnly               0
+
+priority1               128
+priority2               128
+domainNumber            0
+
+clockClass              248
+clockAccuracy           0xFE
+offsetScaledLogVariance 0xFFFF
+timeSource              0xA0
+
+# L2 (equivalent to -2): lidar speaks ethertype 0x88F7 only
+network_transport       L2
+
+delay_mechanism         E2E
+
+time_stamping           hardware
+
+tx_timestamp_timeout    20
+
+clock_type              OC
+BMCA                    ptp
+masterOnly              0
+
+logAnnounceInterval     1
+logSyncInterval         0
+logMinDelayReqInterval  0
+announceReceiptTimeout  3
+
+clock_servo             pi
+first_step_threshold    0.00002
+step_threshold          0.0
+
+tsproc_mode             filter
+delay_filter            moving_median
+delay_filter_length     10
+
+logging_level           6
+use_syslog              0
+verbose                 1
+
+[eth0]
+```
+
+### 4.1.2 `/etc/systemd/system/livox-ptp4l.service`（PTP 主钟服务）
+
+```ini
+[Unit]
+Description=PTP grandmaster for Livox Mid360s (eth0 PHC0)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do [ -e /dev/ptp0 ] && exit 0; sleep 1; done; exit 1'
+ExecStartPre=/usr/sbin/phc_ctl /dev/ptp0 set
+ExecStart=/usr/sbin/ptp4l -f /etc/linuxptp.cfg -i eth0 -m
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 4.1.3 `/etc/systemd/system/livox-phc2sys.service`（系统钟纪律服务）
+
+```ini
+[Unit]
+Description=Discipline system clock from eth0 PHC (PTP domain)
+After=livox-ptp4l.service network-online.target
+Wants=network-online.target
+Requires=livox-ptp4l.service
+
+[Service]
+# Wait for the PHC device node: the eth driver probes it late at boot; phc2sys
+# exits immediately without it and Restart=always would crash-loop into the
+# systemd start-limit jail (observed: 36 restarts, unit dead until manual start).
+# 等 PHC 设备节点就绪：开机早期 eth 驱动尚未探测出 /dev/ptp0，phc2sys 打开失败
+# 即退，Restart=always 会崩进 start-limit 黑牢（实测弹 36 次后装死）。
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do [ -e /dev/ptp0 ] && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/sbin/phc2sys -s /dev/ptp0 -c CLOCK_REALTIME -O 0 -m
+Restart=always
+RestartSec=5
+# Disable the start-rate limit: a transient early-boot failure must keep
+# retrying forever, never go permanently inactive.
+# 禁用启动频率上限：早启动期的瞬态失败必须永远重试，绝不永久装死。
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target
+```
+
+要点（都是踩过坑的结论）：
+
+- 两个 unit 各有一条 ExecStartPre 等待 `/dev/ptp0`（最多 30s），解决开机早期 eth
+  驱动还没探测出 PHC 节点的竞态；ptp4l 还多一条 `phc_ctl /dev/ptp0 set`，用系统
+  钟给 PHC 一个时基起点。
+- `phc2sys -O 0`：无配置文件手动模式（本板 phc2sys 3.1 必带该写法）。
+- `RestartSec=5` + `StartLimitIntervalSec=0`：崩溃重试放缓 + **永不进 start-limit
+  黑牢**（旧版 unit 没有最后一行，开机崩溃循环 36 次后 unit 装死，须手动 start）。
+
+### 4.1.4 装载并开机自启
+
+```bash
+# 本机（把三个文件 scp 到板端）：
+sshpass -p root scp linuxptp.cfg root@10.112.148.37:/etc/linuxptp.cfg
+sshpass -p root scp livox-ptp4l.service livox-phc2sys.service \
+  root@10.112.148.37:/etc/systemd/system/
+
+# 板端（装载 → 开机自启 → 启动）：
+systemctl daemon-reload
+systemctl enable livox-ptp4l livox-phc2sys
+systemctl start livox-ptp4l
+sleep 3
+systemctl start livox-phc2sys
+```
+
+- 新板部署完建议**整机重启一次**验证自启：`systemctl is-active` 应直接双 active。
+- 若板上曾长期跑旧版 unit（没有 `StartLimitIntervalSec=0`），替换文件后先
+  `systemctl reset-failed livox-ptp4l livox-phc2sys` 再 start。
+
+## 4.2 上电后 SSH 验证：两个服务怎么算正常
+
+上电约 30s 后 SSH 上板，一条命令全查：
+
+```bash
+sshpass -p root ssh root@10.112.148.37 '
+  echo "== units =="; systemctl is-active livox-ptp4l livox-phc2sys; \
+  echo "== ptp0 =="; ls -l /dev/ptp0; \
+  echo "== ptp4l =="; journalctl -u livox-ptp4l -n 3 --no-pager; \
+  echo "== phc2sys =="; journalctl -u livox-phc2sys -n 3 --no-pager; \
+  echo "== epoch =="; date -u +%s'
+```
+
+逐项判据：
+
+| 检查项                     | 健康输出示例                                                                                       | 判读                                                                                                                                                  |
+| -------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `systemctl is-active` 两行 | `active` / `active`                                                                                | 两行都 active；若是 `inactive(dead)` 见 §4.6                                                                                                          |
+| `ls -l /dev/ptp0`          | `crw------- 1 root root 245, 0 ... /dev/ptp0`                                                      | 节点存在；不存在 = eth0 硬件时间戳没起来（`ethtool -T eth0` 查）                                                                                      |
+| ptp4l 日志尾               | `ptp4l[993]: [12032.114] selected best master clock ...` 随后 `... assuming the grand master role` | 起服约 3s 内必须出现主钟判定行；之后 offset 稳定在 µs 级（参考 −15µs 量级）                                                                           |
+| phc2sys 日志尾             | `phc2sys[995]: [12042.446] CLOCK_REALTIME phc offset   -11 s2 freq    -4 delay   691`              | 持续刷行 = 在纪律；offset 收敛到 ns~µs 级、freq 个位数 ppb。**期间出现过一次性大步进（若干亿秒）属正常**——那是开机把系统钟一步带进 PTP 纪元，不是故障 |
+| `date -u +%s`              | `946684809`（2000 年纪元）                                                                         | 显示 2000 年 ≠ 故障：本板 RTC 坏，phc2sys 把钟带到 PTP 主钟时基；同步只看域一致，不看绝对日期（见 3.1）                                               |
+
+这五条全过 = 第 1 层健康，可以起栈。**起栈前务必确认 phc2sys active**——它不在，
+相机戳域（系统钟）与雷达戳域（PHC）分离，后面 sync_check 会零输出（§4.6）。
+
+## 4.3 起同步栈：`run_sync_all.sh`
+
+### 脚本内容（板端现役原文；已把一处临时注释改写为无代号表述）
+
+```bash
+#!/bin/bash
+#
+# RDK X5 雷达-相机-IMU 同步栈统一启动（Mid360s + A1P 双目 + 板载 IMU）
+# 一个 launch 拉起 livox_ros_driver2 + dstereo_cam 两个节点。
+#
+# PTP 主钟 / 系统时钟纪律由 systemd 服务 livox-ptp4l / livox-phc2sys 常驻
+# 管理（开机自启），不在本脚本内启动。雷达自行锁定 PTP 主钟，相机门闩时间戳
+# 取自被 phc2sys 纪律后的系统时钟域。
+#
+# 用法:
+#   ./run_sync_all.sh
+#   ./run_sync_all.sh --native_width 640 --native_height 400
+#   ./run_sync_all.sh --rectify_width 960 --rectify_height 540
+#   ./run_sync_all.sh --odr 400
+#
+# 参数 (均可省略, 用下方默认值):
+#   --native_width --native_height   native 流单目分辨率 (默认 1088x1280 竖屏)
+#   --rectify_width --rectify_height rectify 流单目分辨率 (默认 640x352)
+#   --odr                            IMU 输出频率, Hz (默认 200)
+#
+# 同步部署的其余配置固定写死不暴露: device=A1P、fps=10（帧挂雷达 100ms
+# 网格）、timestamp_exposure_start=True（曝光起点对齐雷达）、native/rectify
+# 双流均开启、拼接布局均 top_bottom。
+# 其它 launch 参数（如网格目标相位 grid_phase_us）仍可不改脚本直接透传覆写。
+
+source /opt/tros/humble/setup.bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/install/setup.bash"
+export ROS_DOMAIN_ID=52
+# .so 路径无需手写 export：source install/setup.bash 时包的 ament 钩子已把
+# install/lib 前置进 LD_LIBRARY_PATH（部署的 libdstereocam/livox SDK 优先于系统旧库）。
+# tracker 调试插桩（测试期）：每 FSYNC 打印 count/dt/measured/period 一行，
+# 野值拒绝另打 REJECTED 行；定位 IMU 戳阶跃问题后关闭此行。
+export DSC_TRACKER_FSYNC_DEBUG=1
+
+odr=200                 # IMU output data rate, Hz
+native_width=1088       # native eye width
+native_height=1280      # native eye height (竖屏)
+rectify_width=640       # rectify eye width
+rectify_height=352      # rectify eye height
+
+LAUNCH_ARGS=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --odr) odr=$2; shift 2 ;;
+    --native_width) native_width=$2; shift 2 ;;
+    --native_height) native_height=$2; shift 2 ;;
+    --rectify_width) rectify_width=$2; shift 2 ;;
+    --rectify_height) rectify_height=$2; shift 2 ;;
+    *) LAUNCH_ARGS="$LAUNCH_ARGS $1"; shift ;;   # 其余参数透传给 ros2 launch
+  esac
+done
+
+exec ros2 launch dstereo_cam sync_all.launch.py \
+  device:=A1P \
+  fps:=10 \
+  timestamp_exposure_start:=True \
+  native_enable:=True \
+  rectify_enable:=True \
+  native_stitch:=top_bottom \
+  rectify_stitch:=top_bottom \
+  odr:="$odr" \
+  native_width:="$native_width" \
+  native_height:="$native_height" \
+  rectify_width:="$rectify_width" \
+  rectify_height:="$rectify_height" \
+  $LAUNCH_ARGS
+```
+
+### 启动与日志解读
+
+SSH 上板后留一个终端前台常驻：
+
+```bash
+cd /root/zhikang.zeng/mid360
+bash run_sync_all.sh                                            # 默认同步配置（无参）
+bash run_sync_all.sh --rectify_width 960 --rectify_height 540   # 手动控制 rectify 分辨率
+bash run_sync_all.sh --native_width 640 --native_height 400     # 手动控制 native 分辨率
+bash run_sync_all.sh --odr 400                                  # 手动控制 IMU 频率
+bash run_sync_all.sh grid_phase_us:=250                         # 其余 launch 参数仍可透传
+```
+
+按打印顺序应看到以下六个签名（示例数值每次运行略有不同）：
+
+1. **相机节点初始化行**
+   `[INFO] [...] [dstereo_cam_node]: device A1P, eeprom hardware, calibration loaded, IMU present (ICM-42607-C)`
+   —— 设备/标定/IMU 探测全部通过（IMU 型号是 dsc_init 时经 WHO_AM_I 探测出来的，装机不同会不同）。
+2. **网格伺服收敛行**（本仓同步改动的核心动作，开流后立刻出现）
+   `[grid-lock] servo attempt=1 phase=217us resid=+33us target=250us ... -> converged`
+   —— 曝光起点相位已收敛到格点 +250µs（判据 ±50µs）。`attempt` 从 1 到最多 6；偶见先 `reopen` 后重开再测。
+3. **相机发布行**（每 5 秒一行，仿 livox 驱动同款日志）
+   `[INFO] [...] [dstereo_cam]: publish FPS: native = 10.0 Hz, rectify = 10.0 Hz, imu = 200.0 Hz`
+   —— native/rectify 出帧 10.0 fps、IMU 按 `--odr` 频率；未开启的流与无 IMU 时对应字段不打印。
+4. **雷达发布行**
+   `publish FPS: lidar = 10.0 Hz, imu = 200.0 Hz`
+   —— 雷达驱动正常出点云与 IMU。
+5. **雷达 PTP 锁定汇报**（约每 5s 一行）
+   `status: Synchronized by PTP!`
+   —— 雷达固件确认锁到板端 PTP 主钟。
+6. **tracker 调试行**（脚本 `export DSC_TRACKER_FSYNC_DEBUG` 门控：`1` 开例常行、
+   `0` 或不设关闭，拒绝行常开）
+   `[tracker] fsync#N imu_samples_per_fsync=... fsync_edge_phase=...ms imu_measured_period=...ms imu_estimated_period=...ms accept`
+   —— 每 FSYNC 一行，正常应全是 accept；偶尔 `reject`（野值过滤拦下毛刺）也属正常。
+
+1–3 是相机的（第 3 条每 5 秒一次），4–5 与雷达相关，6 是 tracker（IMU 侧）调试行。
+1–5 全部出现即第 2 层健康。
+
+## 4.4 观察同步质量：`run_sync_check.sh`
+
+### 脚本内容
+
+```bash
+#!/bin/bash
+#
+# RDK X5 相机<->雷达时间戳同步观察节点（sync_check_node）。
+# message_filters::ApproximateTime 把两条 10 Hz 流逐对同步，每配上一对
+# 打印一行：img 戳、lidar 戳、delta=图戳-雷达戳（ms）。不做统计、不设
+# 阈值，持续打印，操作者直接看戳差并自行判断。
+#
+# 前置：在另一个终端先起整个同步栈（./run_sync_all.sh）。本脚本只拉
+# 观察节点，可随时独立启停，不影响相机/雷达节点。
+#
+# 话题取 sync_check.launch.py 的 launch 默认值（同步部署配置）：
+#   image_topic=/camera/native/combined  lidar_topic=/livox/lidar
+# 如需改话题，直接跑
+#   ros2 launch dstereo_cam sync_check.launch.py image_topic:=/xxx
+
+source /opt/tros/humble/setup.bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/install/setup.bash"
+export ROS_DOMAIN_ID=52
+# .so 路径无需手写 export：source install/setup.bash 时包的 ament 钩子已把
+# install/lib 前置进 LD_LIBRARY_PATH（部署的 libdstereocam/livox SDK 优先于系统旧库）。
+
+ros2 launch dstereo_cam sync_check.launch.py
+```
+
+### 启动与输出解读
+
+在**另一个** SSH 终端：
+
+```bash
+cd /root/zhikang.zeng/mid360
+bash run_sync_check.sh
+```
+
+1. 启动行：
+   `[INFO] [...] [sync_check_node]: stamp sync: /camera/native/combined <-> /livox/lidar, printing delta per pair (delta = image stamp - lidar stamp)`
+   —— 近似时间同步器就绪，开始配对。
+2. 之后**每配上一对打一行**（10Hz，即每秒约 10 行）：
+   `[sync] img=946684809.123456789 lidar=946684809.123580246 delta=-0.123 ms`
+   —— img/lidar 两个戳各自九位纳秒小数，delta = 图戳 − 雷达戳。
+
+**判定**：持续出 `[sync]` 行且 `delta` 亚 ms 级（实测典型 −0.31 ~ +0.05 ms，
+含雷达固件三帧相位循环的小幅波动）= 相机与雷达时间戳与相位都已对齐。
+
+## 4.5 「雷达-相机-IMU 正常同步」核对清单
+
+三层全部绿，自顶向下逐层确认：
+
+| #   | 层   | 检查                                            | 通过标准                                                                                                                                        |
+| --- | ---- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | 服务 | `systemctl is-active livox-ptp4l livox-phc2sys` | 双 active                                                                                                                                       |
+| 2   | 服务 | ptp4l / phc2sys 日志（§4.2 全查命令）           | 主钟判定行出现；phc2sys 持续刷 offset 行                                                                                                        |
+| 3   | 栈   | `run_sync_all.sh` 输出                          | 相机初始化行 + `[grid-lock] ... -> converged` + 相机 `publish FPS: native = 10.0 Hz, rectify = 10.0 Hz, imu = 200.0 Hz` + `publish FPS: lidar = 10.0 Hz, imu = 200.0 Hz` + `Synchronized by PTP!` |
+| 4   | 栈   | 伺服意外降级                                    | 极少数情况出 `servo did not converge: ... camera keeps last phase`：保留末次相位继续出流，属设计内降级，相位仍接近目标带（只是没进 ±50µs 判据） |
+| 5   | 观测 | `run_sync_check.sh` 输出                        | 持续 `[sync]` 行且 delta 亚 ms 级                                                                                                               |
+
+1、2、3、5 全绿 = 雷达-相机-IMU 已正常同步：三源同域（PTP 墙钟）、相机曝光起点
+落网格 +250µs、雷达帧戳落网格 +246µs（固件天然）、IMU 与相机同沿锁相。
+
+## 4.6 常见异常与停机
+
+**现象一：sync_check 只有启动行，一条 `[sync]` 都没有，但两流 FPS 照常打印。**
+根因：两流戳不同纪元（秒部差约 852 亿秒），ApproximateTime 永不配对 —— 也就是
+phc2sys 没在纪律（中途被 kill，或起栈前就没起）。处置：
+`systemctl restart livox-phc2sys`，域重合后配对立即恢复，**不用重启同步栈**。
+预防：起栈前先跑 §4.2 的全查。
+
+**现象二：`systemctl is-active` 出现 `inactive(dead)`。**
+看 `systemctl status livox-ptp4l livox-phc2sys --no-pager` 与
+`journalctl -u livox-phc2sys -b -n 30 --no-pager` 的尾行：
+
+- 尾行 `failed to open /dev/ptp0` / `No such device`：设备没出现 → 30s 前置等待后
+  仍没有 = eth0 硬件时间戳没起来，`ethtool -T eth0` 查 PTP 能力；节点已出现的
+  话 `systemctl restart` 即可。
+- 出现 `Result: start-limit`：跑的是旧版 unit（缺 `StartLimitIntervalSec=0`），用 §4.1 全文替换 → `systemctl daemon-reload` → `systemctl reset-failed livox-ptp4l livox-phc2sys` → start。
+
+**停机**：结束测试时先停观察节点（Ctrl+C），再停栈（Ctrl+C 或 pkill）；pkill 必须
+用字符类模式防误杀 ssh 自身，并且「只杀进程」的调用与其它操作分开：
+`pkill -f 'dstereo_cam_nod[e]'`、`pkill -f 'livox_ros_driver2_nod[e]'`。
+两个 PTP 服务不要动，保持常驻。
+
+部署/诊断的更多分支（雷达不锁、双 ptp4l 实例等）见 skill `x5-lidar-cam-imu-sync`。
+
+# 5 单独启动相机+IMU：`run_dstereo_cam.sh`
+
+不需要雷达的场合（只跑相机双流 + IMU、单独调分辨率/帧率、或排相机链路故障），
+不走 §4 的同步栈，用 `run_dstereo_cam.sh` 只起相机节点。
+脚本与同步栈共用同一份 `install/` 里的相机 SDK 与同一台相机，所以两脚本的
+相机部分**互斥**（见 5.4）。
+
+## 5.1 脚本内容（板端现役原文）
+
+```bash
+#!/bin/bash
+#
+# RDK X5 双目相机 (A1P) ROS2 节点启动脚本 (TROS humble)
+# 参照 drtabmap/scripts/run_dstereo_cam.sh，参数对齐 SDK 0.2.0 双流 API：
+#   native  流 = 传感器原生分辨率鱼眼图 (VIO 用)
+#   rectify 流 = 矫正图 (深度/检测用, 需相机 EEPROM 标定)
+# top_bottom = 左目在上、右目在下 (stereonet 输入约定)
+#
+# 用法:
+#   ./run_dstereo_cam.sh
+#   ./run_dstereo_cam.sh --rectify_enable True --rectify_width 576 --rectify_height 320
+#   ./run_dstereo_cam.sh --device GS130W --fps 30
+#   ./run_dstereo_cam.sh --native_stitch none
+#   ./run_dstereo_cam.sh --timestamp_exposure_start False
+#
+# 参数 (均可省略, 用下方默认值):
+#   --device --eeprom_file --fps --odr
+#   --native_enable --native_width --native_height --native_stitch
+#   --rectify_enable --rectify_width --rectify_height --rectify_stitch
+#   --log_level
+#   --timestamp_exposure_start (True=曝光起点/触发沿, False=曝光中点近似)
+#
+# 话题 (固定): /camera/native/{left,right,combined}(/camera_info) 原生流
+#              /camera/rectify/{left,right,combined}(/camera_info) 矫正流
+#              /imu                    IMU (若相机带 IMU)
+#
+# native_stitch/rectify_stitch 取值: none | left_right | right_left | top_bottom | bottom_top
+# rectify_enable True: 双流。主线程同时发布原生流与矫正流。
+# rectify_enable False (默认): 仅发布原生流, 适合先验证相机/链路本身。
+
+source /opt/tros/humble/setup.bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/install/setup.bash"
+export ROS_DOMAIN_ID=52
+# .so 路径无需手写 export：source install/setup.bash 时包的 ament 钩子已把
+# install/lib 前置进 LD_LIBRARY_PATH（部署的 libdstereocam/livox SDK 优先于系统旧库）。
+
+device=A1P              # camera model: GS130W | GS130WI | A1 | A1P | YG_U211A
+eeprom_file=            # EEPROM calibration bin: empty = from hardware
+fps=30                  # camera frame rate
+odr=200                 # IMU output data rate, Hz
+timestamp_exposure_start=True # 帧时间戳语义: True=曝光起点(触发沿), False=曝光中点近似
+native_enable=True      # native stream: sensor-resolution fisheye
+native_width=1088       # native eye width
+native_height=1280      # native eye height (竖屏)
+native_stitch=top_bottom # native combined layout
+rectify_enable=True    # rectify stream (needs calibrated EEPROM)
+rectify_width=640       # rectify eye width
+rectify_height=352      # rectify eye height
+rectify_stitch=top_bottom # rectify combined layout
+log_level=INFO          # node log level
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --device) device=$2; shift 2 ;;
+    --eeprom_file) eeprom_file=$2; shift 2 ;;
+    --fps) fps=$2; shift 2 ;;
+    --odr) odr=$2; shift 2 ;;
+    --timestamp_exposure_start) timestamp_exposure_start=$2; shift 2 ;;
+    --native_enable) native_enable=$2; shift 2 ;;
+    --native_width) native_width=$2; shift 2 ;;
+    --native_height) native_height=$2; shift 2 ;;
+    --native_stitch) native_stitch=$2; shift 2 ;;
+    --rectify_enable) rectify_enable=$2; shift 2 ;;
+    --rectify_width) rectify_width=$2; shift 2 ;;
+    --rectify_height) rectify_height=$2; shift 2 ;;
+    --rectify_stitch) rectify_stitch=$2; shift 2 ;;
+    --log_level) log_level=$2; shift 2 ;;
+    *) echo "unknown param: $1"; exit 1 ;;
+  esac
+done
+
+EEPROM_ARGS=""
+[ -n "$eeprom_file" ] && EEPROM_ARGS="-p eeprom_file:=$eeprom_file"
+
+exec ros2 run dstereo_cam dstereo_cam_node --ros-args \
+-p device:=$device \
+-p fps:=$fps -p odr:=$odr \
+-p timestamp_exposure_start:=$timestamp_exposure_start \
+-p native_enable:=$native_enable \
+-p native_width:=$native_width -p native_height:=$native_height \
+-p native_stitch:=$native_stitch \
+-p rectify_enable:=$rectify_enable \
+-p rectify_width:=$rectify_width -p rectify_height:=$rectify_height \
+-p rectify_stitch:=$rectify_stitch \
+$EEPROM_ARGS \
+--log-level $log_level
+```
+
+> 注意：脚本注释里 `rectify_enable False (默认)` 是历史遗留文字，实际默认已是
+> `True`（以下方变量块为准）。
+
+## 5.2 使用方法
+
+```bash
+cd /root/zhikang.zeng/mid360
+bash run_dstereo_cam.sh                                  # 默认：A1P 30fps 双流 + IMU 200Hz
+bash run_dstereo_cam.sh --fps 10 --odr 200               # 10fps（触发周期整 100ms，无网格伺服，见 5.3）
+bash run_dstereo_cam.sh --native_width 640 --native_height 400
+bash run_dstereo_cam.sh --rectify_width 960 --rectify_height 540
+bash run_dstereo_cam.sh --rectify_enable False           # 只要 native 流
+```
+
+参数默认值（板端现役）：
+
+| 参数 | 默认 | 说明 |
+| ---- | ---- | ---- |
+| `--device` | `A1P` | 相机型号；本场景固定 A1P |
+| `--eeprom_file` | 空 | 标定 bin；空 = 读相机硬件 EEPROM |
+| `--fps` | `30` | 相机帧率（触发周期 = 1/fps） |
+| `--odr` | `200` | IMU 输出频率 Hz（发布 `/imu` 的周期 = 1/odr） |
+| `--timestamp_exposure_start` | `True` | 帧时间戳语义：True=曝光起点（触发沿），False=曝光中点近似 |
+| `--native_enable/width/height/stitch` | `True / 1088 / 1280 / top_bottom` | native 流开关与单目分辨率、拼接布局 |
+| `--rectify_enable/width/height/stitch` | `True / 640 / 352 / top_bottom` | rectify 流开关与单目分辨率、拼接布局（需相机带标定） |
+| `--log_level` | `INFO` | 节点日志级别 |
+
+话题固定：`/camera/native/{left,right,combined}(/camera_info)`、
+`/camera/rectify/{left,right,combined}(/camera_info)`、`/imu`。
+环境（domain 52、`install/lib` 优先）与 §4.3 的同步栈脚本同款，脚本自带。
+只跑相机不拉 livox 驱动，`run_sync_check.sh` 也不适用（它需要雷达流配对）。
+
+## 5.3 健康签名
+
+启动后按顺序应看到：
+
+1. `[dstereo_cam]: image timestamp semantics: exposure start`
+   —— 戳语义参数生效（曝光起点即触发沿）。
+2. `[dstereo_cam]: device A1P, eeprom hardware, calibration loaded, IMU present (ICM-42607-C)`
+   —— 设备/标定/IMU 探测全过（`IMU present (型号)` = 探测成功，
+   `IMU absent` = 探测失败，转到 5.5）。
+3. `[dstereo_cam]: native stream 1088x1280 with stitch` / `rectify stream 640x352 with stitch`
+   —— 两路开流成功。随后节点每 5 秒打印一行发布频率（仿 livox）：
+   `publish FPS: native = 30.0 Hz, rectify = 30.0 Hz, imu = 200.0 Hz`，
+   帧率应约等于 `--fps`/`--odr` 值；未开启的流或 IMU absent 时对应字段不打印。
+4. `/imu` 话题约 odr Hz：`ros2 topic hz /imu` 观察（默认 200Hz 附近）。
+5. **不会出现 `[grid-lock]` 行，属预期**：本脚本不传 grid 参数（节点默认关闭），
+   触发仍按 `--fps` 的周期打（`--fps 10` 时周期恰为整 100ms），但相位伺服不跑、
+   曝光起点**不**落雷达格点。单独启动要的是自由帧率（如 30fps），不存在网格语义；
+   有网格对齐需求走 §4.3 的同步栈。
+
+## 5.4 与同步栈的互斥
+
+`run_sync_all.sh` 与 `run_dstereo_cam.sh` 启动的是**同一个** `dstereo_cam_node`、
+打开**同一台**相机，不能同时跑。单独起相机前先确认没有栈进程残留：
+
+```bash
+pgrep -af dstereo_cam_nod[e] || echo "no camera node"
+```
+
+除相机本体互斥外，IMU 探测也有互斥：IMU 经 I2C（bus 4/6、地址 0x68）探测，
+SDK 用 `I2C_SLAVE_FORCE` 打开总线，要求总线上内核绑定的驱动保持空闲。栈进程
+还活着时再起第二个相机节点，探测偶发失败、启动行打 `IMU absent`；清空栈后
+单独起（多次实测）全部 `IMU present`。所以 5.5 的排查顺序是「先清进程、再怀疑
+硬件」。手动确认芯片在位：`i2cget -f -y 6 0x68 0x75` 返回 `0x61`（ICM-42607-C；
+芯片挂在 bus 6，bus 4 直读失败属正常，别误判）。
+
+PTP 两个 systemd 服务（§4.1）与单独相机场景互不影响：跑着即可，相机戳一直在
+系统钟域；要不要把系统钟纪律进 PTP 域只影响与雷达的配对。
+
+## 5.5 常见异常
+
+- **`IMU absent`**：① 按 5.4 先 `pgrep` 清残留栈进程再重试；② 仍 absent 时用
+  上述 `i2cget` 手动探芯片字节，读不出 `0x61` 再怀疑硬件/接线。
+- **帧率与 `--fps` 不符**：确认没有第二个进程打开相机（互斥见 5.4）；
+  帧率参数只改触发周期，改完按 5.3 第 3 条的出帧统计核实。
+- **只要一路流**：`--rectify_enable False`（只要 native）或 `--native_enable False`。
+- **标定读不到**：默认从相机硬件 EEPROM 读；异常时改 `--eeprom_file <标定 bin>` 用文件覆盖。
+
+PTP 服务与同步栈的部署/诊断分支见 §4 与 skill `x5-lidar-cam-imu-sync`。

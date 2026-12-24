@@ -402,10 +402,13 @@ static void camera_thread_func(dsc_device_t *dev)
                 continue;
             }
 
+            const bool wall_domain = dev->pipeline->frame_stamp_wall_domain();
             frame[static_cast<std::size_t>(CamIndex::Right)].timestamp_ns =
                 ts[static_cast<std::size_t>(CamIndex::Right)];
             frame[static_cast<std::size_t>(CamIndex::Left)].timestamp_ns =
                 ts[static_cast<std::size_t>(CamIndex::Left)];
+            frame[static_cast<std::size_t>(CamIndex::Right)].wall_domain = wall_domain;
+            frame[static_cast<std::size_t>(CamIndex::Left)].wall_domain = wall_domain;
 
             dsc_image_nv12_t combined{};
             const bool stitched = stream.layout != DSC_STEREO_LAYOUT_NONE;
@@ -422,6 +425,7 @@ static void camera_thread_func(dsc_device_t *dev)
                 const uint64_t ts_lo = ts_right < ts_left ? ts_right : ts_left;
                 const uint64_t ts_hi = ts_right < ts_left ? ts_left : ts_right;
                 combined.timestamp_ns = ts_lo + (ts_hi - ts_lo) / 2;
+                combined.wall_domain = wall_domain;
             }
 
             if(!stream.frames->push(frame))
@@ -600,6 +604,10 @@ dsc_err_t dsc_init(
         pc.rectify_enable = cc.rectify_vflow_enable;
         pc.rectify_output_width  = cc.rectify_output_width;
         pc.rectify_output_height = cc.rectify_output_height;
+        pc.timestamp_exposure_start = cc.timestamp_exposure_start;
+        pc.grid_lock      = cc.grid_lock;
+        pc.grid_phase_us  = cc.grid_phase_us;
+        pc.grid_latency_us = cc.grid_latency_us;
 
         Status st = dev->pipeline->init(pc,
             &dev->stream[DSC_VFLOW_TYPE_NATIVE].cal,

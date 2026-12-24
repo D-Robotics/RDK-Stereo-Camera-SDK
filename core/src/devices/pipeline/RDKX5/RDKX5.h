@@ -50,14 +50,30 @@ int camera_open(
     uint8_t eeprom_addr, const char *tuning_file);
 
 /* Use the wired MIPI RX. VIN writes to DDR (no ISP fly-by) and timestamps IPI VSYNC and triggers.
+ * grid_latency_us >= 0 enables the PTP 100 ms grid phase lock: the offset is re-derived from the
+ * set_attr anchor stamp so the exposure start lands on grid_phase_us of the grid; negative keeps
+ * the legacy centering formula.
  * For VIN, ISP, VSE and GDC, an open failure clears the handle; a later failure can leave it set.
  * 使用传感器接入的 MIPI RX。VIN 写入 DDR（不走 ISP fly-by），并记录 IPI VSYNC 和触发时间戳。
+ * grid_latency_us ≥ 0 时启用 PTP 100ms 网格锁相：以 set_attr 锚点时刻重推 offset，使曝光起点
+ * 落在网格的 grid_phase_us 相位；为负时保持原居中公式。
  * VIN、ISP、VSE 和 GDC 打开失败时将句柄清零；后续配置失败时句柄可能仍非零。
  */
 int vin_open(
     hbn_vnode_handle_t *vin,
     int mipi_rx,
-    uint32_t width, uint32_t height, uint32_t fps, uint32_t vin_chn);
+    uint32_t width, uint32_t height, uint32_t fps, uint32_t vin_chn,
+    int64_t grid_phase_us, int64_t grid_latency_us);
+
+/* P0/C2 servo accessors: rx0 set_attr stamp mod 100 ms (µs) and the grid correction
+   applied at the last open. P0/C2 伺服访问器：rx0 的 set_attr 时刻（模 100ms，µs）
+   与最近一次 open 施加的 grid 修正量。 */
+long long vin_last_setattr_mod_rx0_us(void);
+long long vin_last_grid_adj_rx0_us(void);
+/* Full (unreduced) rx0 set_attr wall stamp in µs, for the boot-epoch-to-wall
+   conversion of frame latches. rx0 set_attr 完整墙上时刻（µs），用于帧门闩
+   开机纪元→墙上的换算。 */
+long long vin_last_setattr_full_rx0_us(void);
 
 /* Offline ISP: read RAW10 from DDR and write main frames as 8-bit NV12.
  * ISP 离线处理：从 DDR 读取 RAW10，主帧以 8 位 NV12 输出。

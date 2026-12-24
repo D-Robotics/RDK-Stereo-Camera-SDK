@@ -65,6 +65,22 @@ struct PipelineConfig {
     bool     rectify_enable;
     uint32_t rectify_output_width, rectify_output_height;
 
+    // Publish the trigger edge (exposure start) as the frame timestamp instead
+    // of the mid-exposure approximation; false keeps the legacy midpoint.
+    // 以曝光起点（触发沿）而非曝光中点近似作为帧时间戳；false 保持原中点行为。
+    bool timestamp_exposure_start;
+
+    // Servo the exposure-start phase onto the PTP 100 ms grid while opening
+    // (RDKX5; other pipelines ignore it). grid_latency_us >= 0 seeds the servo
+    // with a known set_attr -> exposure-start latency; -1 auto-calibrates it
+    // inside init() in up to six opens. grid_phase_us is the target phase on
+    // the grid. 开流时把曝光起点相位伺服到 PTP 100ms 网格（RDKX5；其它平台
+    // 忽略）。grid_latency_us ≥ 0 时以已知 set_attr→曝光起点延迟做初值；-1 时
+    // 由 init() 在最多六次开流内自动校准。grid_phase_us 为网格上的目标相位。
+    bool    grid_lock;
+    int64_t grid_phase_us;
+    int64_t grid_latency_us;
+
     // Sensor timings passed unchanged to the driver. 传感器时序值原样传给驱动。
     uint32_t line_length;
     uint32_t frame_length;

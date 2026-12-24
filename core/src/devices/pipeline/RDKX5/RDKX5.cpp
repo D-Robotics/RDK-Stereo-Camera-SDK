@@ -14,8 +14,11 @@
 #include "base/rectify/rectify.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <time.h>
+#include <unistd.h>
 #include <vector>
 
 namespace dsc {
@@ -105,10 +108,13 @@ void scale_calibration(StereoImuModel &cal, double ratio)
 }
 
 // Approximate mid-exposure from the trigger edge and frame start; fall back to the trigger.
+// With exposure_start, publish the trigger edge (exposure start) as the timestamp.
 // 用触发沿与帧起点估算曝光中点；无法估算时退回触发时间。
-uint64_t frame_ts_ns(const hbn_frame_info_t &info)
+// exposure_start 为真时直接以触发沿（曝光起点）作为时间戳。
+uint64_t frame_ts_ns(const hbn_frame_info_t &info, bool exposure_start)
 {
     const int64_t trigger_ns = trigger_ts_ns(info);
+    if(exposure_start)return static_cast<uint64_t>(trigger_ns > 0 ? trigger_ns : 0);
     const int64_t frame_start_ns = static_cast<int64_t>(info.tv.tv_sec) * 1000000000LL +
                                    static_cast<int64_t>(info.tv.tv_usec) * 1000LL;
     if(trigger_ns <= 0 || frame_start_ns <= trigger_ns)return static_cast<uint64_t>(trigger_ns > 0 ? trigger_ns : 0);
@@ -142,6 +148,24 @@ struct Pipeline::Impl {
     } cam[static_cast<std::size_t>(CamIndex::Num)];
 
     uint32_t input_w = 0, input_h = 0;
+    bool timestamp_exposure_start = false;
+    bool latch_debug = false;  // DSC_FRAME_LATCH_DEBUG: print raw trig/tv latches per frame. 环境变量开关：逐帧打印 trig/tv 门闩原始值。
+    // Wall-epoch shift added to every published image timestamp: the frame
+    // latches (trig_tv/tv) live in the boot-epoch domain while consumers want
+    // the phc2sys-disciplined system clock. Sampled on the live open, and
+    // replaced by the servo's anchor-pair calibration when it runs.
+    // 图像戳的墙上纪元平移：门闩（trig_tv/tv）在开机纪元域，消费端要的是被
+    // phc2sys 纪律的系统时钟域。在生效的开流上采样；伺服运行时被其锚点对
+    // 校准值替换。
+    int64_t wall_offset_ns = 0;
+    // True only when wall_offset_ns came from the servo's anchor-pair
+    // calibration (exact boot-epoch -> wall mapping); the REALTIME-MONOTONIC
+    // fallback cannot remove the boot-variable whole-second latch-epoch gap,
+    // so its shift must NOT be advertised as a wall-domain stamp.
+    // 仅当 wall_offset_ns 来自伺服锚点对校准（精确的开机纪元→墙上映射）时为
+    // 真；REALTIME-MONOTONIC 兜底除不掉开机可变的整秒门闩纪元差，其平移
+    // 不能宣告为墙上域戳。
+    bool wall_domain_valid = false;
 
     struct Stream {
         bool     enabled = false;
@@ -209,6 +233,18 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
         ((cfg.rectify_enable ? rectify_cal : native_cal)->install_angle % 360 + 360) % 360;
     if(install_angle % 90 != 0)return Status::ParamError;
 
+    /* P0/C2: wrap the open pass in a lambda so the in-process phase servo can run
+       it up to six times: measure the exposure-start phase -> calibrate the
+       per-boot anchor latency L -> re-open, until the phase lands on the PTP
+       100 ms grid target.
+       P0/C2：把开流过程包成闭包，进程内相位伺服可连跑最多六次
+       （测曝光起点相位 → 校准本机锚延迟 L → 重开）直至落到 PTP 100ms 网格目标。 */
+    auto init_pass = [this, install_angle](const PipelineConfig &cfg,
+                                           StereoImuModel *native_cal,
+                                           StereoImuModel *rectify_cal,
+                                           int64_t grid_phase_us,
+                                           int64_t grid_latency_us) -> Status
+    {
     constexpr std::size_t eyes = static_cast<std::size_t>(CamIndex::Num);
 
     // Open the hbmem memory management module
@@ -218,6 +254,14 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
 
     impl_->input_w = cfg.sensor_width;
     impl_->input_h = cfg.sensor_height;
+    impl_->timestamp_exposure_start = cfg.timestamp_exposure_start;
+    impl_->latch_debug = std::getenv("DSC_FRAME_LATCH_DEBUG") != nullptr;
+    // Each pass starts from an uncalibrated shift: the pass-end sample (fallback
+    // mask) or the servo's anchor-pair calibration sets the live value.
+    // 每次开流都从未校准平移起步：由本开流末的采样（兜底掩模）或伺服的锚点对
+    // 校准写入生效值。
+    impl_->wall_offset_ns = 0;
+    impl_->wall_domain_valid = false;
 
     auto &native_stream = impl_->stream[static_cast<std::size_t>(VflowType::Native)];
     native_stream.enabled = cfg.native_enable;
@@ -264,7 +308,8 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
         int ret = vin_open(
             &impl_->cam[i].vin,
             impl_->cam[i].mipi_rx,
-            impl_->input_w, impl_->input_h, cfg.fps, kVinOutputChannel);
+            impl_->input_w, impl_->input_h, cfg.fps, kVinOutputChannel,
+            grid_phase_us, grid_latency_us);
         if(ret){
             deinit();
             return Status::HwError;
@@ -408,7 +453,171 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
         }
     }
 
+    /* Sample the wall-epoch shift CLOCK_REALTIME - CLOCK_MONOTONIC while this
+       open is live: frame latches are boot-epoch values, and get_frame()
+       publishes ts + this shift so image stamps land directly on the PTP
+       (phc2sys-disciplined) wall. Each servo reopen re-samples, so the
+       converged open's value is the one the node sees later.
+       每个生效开流都采样墙上纪元平移 REALTIME - MONOTONIC：帧门闩是开机纪元值，
+       get_frame() 发布 ts + 此平移，使图像戳直接落在 PTP（phc2sys 纪律）墙上。
+       每次伺服重开都重采样，最后收敛那一开的值即节点后续所用。 */
+    struct timespec wall_ts, mono_ts;
+    clock_gettime(CLOCK_REALTIME, &wall_ts);
+    clock_gettime(CLOCK_MONOTONIC, &mono_ts);
+    impl_->wall_offset_ns =
+        static_cast<int64_t>(wall_ts.tv_sec - mono_ts.tv_sec) * 1000000000LL +
+        (static_cast<int64_t>(wall_ts.tv_nsec) - mono_ts.tv_nsec);
+
     return Status::Ok;
+    };
+
+    Status st = init_pass(cfg, native_cal, rectify_cal, cfg.grid_phase_us, cfg.grid_latency_us);
+    if(st != Status::Ok || !cfg.grid_lock)
+        return st;
+
+    /* P0/C2 phase servo: measure the first frame's exposure-start phase and
+       re-open with a recalibrated anchor latency L = (phi - sm - adj) mod 100 ms
+       until the phase lands on the target (|residual| <= 0.6 ms). The first open
+       uses the configured seed latency (-1 = auto: measure the legacy-centered
+       open); the in-process warm re-open latches ~5.6 ms earlier than a cold
+       open, so one recalibration usually lands home (board-measured 5-142 us).
+       The converged open stays initialized for the node to start later.
+       P0/C2 相位伺服：测首帧曝光起点相位，按 L = (φ − sm − adj) mod 100ms
+       重校准锚延迟后重开，直至相位落靶（|残差| ≤ 50µs，配合 +250µs 目标
+       使曝光起点恒落 100ms 格点之后、贴近雷达首点 +246µs 均值）。首次
+       开流用配置的延迟初值（−1=自动：对原居中开流测量）；进程内温再开
+       比冷开锁存早 ~5.6ms，板端实测残差带 5–142µs（旧 0.6ms 判据下提前
+       停；50µs 判据下可能多跑一轮 warm-warm，压不进时按设计在 6 次耗尽后
+       保持最后相位）。收敛后的开流保持已初始化状态，由节点后续 start。 */
+    const bool use_native = cfg.native_enable;
+    const uint32_t mw = use_native ? cfg.native_output_width  : cfg.rectify_output_width;
+    const uint32_t mh = use_native ? cfg.native_output_height : cfg.rectify_output_height;
+    std::vector<uint8_t> my(static_cast<std::size_t>(mw) * mh);
+    std::vector<uint8_t> muv(static_cast<std::size_t>(mw) * mh / 2U);
+
+    constexpr long long kGridUs = 100000LL;
+    constexpr long long kConvergeUs = 50LL;
+    /* Measured per-open latency L can class-flip on every reopen (cold ~46.7 ms
+       -> transitional ~45.3 ms -> warm fixed point ~41.4 ms), so a single
+       re-seed may land in a new class and need another round. Six attempts
+       cover the observed chains plus margin. */
+    constexpr int kMaxAttempts = 6;
+    const long long target = (cfg.grid_phase_us % kGridUs + kGridUs) % kGridUs;
+    int64_t latency = cfg.grid_latency_us;
+    long long resid = kGridUs;
+    for(int attempt = 0; attempt < kMaxAttempts; attempt++){
+        if(attempt > 0){
+            st = init_pass(cfg, native_cal, rectify_cal, target, latency);
+            if(st != Status::Ok){
+                printf("[grid-lock] servo attempt=%d reopen failed (rc=%d)\n",
+                       attempt, static_cast<int>(st));
+                fflush(stdout);
+                return st;
+            }
+        }
+        if(start(CamIndex::Left) != Status::Ok)
+            return Status::HwError;
+        uint64_t trig_ns = 0, ts_ns = 0;
+        const Status fr = get_frame(CamIndex::Left,
+                                    use_native ? VflowType::Native : VflowType::Rectify,
+                                    my.data(), muv.data(), mw, mh, mw, mw,
+                                    &ts_ns, &trig_ns, 2000);
+        stop();
+        if(fr != Status::Ok){
+            printf("[grid-lock] servo attempt=%d measure failed (rc=%d)\n",
+                   attempt, static_cast<int>(fr));
+            fflush(stdout);
+            return fr;
+        }
+        const long long phi = static_cast<long long>(trig_ns / 1000ULL) % kGridUs;
+        const long long sm  = vin_last_setattr_mod_rx0_us();
+        const long long adj = vin_last_grid_adj_rx0_us();
+        latency = ((phi - sm - adj) % kGridUs + kGridUs) % kGridUs;
+        resid = ((phi - target) % kGridUs + kGridUs) % kGridUs;
+        if(resid > kGridUs / 2LL)resid -= kGridUs;
+        /* phi = measured exposure-start phase; resid = phi - target (signed);
+           next_latency = anchor law output L for the NEXT open (phi - sm - adj)
+           mod 100ms; the rx lines print the L the current open used. */
+        printf("[grid-lock] servo attempt=%d phase=%lldus resid=%+lldus"
+               " target=%lldus next_latency=%lldus -> %s\n",
+               attempt, phi, resid, (long long)target, (long long)latency,
+               (resid < 0 ? -resid : resid) <= kConvergeUs ? "converged" : "reopen");
+        fflush(stdout);
+        /* Calibrate the wall-epoch shift on the measured frame itself. The
+           anchor law gives exposure_wall = sw + L + adj + n*100 ms for the
+           n-th frame after set_attr; the mod form L alone cannot tell n, and
+           get_frame pulls whatever frame is latest (~20 periods after set_attr
+           here, i.e. n = 20). The returned frame is one pipeline latency old
+           (~115-140 ms on the board: trigger -> completion -> pop), so its age
+           is one full period more than the mod-derived value; now - age names
+           its exposure start exactly, for any n. wall_offset_ns =
+           (now - age) - latch maps the boot-epoch latch onto the PTP wall;
+           every later frame inherits it because both tick 1:1 between frames.
+           The mask of CLOCK_MONOTONIC sampled in init_pass is only a fallback
+           for grid_lock=false: the latch epoch can sit whole seconds away from
+           CLOCK_MONOTONIC (measured +6.8 s on one board), which is exactly
+           the K-class offset this pair removes.
+           以被测帧自身校准墙上纪元平移：锚律给出曝光墙上时刻 = sw + L + adj
+           + n*100ms，但取模后的 L 无法确定 n，而 get_frame 返回的恰是当时
+           最新一帧（此处约在 set_attr 后 ~20 周期，n=20）。返回帧老于其触发
+           沿一个流水线延迟（板端 ~115-140ms：触发→完成→取帧），比取模年龄
+           多整整一个周期；now - age 即其曝光起点墙上精确时刻，与 n 无关。
+           平移 = (now-age) - 门闩，把开机纪元门闩映射到 PTP 墙；帧间两者
+           1:1 走时，后续每帧继承同一平移。init_pass 采样的 CLOCK_MONOTONIC
+           掩模只是 grid_lock=false 的兜底：门闩纪元可能与 CLOCK_MONOTONIC
+           差整秒（某板实测 +6.8s），正是该锚点对消除的 K 类偏移。 */
+        const long long sw = vin_last_setattr_full_rx0_us();
+        if(sw >= 0 && trig_ns > 0){
+            struct timespec nrt;
+            clock_gettime(CLOCK_REALTIME, &nrt);
+            const long long now_us = static_cast<long long>(nrt.tv_sec) * 1000000LL +
+                                     static_cast<long long>(nrt.tv_nsec / 1000);
+            /* The frame handed back by get_frame completes image-pipeline
+               latency after its trigger: measured ~115-140 ms on the board,
+               i.e. one full 100 ms period MORE than the mod-derived age. The
+               trigger latches tick 1:1 with the wall, so folding the extra
+               period in removes the wrap and the shift names the exposure
+               start exactly; the pipeline lag itself stays out of the stamp
+               (it is pure transport, the fusion side recomputes it). Env
+               DSC_SERVO_AGE_WRAP_US overrides the assumed 100 ms wrap.
+               get_frame 交还的帧晚于其触发沿一个图像流水线延迟：板端实测约
+               115-140ms，即比取模得到的年龄多整整一个 100ms 周期。门闩与墙
+               1:1 走时，把多出的周期并回即可消掉回绕，平移量精确指点曝光起
+               点；流水线延迟本身不进戳（纯传输，融合端自会重算）。环境变量
+               DSC_SERVO_AGE_WRAP_US 可覆盖假定的 100ms 回绕。 */
+            long long age_wrap_us = 100000LL;
+            const char *wrap_env = std::getenv("DSC_SERVO_AGE_WRAP_US");
+            if(wrap_env != nullptr){
+                const long long v = atoll(wrap_env);
+                if(v >= 0)age_wrap_us = v;
+            }
+            long long age_us = (now_us - sw - latency - adj) % kGridUs;
+            if(age_us < 0)age_us += kGridUs;
+            age_us += age_wrap_us;
+            impl_->wall_offset_ns =
+                (now_us - age_us) * 1000LL - static_cast<long long>(trig_ns);
+            impl_->wall_domain_valid = true;   // anchor-pair calibration: exact boot-epoch -> wall mapping. 锚点对校准：精确的开机纪元→墙上映射。
+            if(std::getenv("DSC_SERVO_DBG") != nullptr){
+                printf("[servo-dbg] trig=%lluus now=%lldus sw=%lldus L+adj=%lldus age=%lldus(%lld+wrap) D=%lldns\n",
+                       (unsigned long long)(trig_ns / 1000ULL), now_us, sw,
+                       latency + adj, age_us, age_us - age_wrap_us,
+                       impl_->wall_offset_ns);
+                fflush(stdout);
+            }
+        }
+        if((resid < 0 ? -resid : resid) <= kConvergeUs)
+            break;
+        if(attempt < kMaxAttempts - 1)
+            deinit();
+    }
+    if((resid < 0 ? -resid : resid) > kConvergeUs)
+        printf("[grid-lock] servo did not converge: resid=%+lldus, camera keeps last phase\n", resid);
+    return Status::Ok;
+}
+
+bool Pipeline::frame_stamp_wall_domain() const
+{
+    return impl_ && impl_->wall_domain_valid;
 }
 
 void Pipeline::deinit()
@@ -511,7 +720,22 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
     }
 
     const int64_t trigger_value_ns = trigger_ts_ns(img.info);
-    const uint64_t ts_ns = frame_ts_ns(img.info);
+    const uint64_t ts_ns = frame_ts_ns(img.info, impl_->timestamp_exposure_start);
+    if(impl_->latch_debug){
+        const int64_t tv_value_ns =
+            static_cast<int64_t>(img.info.tv.tv_sec) * 1000000000LL +
+            static_cast<int64_t>(img.info.tv.tv_usec) * 1000LL;
+        printf("[latch] trig=%lld.%09lld tv=%lld.%09lld dt=%+.3fms trig_phase=%.3fms tv_phase=%.3fms\n",
+               (long long)(trigger_value_ns / 1000000000LL),
+               (long long)(trigger_value_ns % 1000000000LL),
+               (long long)(tv_value_ns / 1000000000LL),
+               (long long)(tv_value_ns % 1000000000LL),
+               static_cast<double>(tv_value_ns - trigger_value_ns) / 1e6,
+               static_cast<double>(trigger_value_ns % 100000000LL) / 1e6,
+               static_cast<double>(tv_value_ns % 100000000LL) / 1e6);
+        fflush(stdout);
+    }
+
     if(ts_ns == 0){
         hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
         return Status::HwError;
@@ -524,7 +748,17 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
         memcpy(uv + (std::size_t)r * uv_stride,
                img.buffer.virt_addr[1] + (std::size_t)r * img.buffer.stride, width);
 
-    *timestamp_ns = ts_ns;
+    /* Stamp images in the wall-clock domain: boot-epoch latch + the shift
+       calibrated by init() -- the phase servo's set_attr wall-anchor pair
+       when grid_lock is on, or the live-open REALTIME - MONOTONIC sample
+       otherwise. Both exposure-start and mid-exposure semantics shift
+       identically. trigger stays raw so the phase servo math inside init()
+       keeps seeing the unshifted latch.
+       图像戳落墙上时钟域：开机纪元门闩 + init() 校准的平移 — grid_lock 开时
+       用相位伺服的 set_attr 墙上锚点对，关时用生效开流的 REALTIME-MONOTONIC
+       采样。曝光起点与中点两种语义同样平移。trigger 保持原值，init() 内相位
+       伺服的运算仍基于未平移门闩。 */
+    *timestamp_ns = ts_ns + static_cast<uint64_t>(impl_->wall_offset_ns);
     *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
 
     hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
