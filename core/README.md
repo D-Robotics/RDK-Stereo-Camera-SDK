@@ -270,6 +270,7 @@ typedef struct dsc_image_nv12_s{
     uint8_t *data;        /* Y plane followed by interleaved UV; release with free() */
     uint32_t width, height;
     uint64_t timestamp_ns;
+    uint64_t sys_timestamp_ns;
 }dsc_image_nv12_t;
 ```
 
@@ -313,6 +314,8 @@ Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enablin
 **Image timestamps**
 
 Each eye has its own `timestamp_ns`. The SDK estimates mid-exposure as the midpoint between the LPWM trigger edge and the frame start. If the frame start is not later than the trigger, it uses the trigger time. If the trigger time is invalid, frame reads return `DSC_HW_ERROR`. The timestamp of a stitched image is the midpoint of the two eye timestamps.
+
+`sys_timestamp_ns` is the kernel `CLOCK_REALTIME` reading for the same instant as `timestamp_ns`, taken from the kernel clock pair the frame driver reports at frame completion, so it carries no arrival latency. `sys_timestamp_ns - timestamp_ns` maps the camera clock (shared by images and IMU) onto the system clock. The kernel pair of a stitched image is the midpoint of both eyes when both carry one. The field is 0 when the platform does not report the kernel clock or the frame's clock pair is unusable; do not map in that case. On RDK X5 the first frame of each eye after `dsc_start()` is discarded, because its kernel timestamps do not match its hardware timestamp.
 
 ### 4.6 Reading IMU Data
 

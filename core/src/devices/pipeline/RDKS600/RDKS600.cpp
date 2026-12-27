@@ -652,6 +652,7 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
                            uint32_t width, uint32_t height,
                            uint32_t y_stride, uint32_t uv_stride,
                            uint64_t *timestamp_ns,
+                           uint64_t *,   // no kernel clock pair on this platform / 本平台不上报内核钟对
                            uint64_t *trigger_ns,
                            uint32_t timeout_ms)
 {

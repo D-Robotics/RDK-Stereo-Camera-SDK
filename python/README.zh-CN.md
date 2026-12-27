@@ -145,7 +145,7 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 
 | 类型 | 说明 |
 | --- | --- |
-| `Image` | `np.ndarray` 子类，形状 `(height * 3 // 2, width)`，`uint8`；携带 `timestamp_ns`、`width`、`height`，并提供零拷贝视图 `y_plane()` / `uv_plane()` |
+| `Image` | `np.ndarray` 子类，形状 `(height * 3 // 2, width)`，`uint8`；携带 `timestamp_ns`、`sys_timestamp_ns`（同一瞬间的内核 `CLOCK_REALTIME`，未上报时为 `0`）、`width`、`height`，并提供零拷贝视图 `y_plane()` / `uv_plane()` |
 | `ImuPacket` | `accel` `(3,)` m/s²、`gyro` `(3,)` rad/s、`temp` ℃、`is_fsync`、`timestamp_ns` |
 | `CameraIntrinsics` | `fx`、`fy`、`cx`、`cy`、`K` `(3, 3)`、`dist_coeffs` `(8,)`、`dist_model` |
 | `ImuIntrinsics` | 加速度计与陀螺仪的轴间耦合、刻度、零偏、噪声与随机游走 |
@@ -174,7 +174,7 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 
 - **numpy 原生帧**：一帧就是形状 `(height * 3 // 2, width)` 的 `np.ndarray`，`y_plane()` / `uv_plane()` 是零拷贝视图，数据出 SDK 时不复制。
 - **明确的缓冲区归属**：SDK 用 `malloc` 分配帧并转移所有权；`Image` 在最后一个引用消失时释放，因此只要还有视图或切片存活，帧就有效。
-- **时间戳不随切片丢失**：`timestamp_ns` 由 `Image` 及其视图携带。返回普通 `numpy.ndarray` 的操作（例如 `cv2.cvtColor`）会丢掉它，所以要先读时间戳。
+- **时间戳不随切片丢失**：`timestamp_ns` 与 `sys_timestamp_ns` 由 `Image` 及其视图携带。返回普通 `numpy.ndarray` 的操作（例如 `cv2.cvtColor`）会丢掉它们，所以要先读时间戳。
 - **非阻塞读取**：`read_image()` 与 `read_imu()` 未读到数据时返回 `None`，无需等待下一帧或下一个采样。
 - **枚举值**：由 `_abi.py` 按 `dstereo_cam.h` 定义，导入时无需加载原生库。
 - **安全的生命周期**：`Device` 是上下文管理器，未关闭时会发 `ResourceWarning`；关闭过程中的失败不会掩盖正在传播的异常。

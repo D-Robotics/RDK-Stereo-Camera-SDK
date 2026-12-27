@@ -280,6 +280,7 @@ typedef struct dsc_image_nv12_s{
     uint8_t *data; /**< SDK-allocated buffer: Y plane followed by interleaved UV; caller must free(). SDK 分配的缓冲区：Y 平面后跟交错的 UV 平面；调用方必须调用 free()。 */
     uint32_t width, height; /**< Image dimensions in pixels. 图像尺寸，单位为像素。 */
     uint64_t timestamp_ns; /**< Capture timestamp in nanoseconds, aligned to the camera clock. 采集时间戳，单位为纳秒，对齐到相机时钟。 */
+    uint64_t sys_timestamp_ns; /**< Kernel CLOCK_REALTIME in nanoseconds for the same instant as timestamp_ns, so sys_timestamp_ns - timestamp_ns maps the camera clock onto the system clock with no arrival latency; 0 when the platform reports no kernel clock or the frame's clock pair is unusable. 与 timestamp_ns 同一瞬间的内核实时钟时间戳，单位为纳秒；sys_timestamp_ns - timestamp_ns 即相机钟到系统钟的换算，不含到达延迟；平台不上报内核钟、或该帧的时钟对不可用时为 0。 */
 }dsc_image_nv12_t;
 
 /**

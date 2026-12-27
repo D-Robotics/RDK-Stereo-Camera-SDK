@@ -91,9 +91,10 @@ class Image(np.ndarray):
     to the caller.  This object frees it once the last reference is gone, so a
     frame stays valid for as long as any view or slice of it is alive.
 
-    Slices and the plane helpers below keep ``timestamp_ns``, but any operation
-    that returns a plain ``numpy.ndarray`` (``cv2.cvtColor``, for instance)
-    drops it; read the timestamp before converting.
+    Slices and the plane helpers below keep ``timestamp_ns`` and
+    ``sys_timestamp_ns``, but any operation that returns a plain
+    ``numpy.ndarray`` (``cv2.cvtColor``, for instance) drops them; read the
+    timestamps before converting.
     """
 
     def __new__(cls, raw):
@@ -106,15 +107,26 @@ class Image(np.ndarray):
         frame = np.frombuffer(buffer, dtype=np.uint8)
         result = frame.reshape(raw.height * 3 // 2, raw.width).view(cls)
         result._timestamp_ns = int(raw.timestamp_ns)
+        result._sys_timestamp_ns = int(raw.sys_timestamp_ns)
         return result
 
     def __array_finalize__(self, source):
         self._timestamp_ns = getattr(source, "_timestamp_ns", 0)
+        self._sys_timestamp_ns = getattr(source, "_sys_timestamp_ns", 0)
 
     @property
     def timestamp_ns(self):
         """Camera timestamp in nanoseconds."""
         return self._timestamp_ns
+
+    @property
+    def sys_timestamp_ns(self):
+        """Kernel ``CLOCK_REALTIME`` reading for the instant of ``timestamp_ns``.
+
+        ``0`` when the platform reports no kernel clock pair for the frame; do
+        not map camera time onto system time in that case.
+        """
+        return self._sys_timestamp_ns
 
     @property
     def width(self):

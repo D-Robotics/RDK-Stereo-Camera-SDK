@@ -321,6 +321,7 @@ static void camera_thread_func(dsc_device_t *dev)
             uint8_t *y[eyes]  = {nullptr, nullptr};
             uint8_t *uv[eyes] = {nullptr, nullptr};
             uint64_t ts[eyes] = {0, 0};
+            uint64_t sys[eyes] = {0, 0};
             uint64_t trig[eyes] = {0, 0};
 
             const std::size_t bytes = static_cast<std::size_t>(width) * height * 3 / 2;
@@ -344,16 +345,27 @@ static void camera_thread_func(dsc_device_t *dev)
 
             Status st = dev->pipeline->get_frame(F, type, y[fi], uv[fi],
                                                  width, height, width, width,
-                                                 &ts[fi], &trig[fi], 100);
+                                                 &ts[fi], &sys[fi], &trig[fi], 100);
             if(st == Status::HwError){
                 dev->state.store(st);
                 for(auto &image : frame)free_image(image);
                 return;
             }
             if(st != Status::Ok){
+                // A discarded first frame still reports its trigger edge; anchor the tracker on it
+                // so the IMU FSYNC packets keep matching the frame they were latched in.
+                // 被丢弃的首帧仍上报触发沿；用它锚定跟踪器，IMU FSYNC 包才能继续对上所在的帧。
+                if(dev->tracker && trig[fi]){
+                    std::lock_guard<std::mutex> lock(dev->tracker_mtx);
+                    dev->tracker->update_master_timestamp_ns(trig[fi]);
+                }
                 for(auto &image : frame)free_image(image);
                 continue;
             }
+            // Only the FSYNC eye's edge feeds the tracker, here and on the lag path below:
+            // both eyes share one LPWM trigger, so the other eye's edge adds nothing.
+            // 只有 FSYNC 目的沿喂给跟踪器（此处和下面的滞后重取路径）：双目共用一个
+            // LPWM 触发，另一目的沿没有额外信息。
             if(dev->tracker){
                 std::lock_guard<std::mutex> lock(dev->tracker_mtx);
                 dev->tracker->update_master_timestamp_ns(trig[fi]);
@@ -361,7 +373,7 @@ static void camera_thread_func(dsc_device_t *dev)
 
             st = dev->pipeline->get_frame(O, type, y[oi], uv[oi],
                                           width, height, width, width,
-                                          &ts[oi], &trig[oi], 100);
+                                          &ts[oi], &sys[oi], &trig[oi], 100);
             if(st == Status::HwError){
                 dev->state.store(st);
                 for(auto &image : frame)free_image(image);
@@ -387,7 +399,7 @@ static void camera_thread_func(dsc_device_t *dev)
                 const CamIndex lag_idx = (lag == fi) ? F : O;
                 st = dev->pipeline->get_frame(lag_idx, type, y[lag], uv[lag],
                                               width, height, width, width,
-                                              &ts[lag], &trig[lag], 100);
+                                              &ts[lag], &sys[lag], &trig[lag], 100);
                 if(st == Status::HwError){
                     dev->state.store(st);
                     for(auto &image : frame)free_image(image);
@@ -411,6 +423,8 @@ static void camera_thread_func(dsc_device_t *dev)
                 ts[static_cast<std::size_t>(CamIndex::Right)];
             frame[static_cast<std::size_t>(CamIndex::Left)].timestamp_ns =
                 ts[static_cast<std::size_t>(CamIndex::Left)];
+            for(std::size_t i = 0; i < eyes; i++)
+                frame[i].sys_timestamp_ns = sys[i];
 
             dsc_image_nv12_t combined{};
             const bool stitched = stream.layout != DSC_STEREO_LAYOUT_NONE;
@@ -427,6 +441,14 @@ static void camera_thread_func(dsc_device_t *dev)
                 const uint64_t ts_lo = ts_right < ts_left ? ts_right : ts_left;
                 const uint64_t ts_hi = ts_right < ts_left ? ts_left : ts_right;
                 combined.timestamp_ns = ts_lo + (ts_hi - ts_lo) / 2;
+                const uint64_t sys_right = sys[static_cast<std::size_t>(CamIndex::Right)];
+                const uint64_t sys_left  = sys[static_cast<std::size_t>(CamIndex::Left)];
+                const uint64_t sys_lo = sys_right < sys_left ? sys_right : sys_left;
+                const uint64_t sys_hi = sys_right < sys_left ? sys_left : sys_right;
+                // Both eyes must carry a kernel stamp; otherwise the combined frame has none.
+                // 两目都带内核时间戳时合并帧才有，否则视为没有。
+                combined.sys_timestamp_ns = (sys_right > 0 && sys_left > 0) ?
+                    sys_lo + (sys_hi - sys_lo) / 2 : 0;
             }
 
             if(!stream.frames->push(frame))

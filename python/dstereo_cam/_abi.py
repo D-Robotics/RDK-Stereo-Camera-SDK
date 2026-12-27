@@ -172,7 +172,8 @@ class dsc_image_nv12_t(C.Structure):
         ("data", C.POINTER(C.c_uint8)),  # tightly packed NV12, malloc'd
         ("width", C.c_uint32),
         ("height", C.c_uint32),
-        ("timestamp_ns", C.c_uint64),
+        ("timestamp_ns", C.c_uint64),  # mid-exposure on the camera clock
+        ("sys_timestamp_ns", C.c_uint64),  # CLOCK_REALTIME for the same instant; 0 if unavailable
     ]
 
 

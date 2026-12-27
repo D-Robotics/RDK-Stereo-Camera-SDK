@@ -270,6 +270,7 @@ typedef struct dsc_image_nv12_s{
     uint8_t *data;        /* Y 平面后跟交错 UV；用 free() 释放 */
     uint32_t width, height;
     uint64_t timestamp_ns;
+    uint64_t sys_timestamp_ns;
 }dsc_image_nv12_t;
 ```
 
@@ -313,6 +314,8 @@ dsc_err_t dsc_get_stereo_frame_nv12(
 **图像时间戳**
 
 左右目分别保留各自的 `timestamp_ns`。SDK 用 LPWM 触发沿与帧起始时刻的中点估算曝光中点。若帧起始时间不晚于触发时间，则使用触发时间；触发时间无效时，读帧接口返回 `DSC_HW_ERROR`。拼接图的时间戳取左右目时间戳的中点。
+
+`sys_timestamp_ns` 是与 `timestamp_ns` 同一瞬间的内核 `CLOCK_REALTIME` 读数，来自帧驱动在帧完成时上报的内核时钟对，因此不含到达延迟。`sys_timestamp_ns - timestamp_ns` 把相机钟（图像与 IMU 共用）换算到系统钟。拼接图在两目都带内核时间戳时取两目的中点，否则为 0。平台不上报内核钟、或该帧的时钟对不可用时该字段为 0，此时不要做换算。RDK X5 上 `dsc_start()` 之后每目的第一帧会被丢弃，因为它的内核时间戳与硬件时间戳不一致。
 
 ### 4.6 读取 IMU 数据
 
