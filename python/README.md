@@ -77,8 +77,7 @@ with dstereo_cam.Device(config) as device:
     device.start()
 
     calibration = device.calibration(dstereo_cam.VflowType.NATIVE)
-    while device.available_frames(dstereo_cam.VflowType.NATIVE) == 0:
-        pass
+    device.wait_frames(1000)
     images = device.read_image(dstereo_cam.VflowType.NATIVE)
     if images is None:
         raise RuntimeError("Failed to read the native frame pair")
@@ -134,6 +133,7 @@ The model name is not a platform argument: `preset()` reads the platform from th
 | `available_frames(vflow_type)`, `available_stereo_frames(vflow_type)`, `available_imu()` | Queue depths; `0` while capture is not running |
 | `read_image(vflow_type)` | `{"stitched": Image}` or `{"left": Image, "right": Image}`, else `None` |
 | `read_imu()` | One `ImuPacket`, else `None` |
+| `wait_frames(timeout_ms)`, `wait_imu(timeout_ms)` | Block for new data; `True` on arrival, `False` on timeout or when capture is not running |
 | `calibration(vflow_type)` | Full stereo and IMU calibration of one flow |
 | `camera_intrinsics(camera, vflow_type)`, `imu_intrinsics()` | One eye's intrinsics of one flow, or the IMU's |
 | `relative_R(from_frame, to_frame, vflow_type)`, `relative_T(from_frame, to_frame, vflow_type)` | Rotation `(3, 3)` and translation `(3,)` between reference frames |
@@ -175,7 +175,7 @@ The configuration is a plain nested dict with five sections, mirroring `dsc_conf
 - **numpy-native frames**: a frame is an `np.ndarray` shaped `(height * 3 // 2, width)`, and `y_plane()` / `uv_plane()` are zero-copy views, so no pixel data is copied on the way out of the SDK.
 - **Explicit buffer ownership**: the SDK allocates the frame with `malloc` and hands ownership over; the `Image` frees it once the last reference is gone, so a frame stays valid as long as any view or slice of it is alive.
 - **Timestamps that survive slicing**: `timestamp_ns` and `sys_timestamp_ns` are carried by `Image` and its views. An operation returning a plain `numpy.ndarray` (`cv2.cvtColor`, for instance) drops them, so read the timestamps first.
-- **Non-blocking reads**: if no data is available, `read_image()` and `read_imu()` return `None` without waiting for the next frame or sample.
+- **Non-blocking reads**: if no data is available, `read_image()` and `read_imu()` return `None` without waiting for the next frame or sample. To block instead, call `wait_frames()` or `wait_imu()` first.
 - **Enum values**: `_abi.py` mirrors the values in `dstereo_cam.h`. Importing the enums does not load the native library.
 - **Safe lifetime**: `Device` is a context manager and also warns with a `ResourceWarning` if it is left unclosed; a failure while closing never masks the exception already propagating.
 - **Typed**: the package ships `py.typed` and `__init__.pyi`, so editors and type checkers see the full API.

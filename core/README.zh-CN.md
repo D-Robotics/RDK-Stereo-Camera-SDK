@@ -290,6 +290,7 @@ dsc_err_t dsc_get_frame_nv12(
     dsc_image_nv12_t *image_left, dsc_image_nv12_t *image_right);
 dsc_err_t dsc_get_stereo_frame_nv12(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t *image);
+dsc_err_t dsc_wait_frames(dsc_device_t *dev, uint32_t timeout_ms);
 ```
 
 `vflow_type` 取 `DSC_VFLOW_TYPE_NATIVE` 或 `DSC_VFLOW_TYPE_RECTIFY`。开启拼接后，SDK 仍保留左右目分离帧。帧对和拼接图分别排队，读取其中一个不会从另一个队列移除数据。
@@ -297,6 +298,7 @@ dsc_err_t dsc_get_stereo_frame_nv12(
 **读取和释放**
 
 - 读取函数不阻塞。采集中，队列为空时返回 `DSC_TIMEOUT`；读取未启用的流或未开启的拼接输出时返回 `DSC_PARAM_ERROR`。只在 `DSC_OK` 时使用输出缓冲区。
+- 需要等待而不是轮询时调用 `dsc_wait_frames()`：阻塞到自它上次返回 `DSC_OK` 以来任一已启用的流入队了帧对或拼接图、设备离开运行态、或 `timeout_ms` 超时（返回 `DSC_TIMEOUT`）。队列是丢旧策略，读得慢的调用方拿到的是最新帧，而不是每一帧。每个设备只从一个线程调用。
 - `dsc_available_frames()` 返回帧对数，`dsc_available_stereo_frames()` 返回拼接图数。计数是瞬时值，设备未启动或发生故障时也会返回 0。需要区分原因时，检查读取函数的返回值。
 - 每张图占 `width × height × 3 / 2` 字节。成功读取后，调用方要分别执行 `free(left.data)` 和 `free(right.data)`，或对拼接图执行 `free(image.data)`。
 
@@ -332,13 +334,14 @@ typedef struct dsc_imu_packet_s{
 ```c
 size_t    dsc_available_imu(dsc_device_t *dev);
 dsc_err_t dsc_get_imu_packet(dsc_device_t *dev, dsc_imu_packet_t *out);
+dsc_err_t dsc_wait_imu(dsc_device_t *dev, uint32_t timeout_ms);
 const char *dsc_get_imu_name(dsc_device_t *dev);
 const char *dsc_get_imu_info(dsc_device_t *dev);
 ```
 
 初始化后用 `dsc_get_imu_name()` 判断是否检测到 IMU。它与 `dsc_get_imu_info()` 返回的字符串均无须释放。未检测到 IMU 时，两者都返回 `NULL`。
 
-`dsc_available_imu()` 返回当前排队的数据包数。采集中调用 `dsc_get_imu_packet()` 不会阻塞。队列为空时返回 `DSC_TIMEOUT`，没有可用 IMU 时返回 `DSC_PARAM_ERROR`。
+`dsc_available_imu()` 返回当前排队的数据包数。采集中调用 `dsc_get_imu_packet()` 不会阻塞。队列为空时返回 `DSC_TIMEOUT`，没有可用 IMU 时返回 `DSC_PARAM_ERROR`。`dsc_wait_imu()` 阻塞到有一批数据包入队、设备离开运行态或 `timeout_ms` 超时；一次唤醒可能对应多个数据包，请循环调用 `dsc_get_imu_packet()` 直到返回 `DSC_TIMEOUT`。
 
 **IMU 时间戳**
 

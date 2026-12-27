@@ -18,6 +18,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -40,8 +41,10 @@ namespace
 constexpr int kImageQosDepth = 10;
 constexpr int kImuQosDepth = 400;
 constexpr std::size_t kStreams = 2;
-constexpr std::chrono::milliseconds kCameraPeriod(1);
-constexpr std::chrono::milliseconds kImuPeriod(2);
+// Upper bound of one blocking wait in the worker threads: a device that stops producing
+// is noticed within this time, and shutdown joins within it too.
+// 工作线程单次阻塞等待的上限：设备停止出流最迟在此时间内被发现，退出时 join 也最迟等这么久。
+constexpr std::uint32_t kWaitTimeoutMs = 100;
 // Only used when the library reports no kernel clock pair: camera stamps then share the
 // IMU arrival-time offset, and frames wait this long for the IMU anchor.
 constexpr std::chrono::seconds kAnchorWait(2);
@@ -271,6 +274,9 @@ private:
 
   void camera_callback();
   void imu_callback();
+  // Block on the library until frames (frames = true) or IMU packets arrive, then run the callback.
+  // 阻塞在库上直到有帧（frames = true）或 IMU 数据包到达，再调用对应的回调。
+  void stream_loop(bool frames);
   void publish_imu(const dsc_imu_packet_t & packet, int64_t offset_ns);
   void publish_stream(Stream & stream);
   void release_stream(Stream & stream);
@@ -317,9 +323,9 @@ private:
 
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_publisher_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> tf_broadcaster_;
-  rclcpp::TimerBase::SharedPtr camera_timer_;
-  rclcpp::CallbackGroup::SharedPtr imu_group_;
-  rclcpp::TimerBase::SharedPtr imu_timer_;
+  std::thread camera_thread_;
+  std::thread imu_thread_;
+  std::atomic<bool> running_{false};
 };
 
 DstereoCamNode::DstereoCamNode()
@@ -828,29 +834,60 @@ void DstereoCamNode::start()
   started_ = true;
   start_tp_ = std::chrono::steady_clock::now();
 
-  camera_timer_ = create_wall_timer(kCameraPeriod, [this]() {camera_callback();});
+  // Each worker blocks in the library until its stream has data, instead of polling it
+  // from a ROS timer. The executor keeps serving the node's parameter services.
+  // 每个工作线程阻塞在库里等各自的流出数据，而不是用 ROS 定时器轮询。执行器只负责节点的参数服务。
+  running_.store(true);
+  camera_thread_ = std::thread([this]() {stream_loop(true);});
   if (imu_present_) {
-    imu_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-    imu_timer_ = create_wall_timer(kImuPeriod, [this]() {imu_callback();}, imu_group_);
+    imu_thread_ = std::thread([this]() {stream_loop(false);});
+  }
+}
+
+void DstereoCamNode::stream_loop(bool frames)
+{
+  const auto wait = frames ? dsc_wait_frames : dsc_wait_imu;
+  const char * name = frames ? "frame" : "IMU";
+  while (running_.load()) {
+    const dsc_err_t error = wait(device_, kWaitTimeoutMs);
+    if (error == DSC_TIMEOUT) {
+      continue;
+    }
+    if (error != DSC_OK) {
+      // Faults stay latched until deinit(), so there is nothing to retry.
+      // 故障会保留到 deinit()，重试没有意义。
+      if (running_.load()) {
+        RCLCPP_ERROR(get_logger(), "%s stream ended: wait returned %d", name, error);
+      }
+      break;
+    }
+    if (frames) {
+      camera_callback();
+    } else {
+      imu_callback();
+    }
   }
 }
 
 DstereoCamNode::~DstereoCamNode()
 {
-  if (camera_timer_) {
-    camera_timer_->cancel();
+  running_.store(false);
+  if (started_) {
+    // Also wakes both workers, which then see the device closed and leave their loop.
+    // 同时唤醒两个工作线程，它们随即发现设备已关闭并退出循环。
+    dsc_stop(device_);
   }
-  if (imu_timer_) {
-    imu_timer_->cancel();
+  if (camera_thread_.joinable()) {
+    camera_thread_.join();
+  }
+  if (imu_thread_.joinable()) {
+    imu_thread_.join();
   }
   for (auto & stream : streams_) {
     release_stream(stream);
   }
 
   if (device_ != nullptr) {
-    if (started_) {
-      dsc_stop(device_);
-    }
     dsc_deinit(device_);
     dsc_destroy(device_);
     device_ = nullptr;

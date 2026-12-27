@@ -290,6 +290,7 @@ dsc_err_t dsc_get_frame_nv12(
     dsc_image_nv12_t *image_left, dsc_image_nv12_t *image_right);
 dsc_err_t dsc_get_stereo_frame_nv12(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t *image);
+dsc_err_t dsc_wait_frames(dsc_device_t *dev, uint32_t timeout_ms);
 ```
 
 Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enabling stitching keeps the separate images available. Frame pairs and stitched images have independent queues. Reading one does not remove an item from the other.
@@ -297,6 +298,7 @@ Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enablin
 **Reading and freeing buffers**
 
 - Both getters are non-blocking. During capture, an empty queue returns `DSC_TIMEOUT`. A disabled stream or a request for a stitched image when stitching is off returns `DSC_PARAM_ERROR`. Use the output buffers only after `DSC_OK`.
+- To wait instead of polling, call `dsc_wait_frames()`. It blocks until a frame pair or a stitched image has been queued on any enabled stream since its last `DSC_OK` return, the device leaves the running state, or `timeout_ms` expires (`DSC_TIMEOUT`). The queues are drop-oldest, so a slow reader gets the newest frame, not every frame. Call it from one thread per device.
 - `dsc_available_frames()` counts queued pairs. `dsc_available_stereo_frames()` counts queued stitched images. Both are snapshots and also return zero when capture is idle or has failed. Check the getter's return value to distinguish these cases.
 - Each image occupies `width × height × 3 / 2` bytes. After a successful read, call `free(left.data)` and `free(right.data)` for a pair, or `free(image.data)` for a stitched image.
 
@@ -332,13 +334,14 @@ typedef struct dsc_imu_packet_s{
 ```c
 size_t    dsc_available_imu(dsc_device_t *dev);
 dsc_err_t dsc_get_imu_packet(dsc_device_t *dev, dsc_imu_packet_t *out);
+dsc_err_t dsc_wait_imu(dsc_device_t *dev, uint32_t timeout_ms);
 const char *dsc_get_imu_name(dsc_device_t *dev);
 const char *dsc_get_imu_info(dsc_device_t *dev);
 ```
 
 After initialization, use `dsc_get_imu_name()` to check for an IMU. Both it and `dsc_get_imu_info()` return static strings that you must not free. Both return `NULL` if no IMU was detected.
 
-`dsc_available_imu()` counts queued packets. During capture, `dsc_get_imu_packet()` returns immediately with `DSC_TIMEOUT` for an empty queue or `DSC_PARAM_ERROR` if no IMU is available.
+`dsc_available_imu()` counts queued packets. During capture, `dsc_get_imu_packet()` returns immediately with `DSC_TIMEOUT` for an empty queue or `DSC_PARAM_ERROR` if no IMU is available. `dsc_wait_imu()` blocks until a batch of packets has been queued, the device leaves the running state, or `timeout_ms` expires; one wake-up may cover several packets, so drain with `dsc_get_imu_packet()` until it returns `DSC_TIMEOUT`.
 
 **IMU timestamps**
 

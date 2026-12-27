@@ -288,6 +288,9 @@ def bind(lib):
     ]
     lib.dsc_get_stereo_frame_nv12.restype = C.c_int
 
+    lib.dsc_wait_frames.argtypes = [dsc_device_p, C.c_uint32]
+    lib.dsc_wait_frames.restype = C.c_int
+
     lib.dsc_available_imu.argtypes = [dsc_device_p]
     lib.dsc_available_imu.restype = C.c_size_t
 
@@ -296,6 +299,9 @@ def bind(lib):
         C.POINTER(dsc_imu_packet_t),
     ]
     lib.dsc_get_imu_packet.restype = C.c_int
+
+    lib.dsc_wait_imu.argtypes = [dsc_device_p, C.c_uint32]
+    lib.dsc_wait_imu.restype = C.c_int
 
     lib.dsc_get_imu_name.argtypes = [dsc_device_p]
     lib.dsc_get_imu_name.restype = C.c_char_p

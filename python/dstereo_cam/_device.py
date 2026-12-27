@@ -355,6 +355,28 @@ class Device:
             return None
         return _imu_packet(raw)
 
+    # -- waits ---------------------------------------------------------------
+
+    def wait_frames(self, timeout_ms):
+        """Block until a frame has been queued, or ``timeout_ms`` passes.
+
+        ``True`` when a frame pair or stitched image arrived since the last
+        ``True``; ``False`` on a timeout or when capture is not running or has
+        faulted, in which case the next :meth:`read_image` returns ``None``.
+        """
+        code = self._lib.dsc_wait_frames(self._device(), int(timeout_ms))
+        return code == ErrorCode.OK
+
+    def wait_imu(self, timeout_ms):
+        """Block until an IMU batch has been queued, or ``timeout_ms`` passes.
+
+        ``True`` when packets arrived since the last ``True`` — possibly several,
+        so keep calling :meth:`read_imu` until it returns ``None``; ``False`` on
+        a timeout or when capture is not running or has faulted.
+        """
+        code = self._lib.dsc_wait_imu(self._device(), int(timeout_ms))
+        return code == ErrorCode.OK
+
     # -- calibration -------------------------------------------------------
 
     def calibration(self, vflow_type=VflowType.NATIVE):
