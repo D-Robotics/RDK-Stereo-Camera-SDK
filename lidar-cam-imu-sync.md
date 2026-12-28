@@ -35,9 +35,19 @@
 
 ## 1.3 本仓库外配套（随板走，不进仓）
 
-- 板端 systemd（`/etc/systemd/system/`）：`livox-ptp4l.service`（PTP 主钟，eth0/PHC0）
-  + `livox-phc2sys.service`（把系统钟纪律到 PTP 域，`-O 0 -m`；两 unit 均含开机等
-  `/dev/ptp0` 就绪的 ExecStartPre + `RestartSec=5` + `StartLimitIntervalSec=0`）。
+- 板端 systemd（`/etc/systemd/system/`）：
+  - `livox-ptp4l.service`（PTP 主钟，eth0/PHC0）+ `livox-phc2sys.service`（把系统钟
+    纪律到 PTP 域，`-O 0 -m`）。两 unit 均含开机等 `/dev/ptp0` 就绪的 ExecStartPre、
+    **纪元门闩**（等系统钟/PHC 纪元 ≥2023-11 再播种/上纪律，防烂纪元进链路；各带
+    6 分钟兜底=无网时同纪元降级、配对照常）+ `TimeoutStartSec=0` + `RestartSec=5` +
+    `StartLimitIntervalSec=0`（**必须写在 [Unit] 段**——systemd 249 对 [Service]
+    里该键整个无视）；phc2sys **不带** `Requires=ptp4l`（防 systemd 取消-job trap，
+    见 §4.6 现象三）。
+  - `livox-ntp-once.service` + `/usr/local/bin/livox-ntp-once.sh` +
+    `sntp_epoch.py`（2026-12-27/28 增）：开机一次性**只向前**校时三件套——承继被
+    **永久禁用**的 ntp 两 unit（ntpd 是纪元战争敌手，§4.6 现象四），把墙钟/PHC/
+    雷达/RTC 全链贯通到真实纪元，约 boot+90s 完成（机理 §3.1，部署 §4.1.4，
+    母本随实验记录存 `exp/ntp_epoch_war_fix_r0/`）。
 - `/etc/linuxptp.cfg`：L2 + E2E、硬件时间戳、OC 主钟。
 - 板端 `/root/zhikang.zeng/mid360/`：`run_sync_all.sh`（sync_all.launch.py 封装，
   两路分辨率与 IMU odr 可 `--参数` 手动覆写，见 §4.3）、
@@ -60,6 +70,7 @@
 ┌───────────────────────────────────────────────────────────────────────────────────────────┐
 │ PTP 时间体系 —— 板端 systemd 常驻（两条链共用时间地基）                                   │
 │ livox-ptp4l 任 PTP 主钟（eth0 硬件时间戳）；livox-phc2sys 纪律系统钟 → 与 PHC 同域        │
+│ livox-ntp-once 开机一次性只向前校时（ntpd 已禁，全链搬到真实纪元）                        │
 └─────────────────────┬───────────────────────────────────────────────┬─────────────────────┘
                       │ ① 雷达链（零改码）                            │ ② 相机链（本仓改码） 
 ┌───────────────────────────────────────────┐   ┌───────────────────────────────────────────┐
@@ -151,9 +162,20 @@
   （收敛后残差亚 µs 级）。
 
 phc2sys 一活，相机戳域 = 系统钟域 = PHC 域 = 雷达戳域，四个域变成一个，这就是
-「同域」。注意绝对纪元并不重要：本板 RTC 是坏的，开机时钟停在 2000 年，phc2sys
-会把系统钟一步带到 PTP 主钟的时基上——同步关心的是域一致与相位对齐，不是钟面上
-的绝对日期。
+「同域」。**开机纪元的收敛路径**（2026-12-27/28 重启矩阵钉死病根后重构）：本板
+RTC 内容常是陈旧纪元（2025 垃圾，开机先被 systemd 钳到根文件系统构建时间、[~15s]
+才由迟到的 hpu3501 rtc0 驱动载入 RTC 值），而且镜像出厂 enabled 的 `ntp.service`
+（ntpd -g）不是救而是**害**——它在网络就绪后把系统钟一把跳真，而 PHC/雷达早已被
+播了烂纪元，两域就此分家（§4.6 现象四「纪元战争」）。根治 = ① **永久禁用** ntp
+两 unit；② 两个 PTP unit 加固（§4.1）；③ `livox-ntp-once` 开机一次性**只向前**
+把全链搬到真实纪元：SNTP 查询真实时间 → 方向门（查询值老于本地超 1s = 向后跳，
+**动手前拒**——**雷达单调律**：PTP 主钟相对雷达内部参考向后跳会令 Mid360 停发
+点云 0Hz，向前跳恢复，所以一切纪元迁移只能向前）→ `ntpd -g -q -n` 落步（板上
+**无 ntpdate**，ntp 4.2.8p15 只带 ntpd；失败则 `date -s @<查询值>` 兜底）→
+重启 ptp4l 重播 PHC → `hwclock -w` 自愈 RTC → 起 phc2sys，约 boot+90s 完成；
+无网/方向门拒跳时保旧纪元退场，两域同纪元配对照常。同步关心的始终是域一致与
+相位对齐，不是钟面上的绝对日期；**两域不同纪元 = phc2sys 没在纪律，或栈起得比
+one-shot 早**（相机域锚，§3.3 第三层；判别签名见 §4.6）。
 
 ## 3.2 雷达侧：零改码，天然对齐
 
@@ -186,6 +208,10 @@ phc2sys 一活，相机戳域 = 系统钟域 = PHC 域 = 雷达戳域，四个�
 **第三层 —— 纪元校准与发布。** 用伺服窗口里的锚点对算出「开机纪元 → 墙钟」的
 平移量，此后每帧的图像戳 = 墙钟域的真实曝光起点，直接发布。发布路径必须绕开原有
 的设备钟映射——旧映射带一个 +~18ms 的固定偏移，会把人造好的格点相位又推走。
+**约束（相机域锚）**：平移量在**开流时**采样标定（`wall_offset_ns`），已开流后
+墙钟的大步进**不会传播**到相机戳——生产顺序必须是「先等 livox-ntp-once 完成再起
+栈」；若校时晚于开流（相机戳留旧纪元、sync_check 零配对），重启栈即愈（Boot K
+实测重启后 256 对/30s）。
 
 ## 3.4 IMU 侧：锁相靠硬件，改码只是加固
 
@@ -204,8 +230,8 @@ delta 在亚毫秒级（实测 ±0.3ms 内，含雷达固件三帧循环波动�
 sync_check_node 是与链路无关的观察者：ApproximateTime 把两条 10Hz 流逐帧配对，
 每对打印一行戳差，供操作者人工判读——不进链路、不改任何戳。
 
-整套机制不需要额外硬接线，代价只是每次开流多花几秒标定；板端唯一的常驻依赖就是
-3.1 节那两个服务。
+整套机制不需要额外硬接线，代价只是每次开流多花几秒标定；板端常驻依赖就是 3.1 节
+的三个 systemd unit（ntp 已永禁，不留敌手）。
 
 # 4 部署与启动流程
 
@@ -215,8 +241,9 @@ sync_check_node 是与链路无关的观察者：ApproximateTime 把两条 10Hz 
 
 完整流程五步：
 
-1. **开机自启**（systemd 托管第 1 层，上电即起，无需人工介入）；
-2. SSH 上板，**验证两个 PTP 服务**正常工作（§4.2）；
+1. **开机自启**（systemd 托管第 1 层：两个 PTP unit + livox-ntp-once，上电即起，
+   ~90s 内自动完成只向前校时，无需人工介入）；
+2. SSH 上板，**验证服务与校时**正常工作（§4.2）；
 3. 终端 A 起**同步栈** `bash run_sync_all.sh`，看收敛日志（§4.3）；
 4. 终端 B 起**观察节点** `bash run_sync_check.sh`，看逐帧戳差（§4.4）；
 5. 按 §4.5 核对清单判定「雷达-相机-IMU 正常同步」。
@@ -224,8 +251,9 @@ sync_check_node 是与链路无关的观察者：ApproximateTime 把两条 10Hz 
 ## 4.1 服务创建与开机自启（一次性；37 板已部署，本节是「怎么建」）
 
 前置：板端装有 linuxptp（`/usr/sbin/ptp4l / phc2sys / phc_ctl`，缺失则
-`apt install linuxptp`）。在板端新建三个文件（内容如下全文照抄；本机编辑后 scp 或
-ssh 到板端编辑均可）。
+`apt install linuxptp`）与 python3。板端落盘六件：cfg（§4.1.1）+ 两个 PTP unit
+（§4.1.2/4.1.3，内容如下全文照抄）+ livox-ntp-once 三件（§4.1.4，母本在仓库
+`exp/ntp_epoch_war_fix_r0/`）。本机编辑后 scp 或 ssh 到板端编辑均可。
 
 ### 4.1.1 `/etc/linuxptp.cfg`（ptp4l 主钟配置）
 
@@ -283,14 +311,35 @@ verbose                 1
 Description=PTP grandmaster for Livox Mid360s (eth0 PHC0)
 After=network-online.target
 Wants=network-online.target
+# Disable the start-rate limit: transient early-boot failures must keep
+# retrying forever, never go permanently inactive. systemd 249 honors this
+# key only in [Unit] — under [Service] it is silently ignored.
+# 禁用启动频率上限：早启动期的瞬态失败必须永远重试，绝不永久装死。systemd 249
+# 只认 [Unit] 段的该键——写在 [Service] 会被整个无视（§4.6 现象三的教训）。
+StartLimitIntervalSec=0
 
 [Service]
 ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do [ -e /dev/ptp0 ] && exit 0; sleep 1; done; exit 1'
+# Seed the PHC from the system clock only after its epoch is sane. ntpd is now
+# DISABLED (it was the epoch-war culprit, §4.6 现象四) and livox-ntp-once
+# steps the wall clock forward once at ~90 s after boot (§4.1.4); this gate
+# simply waits for that step (or an already-sane RTC) to put the wall past
+# 2023-11. Seeding earlier hands the lidar a wrong-era timebase while camera
+# stamps run in the real-time era -> the two stamp domains split and no pair
+# ever forms. Fall back after ~6 min so a board without network still gets a
+# master (same-era degraded mode: pairing works, absolute date is stale).
+# ntpd 已被永禁，正常路径的纪元权威是 livox-ntp-once（开机 ~90s 一次性只向前
+# 拉正）；此门闩等墙钟 ≥2023-11（好 RTC 一步到位、one-shot 拉正到位、无网 6 分钟
+# 兜底）再播种 PHC——过早播种会让雷达继承烂纪元、与相机戳域分家永不成对。
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 180); do s=$(date +%%s); if [ -n "$s" ] && [ "$s" -gt 1700000000 ]; then exit 0; fi; sleep 2; done; exit 0'
 ExecStartPre=/usr/sbin/phc_ctl /dev/ptp0 set
 ExecStart=/usr/sbin/ptp4l -f /etc/linuxptp.cfg -i eth0 -m
+# The epoch gate may legitimately run for minutes waiting for the one-shot
+# step; the default TimeoutStartSec=90s would kill it and crash-loop the unit.
+# 纪元门闩最长要等几分钟校时，默认 90s 的 TimeoutStartSec 会误杀并循环重启。
+TimeoutStartSec=0
 Restart=always
 RestartSec=5
-StartLimitIntervalSec=0
 
 [Install]
 WantedBy=multi-user.target
@@ -301,24 +350,41 @@ WantedBy=multi-user.target
 ```ini
 [Unit]
 Description=Discipline system clock from eth0 PHC (PTP domain)
-After=livox-ptp4l.service network-online.target
+After=network-online.target
 Wants=network-online.target
-Requires=livox-ptp4l.service
+# Start-rate limit must live in [Unit] to be honored (same trap as ptp4l unit).
+# 启动频率上限必须写在 [Unit] 段才被 systemd 249 认（与 ptp4l unit 同款坑）。
+StartLimitIntervalSec=0
 
 [Service]
-# Wait for the PHC device node: the eth driver probes it late at boot; phc2sys
-# exits immediately without it and Restart=always would crash-loop into the
-# systemd start-limit jail (observed: 36 restarts, unit dead until manual start).
-# 等 PHC 设备节点就绪：开机早期 eth 驱动尚未探测出 /dev/ptp0，phc2sys 打开失败
-# 即退，Restart=always 会崩进 start-limit 黑牢（实测弹 36 次后装死）。
+# Do NOT Requires=livox-ptp4l: after a power-cycle reboot the grandmaster
+# unit's FIRST start attempt fails (late /dev/ptp0 probe, >30 s; observed
+# ptp4l NRestarts=1), and systemd CANCELS this unit's start job because its
+# hard dependency failed. A canceled job is never re-queued by Restart=always,
+# so phc2sys stays dead for the whole boot and img/lidar stamp domains stay
+# split forever. After= is omitted too: it would stall on ptp4l's up-to-6-min
+# epoch wait before the PHC seed.
+# Second ExecStartPre: wait until the PHC holds a seeded, sane epoch before
+# disciplining CLOCK_REALTIME (avoids gluing the system clock to the
+# un-initialized PHC power-on value). Bounded fallback ~6 min matches the
+# grandmaster unit: without network the one-shot leaves the boot clock's era
+# and the PHC is seeded with it anyway (same era -> pairing still works).
+# 千万不能硬 Requires=ptp4l：开机时 ptp4l 首启必失败（/dev/ptp0 探测晚于 30s），
+# systemd 会因此直接取消本 unit 的启动 job，而 Restart=always 不会重排被取消的
+# job → 整个开机周期装死（实测 NRestarts=0 + 零时间戳 = 取消特征），两戳域永久
+# 分离。After= 也去掉：否则要傻等 ptp4l 最长 6 分钟的纪元门闩。
+# 第二个 ExecStartPre：等 PHC 已播种、纪元正常后再纪律系统钟（避免把系统钟焊到
+# 未初始化的 PHC 上电值）。与主钟 unit 对齐的 6 分钟兜底：无网时 one-shot 保旧
+# 纪元退场，PHC 反正也用开机钟纪元播种，同纪元配对照常。
 ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do [ -e /dev/ptp0 ] && exit 0; sleep 1; done; exit 1'
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 180); do v=$(phc_ctl /dev/ptp0 get 2>/dev/null | grep -oE "[0-9]{9,}\." | head -1 | cut -d. -f1); if [ -n "$v" ] && [ "$v" -gt 1700000000 ]; then exit 0; fi; sleep 2; done; exit 0'
 ExecStart=/usr/sbin/phc2sys -s /dev/ptp0 -c CLOCK_REALTIME -O 0 -m
+# The PHC-era gate may legitimately run for minutes waiting for the seed; the
+# default TimeoutStartSec=90s would kill it and crash-loop the unit.
+# PHC 纪元门闩最长要等几分钟播种，默认 90s 的 TimeoutStartSec 会误杀并循环重启。
+TimeoutStartSec=0
 Restart=always
 RestartSec=5
-# Disable the start-rate limit: a transient early-boot failure must keep
-# retrying forever, never go permanently inactive.
-# 禁用启动频率上限：早启动期的瞬态失败必须永远重试，绝不永久装死。
-StartLimitIntervalSec=0
 
 [Install]
 WantedBy=multi-user.target
@@ -327,42 +393,104 @@ WantedBy=multi-user.target
 要点（都是踩过坑的结论）：
 
 - 两个 unit 各有一条 ExecStartPre 等待 `/dev/ptp0`（最多 30s），解决开机早期 eth
-  驱动还没探测出 PHC 节点的竞态；ptp4l 还多一条 `phc_ctl /dev/ptp0 set`，用系统
-  钟给 PHC 一个时基起点。
+  驱动还没探测出 PHC 节点的竞态。
+- **纪元门闩（各一条）**：ptp4l 等系统钟 >1.7e9（livox-ntp-once 只向前拉正或好
+  RTC 到位）再播种 PHC，phc2sys 等 PHC >1.7e9（已播种）再开始纪律，各带 6 分钟
+  兜底（无网时保旧纪元同域降级）。门闩写 unit 有两个必踩的坑：① `%` 必须转义——
+  裸 `date +%s` 里的 `%s` 会被 systemd 当 specifier 展开成 `/bin/sh`（要写
+  `date +%%s`，症状是 `systemctl status` 里控制进程 cmdline 变成 `date +/bin/sh`）；
+  ② phc_ctl 3.1 `get` 输出是 `phc_ctl[<t>]: clock time is <sec>.<ns> or <date>`，
+  用 `grep -oE '[0-9]{9,}\.' | head -1 | cut -d. -f1` 提秒部（对老版 `phc time:`
+  格式同样通用）。
+- **门闩 unit 必须有 `TimeoutStartSec=0`**：默认 90s 的 TimeoutStartSec 会把跑
+  几分钟的门闩当超时杀掉（`Failed with result 'timeout'`）→ RestartSec=5 假死循环。
+- **phc2sys 不得写 `Requires=livox-ptp4l`**（也不写 After=ptp4l）：开机时 ptp4l
+  首启失败会让 systemd 直接取消 phc2sys 的启动 job，被取消的 job 不会被
+  `Restart=always` 重排 → 整个开机周期装死（§4.6 现象三）。
 - `phc2sys -O 0`：无配置文件手动模式（本板 phc2sys 3.1 必带该写法）。
-- `RestartSec=5` + `StartLimitIntervalSec=0`：崩溃重试放缓 + **永不进 start-limit
-  黑牢**（旧版 unit 没有最后一行，开机崩溃循环 36 次后 unit 装死，须手动 start）。
+- `RestartSec=5` + `StartLimitIntervalSec=0`（**必须写在 [Unit] 段**）：崩溃重试
+  放缓 + **永不进 start-limit 黑牢**（旧版 unit 没有这一行、或写在 [Service] 段
+  被 systemd 249 无视，开机崩溃循环 36 次后 unit 装死，须手动 start）。
 
-### 4.1.4 装载并开机自启
+### 4.1.4 `livox-ntp-once` 三件套：禁 ntp + 开机一次性只向前校时（2026-12-27/28 根治件）
+
+机理见 §3.1；三件母本在仓库 `exp/ntp_epoch_war_fix_r0/`（37 板现役同件，md5 见该
+目录 README 部署产物表），落盘位置：
+
+| 文件 | 板端路径 | 内容要点 |
+| ---- | ---- | ---- |
+| `livox-ntp-once.service` | `/etc/systemd/system/` | oneshot + `RemainAfterExit=yes` + `TimeoutStartSec=600`，After/Wants=network-online.target，WantedBy=multi-user.target（全文见下） |
+| `livox-ntp-once.sh` | `/usr/local/bin/`（chmod +x） | 顺序：停 phc2sys → 重试查询（12×(12s+10s)，**network-online 在双网口板逐 boot 触发时机不可预测**，+16s 早发时 DNS 未 ready 必败，重试骑窗）→ 方向门（查询值老于本地超 1s = 向后跳，**动手前拒**，护雷达单调律）→ `ntpd -g -q -n <server>` 落步（板上**无 ntpdate**，ntp 4.2.8p15 只带 ntpd；**坑：`-p` 是 pidfile 不是 server**，server 走位置参数；失败则 `date -s @<查询值>` 兜底）→ `systemctl restart livox-ptp4l` 重播 PHC → `hwclock -w`（RTC 自愈，下次开机 fast path）→ 起 phc2sys；日志 `/tmp/livox-ntp-once.log` |
+| `sntp_epoch.py` | `/usr/local/bin/` | 裸 UDP/123 **只查询不校时**，输出 NTP 纪元秒，给方向决策用 |
+
+unit 全文：
+
+```ini
+[Unit]
+Description=One-shot boot time correction for the lidar-cam-imu sync chain
+After=network-online.target
+Wants=network-online.target
+# Deliberately independent of livox-ptp4l/phc2sys ordering: network-online
+# (~+110 s) always happens after the PHC seed (~+20 s) on this board, so this
+# unit always corrects the era AFTER the first seed and only moves time
+# forward-only across wall/PHC/lidar/RTC. If it ever ran first, the ptp4l
+# restart below simply seeds from the already-corrected wall.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/livox-ntp-once.sh
+# Worst case: 12 x (12 s SNTP poll + 10 s backoff) + 60 s ntpd -q + restart ~10 s.
+TimeoutStartSec=600
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- **`systemctl start` 对已 active 的本 unit 是 NO-OP**（RemainAfterExit=yes 的
+  oneshot 特性）：重跑必须 `systemctl restart livox-ntp-once`。
+- 校时只向前：RTC 腐到未来时方向门拒跳、保旧纪元（全链一致、绝对时间旧——
+  遗留记录见 exp README）。
+
+### 4.1.5 装载并开机自启
 
 ```bash
-# 本机（把三个文件 scp 到板端）：
+# 本机（把文件 scp 到板端）：
 sshpass -p root scp linuxptp.cfg root@10.112.148.37:/etc/linuxptp.cfg
 sshpass -p root scp livox-ptp4l.service livox-phc2sys.service \
   root@10.112.148.37:/etc/systemd/system/
+sshpass -p root scp livox-ntp-once.service root@10.112.148.37:/etc/systemd/system/
+sshpass -p root scp livox-ntp-once.sh sntp_epoch.py root@10.112.148.37:/usr/local/bin/
 
-# 板端（装载 → 开机自启 → 启动）：
+# 板端（装载 → 禁 ntp → 开机自启 → 启动）：
+chmod +x /usr/local/bin/livox-ntp-once.sh
 systemctl daemon-reload
-systemctl enable livox-ptp4l livox-phc2sys
+systemctl disable --now ntp ntp-systemd-netif.path   # 不铲这个敌手纪元战争必回归
+systemctl enable livox-ptp4l livox-phc2sys livox-ntp-once
 systemctl start livox-ptp4l
 sleep 3
 systemctl start livox-phc2sys
 ```
 
-- 新板部署完建议**整机重启一次**验证自启：`systemctl is-active` 应直接双 active。
+- 新板部署完建议**整机重启一次**验证自启：`systemctl is-active` 三 unit 直接
+  `active`、ntp 两 unit 保持 `disabled`，`/tmp/livox-ntp-once.log` 出现
+  `done. step=+…` 行。
 - 若板上曾长期跑旧版 unit（没有 `StartLimitIntervalSec=0`），替换文件后先
   `systemctl reset-failed livox-ptp4l livox-phc2sys` 再 start。
 
-## 4.2 上电后 SSH 验证：两个服务怎么算正常
+## 4.2 上电后 SSH 验证：服务与校时怎么算正常
 
-上电约 30s 后 SSH 上板，一条命令全查：
+上电后 SSH 上板（纪元门闩要等 one-shot 只向前拉正或好 RTC 到位再播种，主钟判定
+通常出现在上电后约 90s…3 分钟；无网时约 6 分钟兜底），一条命令全查：
 
 ```bash
 sshpass -p root ssh root@10.112.148.37 '
-  echo "== units =="; systemctl is-active livox-ptp4l livox-phc2sys; \
+  echo "== units =="; systemctl is-active livox-ptp4l livox-phc2sys livox-ntp-once; \
+  echo "== ntp =="; systemctl is-enabled ntp ntp-systemd-netif.path 2>&1; \
   echo "== ptp0 =="; ls -l /dev/ptp0; \
   echo "== ptp4l =="; journalctl -u livox-ptp4l -n 3 --no-pager; \
   echo "== phc2sys =="; journalctl -u livox-phc2sys -n 3 --no-pager; \
+  echo "== one-shot =="; journalctl -u livox-ntp-once -b -n 3 --no-pager 2>/dev/null; \
   echo "== epoch =="; date -u +%s'
 ```
 
@@ -370,14 +498,17 @@ sshpass -p root ssh root@10.112.148.37 '
 
 | 检查项                     | 健康输出示例                                                                                       | 判读                                                                                                                                                  |
 | -------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `systemctl is-active` 两行 | `active` / `active`                                                                                | 两行都 active；若是 `inactive(dead)` 见 §4.6                                                                                                          |
+| `systemctl is-active` 三行 | `active` / `active` / `active`                                                                      | 三行都 active；任何 `inactive(dead)` 见 §4.6 现象二                                                                                                   |
+| `systemctl is-enabled` ntp | `disabled` / `disabled`                                                                            | 两项都 disabled（根治件在位）。任何一项 enabled = 纪元战争会回归（§4.6 现象四），立即 `disable --now`                                                 |
+| one-shot 日志尾            | `done. step=+49342307s wall=… epoch=1798388980, RTC persisted`                                     | 本次 boot 校时完成、`step` 符号 `+`（只向前）；`hwclock` ≈ 真实时间（RTC 已自愈）。没有此行的可能：boot 未够 ~90s（再等）；无网退场（§3.1，两域同纪元仍可配对） |
 | `ls -l /dev/ptp0`          | `crw------- 1 root root 245, 0 ... /dev/ptp0`                                                      | 节点存在；不存在 = eth0 硬件时间戳没起来（`ethtool -T eth0` 查）                                                                                      |
 | ptp4l 日志尾               | `ptp4l[993]: [12032.114] selected best master clock ...` 随后 `... assuming the grand master role` | 起服约 3s 内必须出现主钟判定行；之后 offset 稳定在 µs 级（参考 −15µs 量级）                                                                           |
-| phc2sys 日志尾             | `phc2sys[995]: [12042.446] CLOCK_REALTIME phc offset   -11 s2 freq    -4 delay   691`              | 持续刷行 = 在纪律；offset 收敛到 ns~µs 级、freq 个位数 ppb。**期间出现过一次性大步进（若干亿秒）属正常**——那是开机把系统钟一步带进 PTP 纪元，不是故障 |
-| `date -u +%s`              | `946684809`（2000 年纪元）                                                                         | 显示 2000 年 ≠ 故障：本板 RTC 坏，phc2sys 把钟带到 PTP 主钟时基；同步只看域一致，不看绝对日期（见 3.1）                                               |
+| phc2sys 日志尾             | `phc2sys[995]: [12042.446] CLOCK_REALTIME phc offset   -11 s2 freq    -4 delay   691`              | 持续刷行 = 在纪律；offset 收敛到 ns~µs 级、freq 个位数 ppb。**开机一次性大步进属正常**（纪元对齐步进）；若 offset 持续停在 1e16 ns 级且 freq ±100000000 打满 = 纪元战争（§4.6 现象四） |
+| `date -u +%s`              | `1798388980`（2026 年真实纪元）                                                                     | 正常收敛后 = 真实纪元（one-shot 拉正后播种，雷达同纪元）。显示旧纪元且两域同纪元 = 无网/方向门拒跳的合法状态，**不影响配对**；若 img/lidar 两流不同纪元 = phc2sys 没在纪律或栈起早了，见 §4.6 现象一/五 |
 
-这五条全过 = 第 1 层健康，可以起栈。**起栈前务必确认 phc2sys active**——它不在，
-相机戳域（系统钟）与雷达戳域（PHC）分离，后面 sync_check 会零输出（§4.6）。
+全部判据通过 = 第 1 层健康，可以起栈。**起栈前务必确认 phc2sys active 且 one-shot
+已完成**——phc2sys 不在则两流戳域分离；栈起得比 one-shot 早则相机戳留旧纪元
+（相机域锚，§3.3/§4.6 现象五），两者都会让 sync_check 零输出。
 
 ## 4.3 起同步栈：`run_sync_all.sh`
 
@@ -534,8 +665,10 @@ bash run_sync_check.sh
    `[INFO] [...] [sync_check_node]: stamp sync: /camera/native/combined <-> /livox/lidar, printing delta per pair (delta = image stamp - lidar stamp)`
    —— 近似时间同步器就绪，开始配对。
 2. 之后**每配上一对打一行**（10Hz，即每秒约 10 行）：
-   `[sync] img=946684809.123456789 lidar=946684809.123580246 delta=-0.123 ms`
-   —— img/lidar 两个戳各自九位纳秒小数，delta = 图戳 − 雷达戳。
+   `[sync] img=1798389089.300245000 lidar=1798389089.300119058 delta=+0.126 ms`
+   —— img/lidar 两个戳各自九位纳秒小数，delta = 图戳 − 雷达戳。秒部正常都是
+   真实纪元（one-shot 拉正后两者同纪元）；无网保旧纪元的合法路径下两个秒部会
+   **一起**变旧（如 1.749e9），只要相同就配对正常。
 
 **判定**：持续出 `[sync]` 行且 `delta` 亚 ms 级（实测典型 −0.31 ~ +0.05 ms，
 含雷达固件三帧相位循环的小幅波动）= 相机与雷达时间戳与相位都已对齐。
@@ -546,21 +679,24 @@ bash run_sync_check.sh
 
 | #   | 层   | 检查                                            | 通过标准                                                                                                                                        |
 | --- | ---- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | 服务 | `systemctl is-active livox-ptp4l livox-phc2sys` | 双 active                                                                                                                                       |
-| 2   | 服务 | ptp4l / phc2sys 日志（§4.2 全查命令）           | 主钟判定行出现；phc2sys 持续刷 offset 行                                                                                                        |
-| 3   | 栈   | `run_sync_all.sh` 输出                          | 相机初始化行 + `[grid-lock] ... -> converged` + 相机 `publish FPS: native = 10.0 Hz, rectify = 10.0 Hz, imu = 200.0 Hz` + `publish FPS: lidar = 10.0 Hz, imu = 200.0 Hz` + `Synchronized by PTP!` |
-| 4   | 栈   | 伺服意外降级                                    | 极少数情况出 `servo did not converge: ... camera keeps last phase`：保留末次相位继续出流，属设计内降级，相位仍接近目标带（只是没进 ±50µs 判据） |
-| 5   | 观测 | `run_sync_check.sh` 输出                        | 持续 `[sync]` 行且 delta 亚 ms 级                                                                                                               |
+| 1   | 服务 | `systemctl is-active livox-ptp4l livox-phc2sys livox-ntp-once` | 三 active                                                                                                                            |
+| 2   | 服务 | ntp 禁用 + one-shot 完成（§4.2 全查命令）       | ntp 两项 `disabled`；one-shot 日志出现 `done. step=+…`（只向前）；`hwclock` ≈ 真实时间                                                           |
+| 3   | 服务 | ptp4l / phc2sys 日志（§4.2 全查命令）           | 主钟判定行出现；phc2sys 持续刷 offset 行（ns~µs 级）                                                                                             |
+| 4   | 栈   | `run_sync_all.sh` 输出                          | 相机初始化行 + `[grid-lock] ... -> converged` + 相机 `publish FPS: native = 10.0 Hz, rectify = 10.0 Hz, imu = 200.0 Hz` + `publish FPS: lidar = 10.0 Hz, imu = 200.0 Hz` + `Synchronized by PTP!` |
+| 5   | 栈   | 伺服意外降级                                    | 极少数情况出 `servo did not converge: ... camera keeps last phase`：保留末次相位继续出流，属设计内降级，相位仍接近目标带（只是没进 ±50µs 判据） |
+| 6   | 观测 | `run_sync_check.sh` 输出                        | 持续 `[sync]` 行且 delta 亚 ms 级                                                                                                               |
 
-1、2、3、5 全绿 = 雷达-相机-IMU 已正常同步：三源同域（PTP 墙钟）、相机曝光起点
+1、2、3、4、6 全绿 = 雷达-相机-IMU 已正常同步：三源同域（PTP 墙钟）、相机曝光起点
 落网格 +250µs、雷达帧戳落网格 +246µs（固件天然）、IMU 与相机同沿锁相。
 
 ## 4.6 常见异常与停机
 
 **现象一：sync_check 只有启动行，一条 `[sync]` 都没有，但两流 FPS 照常打印。**
-根因：两流戳不同纪元（秒部差约 852 亿秒），ApproximateTime 永不配对 —— 也就是
-phc2sys 没在纪律（中途被 kill，或起栈前就没起）。处置：
-`systemctl restart livox-phc2sys`，域重合后配对立即恢复，**不用重启同步栈**。
+根因：两流戳不同纪元，ApproximateTime 永不配对。两个变体按 §4.2 判据区分：
+① **phc2sys 没在纪律**（中途被 kill，或起栈前就没起）→
+`systemctl restart livox-phc2sys`，域重合后配对立即恢复，**不用重启同步栈**；
+② §4.2 全绿但 img 秒部是旧纪元 = **相机域锚**：栈起得比 one-shot 早（现象五），
+重启栈即愈。
 预防：起栈前先跑 §4.2 的全查。
 
 **现象二：`systemctl is-active` 出现 `inactive(dead)`。**
@@ -571,11 +707,63 @@ phc2sys 没在纪律（中途被 kill，或起栈前就没起）。处置：
   仍没有 = eth0 硬件时间戳没起来，`ethtool -T eth0` 查 PTP 能力；节点已出现的
   话 `systemctl restart` 即可。
 - 出现 `Result: start-limit`：跑的是旧版 unit（缺 `StartLimitIntervalSec=0`），用 §4.1 全文替换 → `systemctl daemon-reload` → `systemctl reset-failed livox-ptp4l livox-phc2sys` → start。
+- 出现 `Failed with result 'timeout'` 且 unit 在 `activating (start-pre)` 与 restart 间
+  循环：纪元门闩被默认 90s 的 `TimeoutStartSec` 杀掉（有门闩而没有
+  `TimeoutStartSec=0` 的 unit 就是这个症状），用 §4.1 全文替换。
+
+**现象三：每次断电重启后必现现象一（img 戳 2026 纪元、lidar 戳 2000 纪元，徽标/检查
+常驻 NoSync）。**
+旧版（2026-12-25 前）unit 的两个叠加病根：① ptp4l 没有纪元门闩，开机就用手里的垃圾
+系统钟（死 RTC，实测 2000-01-01）`phc_ctl set` 播种 PHC → 雷达继承 2000 纪元，而板上的
+`ntp.service`（ntpd -g）一两分钟后把系统钟拉正到真实时间 → 相机戳落在真实纪元；
+② phc2sys 写了 `Requires=livox-ptp4l`，开机时 ptp4l 首启失败（/dev/ptp0 探测晚于
+30s，实测 ptp4l `NRestarts=1`）→ systemd 把 phc2sys 的启动 job 直接**取消**，
+`Restart=always` 不会重排被取消的 job → phc2sys 整个开机周期装死（判别铁证：
+`NRestarts=0` + 启动时间戳全 `n/a` + boot journal 无 livox 条目）。两域从此差约
+26 年（≈8.2 亿秒），ApproximateTime 永不配对。
+处置：升级到 §4.1 的 unit（纪元门闩 + 删 Requires + `TimeoutStartSec=0` +
+`StartLimitIntervalSec=0` 挪 [Unit]）→ `systemctl daemon-reload &&
+systemctl reset-failed livox-ptp4l livox-phc2sys && systemctl restart
+livox-ptp4l && systemctl restart livox-phc2sys`。若已在跑的雷达驱动锁的还是旧
+纪元戳不回跳，重启一次 `run_sync_all.sh` 即可；下次断电重启由 §4.1 新版 unit +
+livox-ntp-once 自愈。更深一层的「纪元战争」（本现象的两个病根补上后仍会在毒
+RTC 袭来时发生）见现象四。
+
+**现象四：纪元战争（2026-12-27/28 重启矩阵实锤的「每次重启必坏」元凶，已根治）。**
+判别签名：phc2sys active 且持续刷行，但 offset 是天文数字（实测
+49338153017399323 ns ≈ 571 天）且 `freq +100000000`（10% 极限拖拽，按实测
+~111µs/s 收回需约 15 年，**永不自愈**）；livox 驱动逐行打 `host_time_now`
+（秒部 1798xxx = 2026）与 `local_time_now`（1749xxx = 2025）二纪元，却照样报
+"Synchronized by PTP!"（驱动只看短时偏移、对纪元盲）；sync_check 零配对。
+机制：RTC 内容陈旧（2025 垃圾，此板常态）→ 开机迟到 rtc0 载入烂纪元 → ptp4l 把
+PHC 播 2025、雷达锁 2025（此刻三域同纪元，本可配对）→ 板上出厂 enabled 的
+`ntp.service`（ntpd -g）网络就绪后把**系统钟**一把 +571 天跳到 2026 → 相机戳
+（系统钟域）进 2026、雷达戳（PHC 域）留 2025，域分裂。应急（仅旧板）：
+`systemctl restart livox-ptp4l`（拿当前墙钟重播 PHC；雷达数秒内重锁）→
+`systemctl restart livox-phc2sys`；方向注意：应急只把主钟**向前**搬，向后搬 =
+雷达停发点云（现象五）。**根治** = §4.1.4 的 livox-ntp-once 三件套 +
+`disable --now ntp ntp-systemd-netif.path`——**ntp 永不再 enable**（镜像出厂默认
+enabled，重刷镜像/换板后必须复查 §4.2 的 ntp 行）。验收：毒 RTC → reboot 零人工，
+约 90s 自动贯通全链，起栈 251 对/30s、delta ±0.05~0.21ms（exp 记录 Boot M2）。
+
+**现象五：雷达 0.0Hz 点云停发（雷达单调律）与「栈起早了」（相机域锚）。**
+- `publish FPS: lidar = 0.0 Hz, imu = 200.0 Hz`（仅 status 心跳、imu 照发）而
+  `Synchronized by PTP!` 照打：PTP 主钟相对雷达内部参考**向后跳**过（如上一段
+  运行主钟 2026、本 boot 播种 2025），Mid360 停发点云（tcpdump 实证抑制发生在
+  设备内部）；**向前跳恢复**。这正是 livox-ntp-once 内建方向门的原因——**一切
+  纪元迁移只能向前**；也说明 ntp 禁了就不能再开（ntpd -g 大跳不分方向）。
+- sync_check 零配对而 §4.2 全绿、img 秒部是旧纪元（与 lidar 差 ~4.9e7s）：
+  相机域锚（§3.3 第三层）——栈起得比 one-shot 早，墙钟大步进没传到已开流的相机
+  戳。配方：起栈前先等 one-shot 完成（§4.2）；已迟到就重启栈（pkill 字符类），
+  重开流即采新纪元（Boot K 实测重启后 256 对/30s）。
+
+> 纪元战争的完整实验矩阵（Boot A–M2）、雷达单调律 tcpdump 实证、部署产物 md5 与
+> 遗留见仓库 `exp/ntp_epoch_war_fix_r0/`。
 
 **停机**：结束测试时先停观察节点（Ctrl+C），再停栈（Ctrl+C 或 pkill）；pkill 必须
 用字符类模式防误杀 ssh 自身，并且「只杀进程」的调用与其它操作分开：
 `pkill -f 'dstereo_cam_nod[e]'`、`pkill -f 'livox_ros_driver2_nod[e]'`。
-两个 PTP 服务不要动，保持常驻。
+三个 systemd unit 不要动，保持常驻（ntp 保持 disabled）。
 
 部署/诊断的更多分支（雷达不锁、双 ptp4l 实例等）见 skill `x5-lidar-cam-imu-sync`。
 
@@ -745,8 +933,8 @@ SDK 用 `I2C_SLAVE_FORCE` 打开总线，要求总线上内核绑定的驱动保
 硬件」。手动确认芯片在位：`i2cget -f -y 6 0x68 0x75` 返回 `0x61`（ICM-42607-C；
 芯片挂在 bus 6，bus 4 直读失败属正常，别误判）。
 
-PTP 两个 systemd 服务（§4.1）与单独相机场景互不影响：跑着即可，相机戳一直在
-系统钟域；要不要把系统钟纪律进 PTP 域只影响与雷达的配对。
+PTP/校时三个 systemd unit（§4.1）与单独相机场景互不影响：跑着即可，相机戳一直
+在系统钟域；要不要把系统钟纪律进 PTP 域只影响与雷达的配对。
 
 ## 5.5 常见异常
 
