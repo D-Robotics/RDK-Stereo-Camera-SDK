@@ -21,6 +21,7 @@ endif()
 # ROS 2 build system and message/TF interfaces used by dstereo_cam_node.
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
@@ -46,16 +47,26 @@ if(NOT EXISTS "${DSC_INCLUDE_DIR}/dstereo_cam_define.h")
   message(FATAL_ERROR "dstereo_cam_define.h not found next to dstereo_cam.h")
 endif()
 
-# Build the C++ node together with the small GNU C preset bridge.
+# The component library is loaded into a shared container; the executable keeps the
+# standalone entry point and links the same objects.
+add_library(dstereo_cam_component SHARED src/dstereo_cam_node.cpp src/config.c)
+target_compile_definitions(dstereo_cam_component PRIVATE DSTEREO_CAM_COMPONENT)
 add_executable(dstereo_cam_node src/dstereo_cam_node.cpp src/config.c)
-target_include_directories(dstereo_cam_node PRIVATE ${DSC_INCLUDE_DIR})
-target_link_libraries(dstereo_cam_node ${DSC_LIBRARY})
-ament_target_dependencies(dstereo_cam_node
-  rclcpp sensor_msgs geometry_msgs builtin_interfaces tf2_ros)
+foreach(target dstereo_cam_component dstereo_cam_node)
+  target_include_directories(${target} PRIVATE ${DSC_INCLUDE_DIR})
+  target_link_libraries(${target} ${DSC_LIBRARY})
+  ament_target_dependencies(${target}
+    rclcpp sensor_msgs geometry_msgs builtin_interfaces tf2_ros)
+endforeach()
+ament_target_dependencies(dstereo_cam_component rclcpp_components)
+rclcpp_components_register_nodes(dstereo_cam_component "dstereo_cam::DstereoCamNode")
 
 # Install the executable where ros2 run expects package executables and copy all
 # launch files into the package share directory.
-install(TARGETS dstereo_cam_node DESTINATION lib/${PROJECT_NAME})
+install(TARGETS dstereo_cam_node dstereo_cam_component
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
 ament_package()

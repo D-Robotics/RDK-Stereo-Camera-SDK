@@ -86,6 +86,13 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 
 The executable is `dstereo_cam_node` and the node name is `dstereo_cam`. The launch files require `device`; the node itself falls back to its own defaults. Invalid parameters or a failed SDK initialization make the node log an error and exit.
 
+`dstereo_cam.launch.py` runs the standalone executable. The node is also an `rclcpp` component, plugin `dstereo_cam::DstereoCamNode`, started by `dstereo_cam_component.launch.py` in a multithreaded component container. Pass `container:=/existing_container` only when that name is an existing `component_container_mt`; a process manager or single-threaded container cannot load it:
+
+```bash
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P container:=/tros_container
+```
+
 ## Topics
 
 Each enabled stream (`native`, `rectify`) publishes under `/camera/<stream>`:
@@ -153,7 +160,16 @@ ros2 launch dstereo_cam dstereo_cam.launch.py --show-args      # list every argu
 
 The launch file converts each command-line argument to the type the node expects (string, integer or boolean).
 
-### 2. `dstereo_cam_websocket.launch.py` — web preview
+### 2. `dstereo_cam_component.launch.py` — component container
+
+```bash
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P container:=/tros_container
+```
+
+This launch takes the same camera arguments and loads plugin `dstereo_cam::DstereoCamNode` into a multithreaded component container. An empty `container` starts `dstereo_cam_container`; a name loads into that existing `component_container_mt`.
+
+### 3. `dstereo_cam_websocket.launch.py` — web preview
 
 ```bash
 ros2 launch dstereo_cam dstereo_cam_websocket.launch.py device:=A1P
@@ -174,7 +190,7 @@ http://<board-ip>:8000
 
 The only launch arguments of its own are `device` and `view`; the camera arguments are those of the base launch.
 
-### 3. `dstereo_cam_stereonet.launch.py` — stereo depth
+### 4. `dstereo_cam_stereonet.launch.py` — stereo depth
 
 ```bash
 ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py device:=A1P
