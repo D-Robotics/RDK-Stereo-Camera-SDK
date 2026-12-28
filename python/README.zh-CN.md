@@ -133,7 +133,7 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 | `available_frames(vflow_type)`、`available_stereo_frames(vflow_type)`、`available_imu()` | 队列深度；未开流时为 `0` |
 | `read_image(vflow_type)` | 返回 `{"stitched": Image}` 或 `{"left": Image, "right": Image}`，无数据时为 `None` |
 | `read_imu()` | 返回一个 `ImuPacket`，无数据时为 `None` |
-| `wait_frames(timeout_ms)`, `wait_imu(timeout_ms)` | 阻塞等待新数据；有数据为 `True`，超时或未在采集为 `False` |
+| `wait_frames(timeout_ms)`、`wait_imu(timeout_ms)` | 阻塞等待新数据；有数据为 `True`，超时或未在采集为 `False` |
 | `calibration(vflow_type)` | 某一路流的完整双目与 IMU 标定 |
 | `camera_intrinsics(camera, vflow_type)`、`imu_intrinsics()` | 某一路流的单目内参，或 IMU 内参 |
 | `relative_R(from_frame, to_frame, vflow_type)`、`relative_T(from_frame, to_frame, vflow_type)` | 两个参考坐标系之间的旋转 `(3, 3)` 与平移 `(3,)` |

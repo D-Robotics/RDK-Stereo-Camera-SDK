@@ -356,14 +356,15 @@ dsc_err_t dsc_get_stereo_frame_nv12(
  * Blocks until the camera thread has queued a frame pair or a stitched frame since
  * the last DSC_OK return of this function, the device leaves the running state,
  * or the timeout expires. Fetch the frame afterwards with dsc_get_frame_nv12() /
- * dsc_get_stereo_frame_nv12(). Queues are drop-oldest, so the newest frame is the
- * one returned; a waiter that falls behind may skip frames.
+ * dsc_get_stereo_frame_nv12(); what it returns depends on the configured FIFO
+ * mode and how far the waiter has fallen behind.
  * 阻塞到相机线程自本函数上次返回 DSC_OK 以来入队了一对帧或一帧拼接帧、设备离开运行态、
- * 或超时为止。之后用 dsc_get_frame_nv12() / dsc_get_stereo_frame_nv12() 取帧。队列是丢旧
- * 策略，取到的是最新帧；等待者落后时可能跳帧。
+ * 或超时为止。之后用 dsc_get_frame_nv12() / dsc_get_stereo_frame_nv12() 取帧；
+ * 取到什么取决于所配 FIFO 策略以及等待者落后了多少。
  *
- * Call from at most one thread per device at a time.
- * 每个设备同一时间最多从一个线程调用。
+ * Call dsc_wait_frames() from at most one thread at a time; it may run
+ * concurrently with dsc_wait_imu().
+ * dsc_wait_frames() 同一时间最多从一个线程调用；可与 dsc_wait_imu() 并发。
  *
  * @param[in]  dev Running device handle. 正在运行的设备句柄。
  * @param[in]  timeout_ms Maximum wait in milliseconds. 最长等待时间，单位为毫秒。
@@ -430,8 +431,9 @@ dsc_err_t dsc_get_imu_packet(
  * 阻塞到自本函数上次返回 DSC_OK 以来有数据包入队、设备离开运行态、或超时为止。一次唤醒
  * 对应一次硬件读取，其中可能含多个数据包；请循环调用 dsc_get_imu_packet() 直到返回 DSC_TIMEOUT。
  *
- * Call from at most one thread per device at a time.
- * 每个设备同一时间最多从一个线程调用。
+ * Call dsc_wait_imu() from at most one thread at a time; it may run concurrently
+ * with dsc_wait_frames().
+ * dsc_wait_imu() 同一时间最多从一个线程调用；可与 dsc_wait_frames() 并发。
  *
  * @param[in]  dev Running device handle. 正在运行的设备句柄。
  * @param[in]  timeout_ms Maximum wait in milliseconds. 最长等待时间，单位为毫秒。

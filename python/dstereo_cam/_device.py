@@ -355,7 +355,7 @@ class Device:
             return None
         return _imu_packet(raw)
 
-    # -- waits ---------------------------------------------------------------
+    # -- waits --------------------------------------------------------------
 
     def wait_frames(self, timeout_ms):
         """Block until a frame has been queued, or ``timeout_ms`` passes.

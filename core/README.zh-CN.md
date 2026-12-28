@@ -200,7 +200,7 @@ gcc -std=gnu11 example.c -ldstereocam -o example
 | `DSC_UNSUPPORTED` | 不支持的配置或操作 |
 | `DSC_NOT_FOUND` | 未找到双目传感器或未识别到所需的标定数据 |
 | `DSC_HW_ERROR` | 硬件或 I/O 错误 |
-| `DSC_TIMEOUT` | 非阻塞读取时队列为空，可稍后重试 |
+| `DSC_TIMEOUT` | 非阻塞读取时队列为空，或等待接口已到截止时间，可稍后重试 |
 | `DSC_THREAD_CLOSED` | 采集尚未启动或已停止 |
 
 正常调用顺序：`dsc_create()` → `dsc_init()` → `dsc_start()` → 读取数据 → `dsc_stop()` → `dsc_deinit()` → `dsc_destroy()`。
@@ -298,7 +298,7 @@ dsc_err_t dsc_wait_frames(dsc_device_t *dev, uint32_t timeout_ms);
 **读取和释放**
 
 - 读取函数不阻塞。采集中，队列为空时返回 `DSC_TIMEOUT`；读取未启用的流或未开启的拼接输出时返回 `DSC_PARAM_ERROR`。只在 `DSC_OK` 时使用输出缓冲区。
-- 需要等待而不是轮询时调用 `dsc_wait_frames()`：阻塞到自它上次返回 `DSC_OK` 以来任一已启用的流入队了帧对或拼接图、设备离开运行态、或 `timeout_ms` 超时（返回 `DSC_TIMEOUT`）。队列是丢旧策略，读得慢的调用方拿到的是最新帧，而不是每一帧。每个设备只从一个线程调用。
+- 需要等待而不是轮询时调用 `dsc_wait_frames()`：阻塞到自它上次返回 `DSC_OK` 以来任一已启用的流入队了帧对或拼接图、设备离开运行态、或 `timeout_ms` 超时（返回 `DSC_TIMEOUT`）。下一次读取拿到什么取决于所配 FIFO 策略和读取者落后了多少。每个等待接口只从一个线程调用，可与 `dsc_wait_imu()` 并发。
 - `dsc_available_frames()` 返回帧对数，`dsc_available_stereo_frames()` 返回拼接图数。计数是瞬时值，设备未启动或发生故障时也会返回 0。需要区分原因时，检查读取函数的返回值。
 - 每张图占 `width × height × 3 / 2` 字节。成功读取后，调用方要分别执行 `free(left.data)` 和 `free(right.data)`，或对拼接图执行 `free(image.data)`。
 

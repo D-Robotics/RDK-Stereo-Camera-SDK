@@ -200,7 +200,7 @@ Errors are returned as `dsc_err_t`:
 | `DSC_UNSUPPORTED` | Unsupported configuration or operation |
 | `DSC_NOT_FOUND` | Stereo sensors not found or required calibration not recognized |
 | `DSC_HW_ERROR` | Hardware or I/O error |
-| `DSC_TIMEOUT` | A non-blocking read found an empty queue. Try again later. |
+| `DSC_TIMEOUT` | A non-blocking read found an empty queue, or a wait call reached its deadline. Try again later. |
 | `DSC_THREAD_CLOSED` | Capture has not started or has stopped |
 
 Normal call order: `dsc_create()` → `dsc_init()` → `dsc_start()` → read data → `dsc_stop()` → `dsc_deinit()` → `dsc_destroy()`.
@@ -298,7 +298,7 @@ Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enablin
 **Reading and freeing buffers**
 
 - Both getters are non-blocking. During capture, an empty queue returns `DSC_TIMEOUT`. A disabled stream or a request for a stitched image when stitching is off returns `DSC_PARAM_ERROR`. Use the output buffers only after `DSC_OK`.
-- To wait instead of polling, call `dsc_wait_frames()`. It blocks until a frame pair or a stitched image has been queued on any enabled stream since its last `DSC_OK` return, the device leaves the running state, or `timeout_ms` expires (`DSC_TIMEOUT`). The queues are drop-oldest, so a slow reader gets the newest frame, not every frame. Call it from one thread per device.
+- To wait instead of polling, call `dsc_wait_frames()`. It blocks until a frame pair or a stitched image has been queued on any enabled stream since its last `DSC_OK` return, the device leaves the running state, or `timeout_ms` expires (`DSC_TIMEOUT`). What the next read returns depends on the configured FIFO mode and how far the reader has fallen behind. Call it from one thread; it may run concurrently with `dsc_wait_imu()`.
 - `dsc_available_frames()` counts queued pairs. `dsc_available_stereo_frames()` counts queued stitched images. Both are snapshots and also return zero when capture is idle or has failed. Check the getter's return value to distinguish these cases.
 - Each image occupies `width × height × 3 / 2` bytes. After a successful read, call `free(left.data)` and `free(right.data)` for a pair, or `free(image.data)` for a stitched image.
 

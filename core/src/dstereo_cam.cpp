@@ -47,9 +47,13 @@ static dsc_err_t to_err(Status st)
     return DSC_HW_ERROR;
 }
 
-// Edge-triggered "new data queued" ledger of one stream kind, read by dsc_wait_frames() / dsc_wait_imu().
-// 一种流的“有新数据入队”边沿台账，由 dsc_wait_frames() / dsc_wait_imu() 读取。
+// One stream kind's "new data queued" ledger. Frames and IMU have separate ledgers so
+// their waiters do not wake each other; each wait function has at most one waiter.
+// 一种流的“有新数据入队”台账。帧与 IMU 各自有独立台账，等待者互不唤醒；
+// 每个等待接口同一时间最多一个等待者。
 struct Arrival {
+    std::mutex mtx;
+    std::condition_variable cv;
     uint64_t count = 0;   // bumped by the producer each time it queues data 生产者每次入队后递增
     uint64_t seen = 0;    // value of count at the last DSC_OK return of a waiter 上次等待成功时的 count
 };
@@ -87,13 +91,6 @@ struct dsc_device_s {
 
     std::unique_ptr<base::Fifo<dsc_imu_packet_t>> imu_fifo;
 
-    // Guards the arrival ledgers; producers take it only around the increment, waiters only inside wait_arrival().
-    // 保护到达台账；生产者只在递增时持有，等待者只在 wait_arrival() 内持有。
-    std::mutex              wait_mtx;
-    std::condition_variable wait_cv;
-    Arrival                 frame_arrival;
-    Arrival                 imu_arrival;
-
     std::thread              camera_thread;
     std::thread              imu_thread;
     // With an IMU, wait for a batch ending in FSYNC before starting camera capture.
@@ -102,6 +99,8 @@ struct dsc_device_s {
     // Runtime faults stay latched until deinit().
     // 运行中的故障状态保留到 deinit()。
     std::atomic<Status>      state{Status::ThreadClosed};
+    Arrival                  frame_arrival;
+    Arrival                  imu_arrival;
 
     // The camera and IMU threads share the timestamp tracker.
     // 相机和 IMU 线程共用时间戳跟踪器。
@@ -166,11 +165,25 @@ static std::pair<double*, double*> frame_extrinsics(StereoImuModel &cal, dsc_ref
 
 // Record one arrival and wake the waiters. Called by the worker threads; never takes dev->mtx.
 // 记录一次到达并唤醒等待者。由工作线程调用；不获取 dev->mtx。
-static void notify_arrival(dsc_device_t *dev, Arrival &arrival)
+static void notify_arrival(Arrival &arrival)
 {
-    std::lock_guard<std::mutex> lock(dev->wait_mtx);
-    ++arrival.count;
-    dev->wait_cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(arrival.mtx);
+        ++arrival.count;
+    }
+    arrival.cv.notify_all();
+}
+
+// Wake both streams' waiters after a state change. Locking each mutex pairs with
+// the waiters' predicate, so a stop or fault cannot slip in before the sleep.
+// 状态变化后唤醒两路等待者。分别持锁与等待者的谓词配对，停止或故障不会
+// 恰好插到等待者检查谓词和入睡之间。
+static void wake_waiters(dsc_device_t *dev)
+{
+    {std::lock_guard<std::mutex> lock(dev->frame_arrival.mtx);}
+    {std::lock_guard<std::mutex> lock(dev->imu_arrival.mtx);}
+    dev->frame_arrival.cv.notify_all();
+    dev->imu_arrival.cv.notify_all();
 }
 
 // Latch a fault or a failed start and wake the waiters, the same way stop_locked() does.
@@ -178,8 +191,7 @@ static void notify_arrival(dsc_device_t *dev, Arrival &arrival)
 static void latch_state(dsc_device_t *dev, Status st)
 {
     dev->state.store(st);
-    {std::lock_guard<std::mutex> lock(dev->wait_mtx);}
-    dev->wait_cv.notify_all();
+    wake_waiters(dev);
 }
 
 static void imu_thread_func(dsc_device_t *dev)
@@ -195,7 +207,10 @@ static void imu_thread_func(dsc_device_t *dev)
 
         std::size_t n = 0;
         Status st = dev->imu->read(raw, 128, &n);
-        if(st != Status::Ok || n == 0) { usleep(1000); continue; }
+        // An empty FIFO is normal; a bus/FIFO error is terminal and must wake waiters.
+        // FIFO 为空属正常；总线或 FIFO 读取错误是终态，必须唤醒等待者。
+        if(st != Status::Ok){latch_state(dev, st);return ;}
+        if(n == 0) { usleep(1000); continue; }
 
         if(!camera_released){
             if(raw[n - 1].is_fsync){
@@ -232,7 +247,7 @@ static void imu_thread_func(dsc_device_t *dev)
         }
         // One wake-up per read() batch, whether the waiter drains the batch in one call or loops.
         // 每次 read() 批次只唤醒一次；等待者一次取空整批或循环取都由它自己决定。
-        if(queued)notify_arrival(dev, dev->imu_arrival);
+        if(queued)notify_arrival(dev->imu_arrival);
         if(dev->state.load() != Status::Ok)break;
     }
 }
@@ -499,7 +514,7 @@ static void camera_thread_func(dsc_device_t *dev)
                 if(!stereo_queued)
                     free_image(combined);
             }
-            if(queued)notify_arrival(dev, dev->frame_arrival);
+            if(queued)notify_arrival(dev->frame_arrival);
         }
     }
 }
@@ -510,10 +525,7 @@ static void stop_locked(dsc_device_t *dev)
 {
     Status expected = Status::Ok;
     dev->state.compare_exchange_strong(expected, Status::ThreadClosed);
-    // Pair the state change with the waiters' predicate so no waiter sleeps through a stop.
-    // 状态变化与等待者的谓词配对，保证没有等待者睡过一次停止。
-    {std::lock_guard<std::mutex> lock(dev->wait_mtx);}
-    dev->wait_cv.notify_all();
+    wake_waiters(dev);
 
     if(!dev->camera_thread.joinable() && !dev->imu_thread.joinable())return;
     if(dev->camera_thread.joinable())dev->camera_thread.join();
@@ -522,21 +534,30 @@ static void stop_locked(dsc_device_t *dev)
     if(dev->imu)dev->imu->stop();
 }
 
+// Map a non-running state for the wait APIs. A latched Status::Timeout is a terminal
+// fault, never the ordinary "no arrival within timeout_ms" deadline.
+// 等待接口对非运行态的映射。锁存的 Status::Timeout 是终态故障，绝不能被当成
+// 普通的“timeout_ms 内没有到达”。
+static dsc_err_t wait_state_err(Status st)
+{
+    return st == Status::Timeout ? DSC_HW_ERROR : to_err(st);
+}
+
 // Block until the stream posts a new arrival, the device leaves the running state, or the timeout expires.
-// Only wait_mtx is held (never dev->mtx), so dsc_stop() and the getters stay callable while waiting.
-// 阻塞到该流有新到达、设备离开运行态或超时为止。只持有 wait_mtx（从不持 dev->mtx），
+// Only the arrival's own mutex is held (never dev->mtx), so dsc_stop() and the getters stay callable while waiting.
+// 阻塞到该流有新到达、设备离开运行态或超时为止。只持有该台账自己的互斥锁（从不持 dev->mtx），
 // 因此等待期间 dsc_stop() 和各取数接口仍可调用。
 static dsc_err_t wait_arrival(
     dsc_device_t *dev,
     uint32_t timeout_ms,
     Arrival &arrival)
 {
-    std::unique_lock<std::mutex> lock(dev->wait_mtx);
-    if(const Status st = dev->state.load(); st != Status::Ok)return to_err(st);
-    const bool arrived = dev->wait_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]{
+    std::unique_lock<std::mutex> lock(arrival.mtx);
+    if(const Status st = dev->state.load(); st != Status::Ok)return wait_state_err(st);
+    const bool arrived = arrival.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]{
         return dev->state.load() != Status::Ok || arrival.count != arrival.seen;
     });
-    if(const Status st = dev->state.load(); st != Status::Ok)return to_err(st);
+    if(const Status st = dev->state.load(); st != Status::Ok)return wait_state_err(st);
     if(!arrived)return DSC_TIMEOUT;
     arrival.seen = arrival.count;
     return DSC_OK;
@@ -749,9 +770,14 @@ dsc_err_t dsc_start(
 
     dev->camera_on = false;
     {
-        std::lock_guard<std::mutex> lock(dev->wait_mtx);
-        dev->frame_arrival = {};
-        dev->imu_arrival = {};
+        std::lock_guard<std::mutex> lock(dev->frame_arrival.mtx);
+        dev->frame_arrival.count = 0;
+        dev->frame_arrival.seen = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(dev->imu_arrival.mtx);
+        dev->imu_arrival.count = 0;
+        dev->imu_arrival.seen = 0;
     }
     dev->state.store(Status::Ok);
 
