@@ -477,18 +477,22 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
 
     /* P0/C2 phase servo: measure the first frame's exposure-start phase and
        re-open with a recalibrated anchor latency L = (phi - sm - adj) mod 100 ms
-       until the phase lands on the target (|residual| <= 0.6 ms). The first open
+       until the phase lands on the target (|residual| <= 0.5 ms). The first open
        uses the configured seed latency (-1 = auto: measure the legacy-centered
        open); the in-process warm re-open latches ~5.6 ms earlier than a cold
        open, so one recalibration usually lands home (board-measured 5-142 us).
        The converged open stays initialized for the node to start later.
        P0/C2 相位伺服：测首帧曝光起点相位，按 L = (φ − sm − adj) mod 100ms
-       重校准锚延迟后重开，直至相位落靶（|残差| ≤ 50µs，配合 +250µs 目标
+       重校准锚延迟后重开，直至相位落靶（|残差| ≤ 500µs，配合 +250µs 目标
        使曝光起点恒落 100ms 格点之后、贴近雷达首点 +246µs 均值）。首次
        开流用配置的延迟初值（−1=自动：对原居中开流测量）；进程内温再开
        比冷开锁存早 ~5.6ms，板端实测残差带 5–142µs（旧 0.6ms 判据下提前
-       停；50µs 判据下可能多跑一轮 warm-warm，压不进时按设计在 6 次耗尽后
-       保持最后相位）。收敛后的开流保持已初始化状态，由节点后续 start。 */
+       停）。判据取 500µs 而非原 50µs：C1 已裁决驱动拒绝一切运行时相位
+       改写、逐开流重抽无法原位修正，50µs 纯靠抽签（E0 实测量 2/10 会话
+       耗尽 6 次仍 >50µs → 会话误差达 0.3–0.8ms）；500µs 配合雷达格内
+       ±250µs 抖动把任何会话的图-雷达戳差封顶 ~0.75ms（目标 <1ms），且
+       所有已观测开流链在 6 轮内必中。收敛后的开流保持已初始化状态，由
+       节点后续 start。 */
     const bool use_native = cfg.native_enable;
     const uint32_t mw = use_native ? cfg.native_output_width  : cfg.rectify_output_width;
     const uint32_t mh = use_native ? cfg.native_output_height : cfg.rectify_output_height;
@@ -496,25 +500,63 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
     std::vector<uint8_t> muv(static_cast<std::size_t>(mw) * mh / 2U);
 
     constexpr long long kGridUs = 100000LL;
-    constexpr long long kConvergeUs = 50LL;
+    /* Acceptance bar for the landing phase. C1 (pps_r0, R1/R3) proved the
+       closed-source vin driver rejects every runtime LPWM rewrite (dynamic
+       ex-attr, static mid-stream and static after stop all -10) and the
+       trigger anchor latches once at open: the per-reopen draw can NOT be
+       corrected in-place -- a same-open nudge attempt on the live handle is
+       rejected by the driver (E0-fix, 2026-12-28). The bar is therefore the
+       minimum per-session resid that still meets the sync goal: with the
+       lidar's within-slot stamp wobble of +-250 us, |resid| <= 500 us bounds
+       every session's img-lidar delta to ~0.75 ms max (goal: < 1 ms). A draw
+       inside +-500 us lands with ~27% chance per attempt (52 draws observed
+       across E0/fix/acc500 matrices), so the attempt cap -- not this bar --
+       sets the residual risk of a >1 ms session (50 us demanded luck of the
+       draw; 500 us is hit in a few attempts almost always).
+       收敛判据。C1（pps_r0，R1/R3）实证闭源 vin 驱动拒绝一切运行时 LPWM 改写
+       （动态 ex-attr、静态流中、静态停流后全部 -10），触发锚点仅在 open 时
+       一次性锁存：逐开流重抽无法原位修正——同开流微调在活句柄上被驱动拒绝
+       （E0-fix，2026-12-28）。故此判据取满足同步目标的最小会话残差：雷达
+       格内戳抖动 ±250µs，|残差| ≤ 500µs 即把任何会话的图-雷达戳差封顶在
+       ~0.75ms（目标 <1ms）。±500µs 内的签每轮约 27% 概率出现（E0/fix/acc500
+       三矩阵共 52 签观测），>1ms 会话的残余风险由轮次上限（而非本判据）
+       决定（50µs 靠运气，500µs 几乎总在数轮内被签中）。 */
+    constexpr long long kConvergeUs = 500LL;
     /* Measured per-open latency L can class-flip on every reopen (cold ~46.7 ms
        -> transitional ~45.3 ms -> warm fixed point ~41.4 ms), so a single
-       re-seed may land in a new class and need another round. Six attempts
-       cover the observed chains plus margin. */
-    constexpr int kMaxAttempts = 6;
+       re-seed may land in a new class and need another round. Empirically the
+       per-open anchor drift draws ~+-1.3 ms (modal) and hits inside +-500 us
+       with ~27% probability per attempt; 6 attempts left a real miss tail
+       (acc500 matrix: run 8 exhausted 6/6 with a 1.38 ms session error, i.e.
+       the >1 ms complaint reproduced). 16 attempts shrink the all-miss tail to
+       ~1%; each attempt costs ~3 s (open -> measure -> deinit), and only
+       unlucky boots pay for the extra rounds -- the first-hit stop stays.
+       每次开流的锚延迟 L 可能在重开时跳档（冷开 ~46.7ms → 过渡 ~45.3ms →
+       温稳定点 ~41.4ms），一次重接种可能落进新档而需要再补一轮。实测每次
+       开流的锚漂移抽签以 ~±1.3ms 为众数，单签命中 ±500µs 概率 ~27%；6 轮
+       存在真实失手尾（acc500 矩阵 run 8 六签全失，会话误差 1.38ms，即用户
+       报障的 >1ms 复现）。16 轮把全失手尾巴压到 ~1%；每轮约 3s（开流→测量
+       →反初始化），正常开机会话不受影响（首签命中即停），只有霉运开机才
+       多付额外轮次。 */
+    constexpr int kMaxAttempts = 16;
     const long long target = (cfg.grid_phase_us % kGridUs + kGridUs) % kGridUs;
     int64_t latency = cfg.grid_latency_us;
     long long resid = kGridUs;
-    for(int attempt = 0; attempt < kMaxAttempts; attempt++){
-        if(attempt > 0){
-            st = init_pass(cfg, native_cal, rectify_cal, target, latency);
-            if(st != Status::Ok){
-                printf("[grid-lock] servo attempt=%d reopen failed (rc=%d)\n",
-                       attempt, static_cast<int>(st));
-                fflush(stdout);
-                return st;
-            }
-        }
+
+    /* Start the live open, pull one frame and measure its exposure-start
+       phase; then stop. Also re-anchor the wall-epoch shift on that measured
+       frame (exact boot-epoch -> wall latch mapping, one pipeline latency
+       after the trigger: ~115-140 ms on the board). Outputs the measured
+       phase, its signed residual against the target and the implied true
+       anchor latency L_true = (phi - sm - adj) mod 100 ms; the caller feeds
+       L_true back as the next latency. Used by the reopen lottery below.
+       启动活开流、取一帧测其曝光起点相位后停止；并在该被测帧上重锚墙上纪元
+       平移（精确的开机纪元→墙上门闩映射，晚触发一个流水线延迟：板端约
+       115–140ms）。输出实测相位、对目标的带符号残差与隐含真锚延迟
+       L_true = (φ − sm − adj) mod 100ms；调用方把 L_true 回喂为下一延迟。
+       供下方重开抽签使用。 */
+    auto measure_open = [&](long long *phi_out, long long *resid_out,
+                            long long *l_true_out) -> Status {
         if(start(CamIndex::Left) != Status::Ok)
             return Status::HwError;
         uint64_t trig_ns = 0, ts_ns = 0;
@@ -524,25 +566,17 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
                                     &ts_ns, &trig_ns, 2000);
         stop();
         if(fr != Status::Ok){
-            printf("[grid-lock] servo attempt=%d measure failed (rc=%d)\n",
-                   attempt, static_cast<int>(fr));
+            printf("[grid-lock] servo measure failed (rc=%d)\n",
+                   static_cast<int>(fr));
             fflush(stdout);
             return fr;
         }
         const long long phi = static_cast<long long>(trig_ns / 1000ULL) % kGridUs;
         const long long sm  = vin_last_setattr_mod_rx0_us();
         const long long adj = vin_last_grid_adj_rx0_us();
-        latency = ((phi - sm - adj) % kGridUs + kGridUs) % kGridUs;
-        resid = ((phi - target) % kGridUs + kGridUs) % kGridUs;
-        if(resid > kGridUs / 2LL)resid -= kGridUs;
-        /* phi = measured exposure-start phase; resid = phi - target (signed);
-           next_latency = anchor law output L for the NEXT open (phi - sm - adj)
-           mod 100ms; the rx lines print the L the current open used. */
-        printf("[grid-lock] servo attempt=%d phase=%lldus resid=%+lldus"
-               " target=%lldus next_latency=%lldus -> %s\n",
-               attempt, phi, resid, (long long)target, (long long)latency,
-               (resid < 0 ? -resid : resid) <= kConvergeUs ? "converged" : "reopen");
-        fflush(stdout);
+        const long long l_true = ((phi - sm - adj) % kGridUs + kGridUs) % kGridUs;
+        long long r = ((phi - target) % kGridUs + kGridUs) % kGridUs;
+        if(r > kGridUs / 2LL)r -= kGridUs;
         /* Calibrate the wall-epoch shift on the measured frame itself. The
            anchor law gives exposure_wall = sw + L + adj + n*100 ms for the
            n-th frame after set_attr; the mod form L alone cannot tell n, and
@@ -591,7 +625,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
                 const long long v = atoll(wrap_env);
                 if(v >= 0)age_wrap_us = v;
             }
-            long long age_us = (now_us - sw - latency - adj) % kGridUs;
+            long long age_us = (now_us - sw - l_true - adj) % kGridUs;
             if(age_us < 0)age_us += kGridUs;
             age_us += age_wrap_us;
             impl_->wall_offset_ns =
@@ -600,11 +634,40 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
             if(std::getenv("DSC_SERVO_DBG") != nullptr){
                 printf("[servo-dbg] trig=%lluus now=%lldus sw=%lldus L+adj=%lldus age=%lldus(%lld+wrap) D=%lldns\n",
                        (unsigned long long)(trig_ns / 1000ULL), now_us, sw,
-                       latency + adj, age_us, age_us - age_wrap_us,
-                       impl_->wall_offset_ns);
+                       l_true + adj, age_us, age_us - age_wrap_us,
+                       (long long)impl_->wall_offset_ns);
                 fflush(stdout);
             }
         }
+        if(phi_out)*phi_out = phi;
+        if(resid_out)*resid_out = r;
+        if(l_true_out)*l_true_out = l_true;
+        return Status::Ok;
+    };
+
+    for(int attempt = 0; attempt < kMaxAttempts; attempt++){
+        if(attempt > 0){
+            st = init_pass(cfg, native_cal, rectify_cal, target, latency);
+            if(st != Status::Ok){
+                printf("[grid-lock] servo attempt=%d reopen failed (rc=%d)\n",
+                       attempt, static_cast<int>(st));
+                fflush(stdout);
+                return st;
+            }
+        }
+        long long phi = 0, l_true = 0;
+        const Status ms = measure_open(&phi, &resid, &l_true);
+        if(ms != Status::Ok)
+            return ms;
+        latency = l_true;
+        /* phi = measured exposure-start phase; resid = phi - target (signed);
+           next_latency = anchor law output L for the NEXT open (phi - sm - adj)
+           mod 100ms; the rx lines print the L the current open used. */
+        printf("[grid-lock] servo attempt=%d phase=%lldus resid=%+lldus"
+               " target=%lldus next_latency=%lldus -> %s\n",
+               attempt, phi, resid, (long long)target, (long long)latency,
+               (resid < 0 ? -resid : resid) <= kConvergeUs ? "converged" : "reopen");
+        fflush(stdout);
         if((resid < 0 ? -resid : resid) <= kConvergeUs)
             break;
         if(attempt < kMaxAttempts - 1)

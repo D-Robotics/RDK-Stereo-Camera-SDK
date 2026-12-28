@@ -28,9 +28,13 @@ long long vin_last_setattr_mod_rx0_us(void){ return g_vin_setattr_mod_rx0; }
 long long vin_last_grid_adj_rx0_us(void){ return g_vin_grid_adj_rx0; }
 long long vin_last_setattr_full_rx0_us(void){ return g_vin_setattr_full_rx0; }
 
-int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
-             uint32_t width, uint32_t height, uint32_t fps, uint32_t vin_chn,
-             int64_t grid_phase_us, int64_t grid_latency_us)
+/* Apply the full vin attribute set (node attr + ichn/ochn + buffer pool) to an
+   OPEN vin handle, freshly opened by vin_open. 把全套 vin 属性（节点属性 +
+   ichn/ochn + 缓冲池）施加到 vin_open 刚打开的 vin 句柄上。 */
+static int vin_apply_attrs(hbn_vnode_handle_t vin, int mipi_rx,
+                           uint32_t width, uint32_t height, uint32_t fps,
+                           uint32_t vin_chn, int64_t grid_phase_us,
+                           int64_t grid_latency_us)
 {
     /* Use whole-microsecond periods to match the IMU FSYNC tracker. The phase centers
        the 1 ms pulse and accounts for rounding, so the 1 Hz retrigger falls between
@@ -72,10 +76,7 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
         },
     };
 
-    if (hbn_vnode_open(HB_VIN, (uint32_t)mipi_rx, AUTO_ALLOC_ID, vin) != 0) {
-        *vin = 0;
-        return -1;
-    }
+    /* The vin handle is already open (opened by vin_open). 句柄已由 vin_open 打开。 */
 
     /* Stamp the set_attr anchor unconditionally: the in-process servo calibrates
        the anchor latency L from it even for opens made without a correction.
@@ -165,9 +166,9 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
         },
     };
 
-    if (hbn_vnode_set_attr(*vin, &node) != 0 ||
-        hbn_vnode_set_ichn_attr(*vin, 0, &ichn) != 0 ||
-        hbn_vnode_set_ochn_attr(*vin, vin_chn, &ochn) != 0)
+    if (hbn_vnode_set_attr(vin, &node) != 0 ||
+        hbn_vnode_set_ichn_attr(vin, 0, &ichn) != 0 ||
+        hbn_vnode_set_ochn_attr(vin, vin_chn, &ochn) != 0)
         return -1;
 
     hbn_buf_alloc_attr_t alloc = {
@@ -177,7 +178,19 @@ int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
                  HB_MEM_USAGE_CPU_WRITE_OFTEN |
                  HB_MEM_USAGE_CACHED,
     };
-    if (hbn_vnode_set_ochn_buf_attr(*vin, vin_chn, &alloc) != 0)
+    if (hbn_vnode_set_ochn_buf_attr(vin, vin_chn, &alloc) != 0)
         return -1;
     return 0;
+}
+
+int vin_open(hbn_vnode_handle_t *vin, int mipi_rx,
+             uint32_t width, uint32_t height, uint32_t fps, uint32_t vin_chn,
+             int64_t grid_phase_us, int64_t grid_latency_us)
+{
+    if (hbn_vnode_open(HB_VIN, (uint32_t)mipi_rx, AUTO_ALLOC_ID, vin) != 0) {
+        *vin = 0;
+        return -1;
+    }
+    return vin_apply_attrs(*vin, mipi_rx, width, height, fps, vin_chn,
+                           grid_phase_us, grid_latency_us);
 }
