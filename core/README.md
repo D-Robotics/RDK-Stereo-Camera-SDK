@@ -200,7 +200,7 @@ Errors are returned as `dsc_err_t`:
 | `DSC_UNSUPPORTED` | Unsupported configuration or operation |
 | `DSC_NOT_FOUND` | Stereo sensors not found or required calibration not recognized |
 | `DSC_HW_ERROR` | Hardware or I/O error |
-| `DSC_TIMEOUT` | A non-blocking read found an empty queue. Try again later. |
+| `DSC_TIMEOUT` | A non-blocking read found an empty queue, or a wait call reached its deadline. Try again later. |
 | `DSC_THREAD_CLOSED` | Capture has not started or has stopped |
 
 Normal call order: `dsc_create()` → `dsc_init()` → `dsc_start()` → read data → `dsc_stop()` → `dsc_deinit()` → `dsc_destroy()`.
@@ -270,6 +270,7 @@ typedef struct dsc_image_nv12_s{
     uint8_t *data;        /* Y plane followed by interleaved UV; release with free() */
     uint32_t width, height;
     uint64_t timestamp_ns;
+    uint64_t sys_timestamp_ns;
 }dsc_image_nv12_t;
 ```
 
@@ -289,6 +290,7 @@ dsc_err_t dsc_get_frame_nv12(
     dsc_image_nv12_t *image_left, dsc_image_nv12_t *image_right);
 dsc_err_t dsc_get_stereo_frame_nv12(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t *image);
+dsc_err_t dsc_wait_frames(dsc_device_t *dev, uint32_t timeout_ms);
 ```
 
 Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enabling stitching keeps the separate images available. Frame pairs and stitched images have independent queues. Reading one does not remove an item from the other.
@@ -296,6 +298,7 @@ Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enablin
 **Reading and freeing buffers**
 
 - Both getters are non-blocking. During capture, an empty queue returns `DSC_TIMEOUT`. A disabled stream or a request for a stitched image when stitching is off returns `DSC_PARAM_ERROR`. Use the output buffers only after `DSC_OK`.
+- To wait instead of polling, call `dsc_wait_frames()`. It blocks until a frame pair or a stitched image has been queued on any enabled stream since its last `DSC_OK` return, the device leaves the running state, or `timeout_ms` expires (`DSC_TIMEOUT`). What the next read returns depends on the configured FIFO mode and how far the reader has fallen behind. Call it from one thread; it may run concurrently with `dsc_wait_imu()`.
 - `dsc_available_frames()` counts queued pairs. `dsc_available_stereo_frames()` counts queued stitched images. Both are snapshots and also return zero when capture is idle or has failed. Check the getter's return value to distinguish these cases.
 - Each image occupies `width × height × 3 / 2` bytes. After a successful read, call `free(left.data)` and `free(right.data)` for a pair, or `free(image.data)` for a stitched image.
 
@@ -314,6 +317,8 @@ Set `vflow_type` to `DSC_VFLOW_TYPE_NATIVE` or `DSC_VFLOW_TYPE_RECTIFY`. Enablin
 
 Each eye has its own `timestamp_ns`. The SDK estimates mid-exposure as the midpoint between the LPWM trigger edge and the frame start. If the frame start is not later than the trigger, it uses the trigger time. If the trigger time is invalid, frame reads return `DSC_HW_ERROR`. The timestamp of a stitched image is the midpoint of the two eye timestamps.
 
+`sys_timestamp_ns` is the kernel `CLOCK_REALTIME` reading for the same instant as `timestamp_ns`, taken from the kernel clock pair the frame driver reports at frame completion, so it carries no arrival latency. `sys_timestamp_ns - timestamp_ns` maps the camera clock (shared by images and IMU) onto the system clock. The kernel pair of a stitched image is the midpoint of both eyes when both carry one. The field is 0 when the platform does not report the kernel clock or the frame's clock pair is unusable; do not map in that case. On RDK X5 the first frame of each eye after `dsc_start()` is discarded, because its kernel timestamps do not match its hardware timestamp.
+
 ### 4.6 Reading IMU Data
 
 ```c
@@ -329,13 +334,14 @@ typedef struct dsc_imu_packet_s{
 ```c
 size_t    dsc_available_imu(dsc_device_t *dev);
 dsc_err_t dsc_get_imu_packet(dsc_device_t *dev, dsc_imu_packet_t *out);
+dsc_err_t dsc_wait_imu(dsc_device_t *dev, uint32_t timeout_ms);
 const char *dsc_get_imu_name(dsc_device_t *dev);
 const char *dsc_get_imu_info(dsc_device_t *dev);
 ```
 
 After initialization, use `dsc_get_imu_name()` to check for an IMU. Both it and `dsc_get_imu_info()` return static strings that you must not free. Both return `NULL` if no IMU was detected.
 
-`dsc_available_imu()` counts queued packets. During capture, `dsc_get_imu_packet()` returns immediately with `DSC_TIMEOUT` for an empty queue or `DSC_PARAM_ERROR` if no IMU is available.
+`dsc_available_imu()` counts queued packets. During capture, `dsc_get_imu_packet()` returns immediately with `DSC_TIMEOUT` for an empty queue or `DSC_PARAM_ERROR` if no IMU is available. `dsc_wait_imu()` blocks until a batch of packets has been queued, the device leaves the running state, or `timeout_ms` expires; one wake-up may cover several packets, so drain with `dsc_get_imu_packet()` until it returns `DSC_TIMEOUT`.
 
 **IMU timestamps**
 

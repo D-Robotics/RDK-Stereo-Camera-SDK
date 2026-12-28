@@ -18,6 +18,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -40,10 +41,15 @@ namespace
 constexpr int kImageQosDepth = 10;
 constexpr int kImuQosDepth = 400;
 constexpr std::size_t kStreams = 2;
-constexpr std::chrono::milliseconds kCameraPeriod(1);
-constexpr std::chrono::milliseconds kImuPeriod(2);
-// Camera stamps share the IMU clock offset; frames wait this long for the IMU anchor.
+// Upper bound of one blocking wait in the worker threads: a device that stops producing
+// is noticed within this time, and shutdown joins within it too.
+// 工作线程单次阻塞等待的上限：设备停止出流最迟在此时间内被发现，退出时 join 也最迟等这么久。
+constexpr std::uint32_t kWaitTimeoutMs = 100;
+// Only used when the library reports no kernel clock pair: camera stamps then share the
+// IMU arrival-time offset, and frames wait this long for the IMU anchor.
 constexpr std::chrono::seconds kAnchorWait(2);
+// Consecutive frames without a kernel clock pair before the node rules the kernel anchor out.
+constexpr std::uint32_t kNoKernelPairFrames = 3;
 
 const char kNodeName[] = "dstereo_cam";
 
@@ -268,14 +274,20 @@ private:
 
   void camera_callback();
   void imu_callback();
-  void publish_imu(const dsc_imu_packet_t & packet);
+  // Block on the library until frames (frames = true) or IMU packets arrive, then run the callback.
+  // 阻塞在库上直到有帧（frames = true）或 IMU 数据包到达，再调用对应的回调。
+  void stream_loop(bool frames);
+  void publish_imu(const dsc_imu_packet_t & packet, int64_t offset_ns);
   void publish_stream(Stream & stream);
   void release_stream(Stream & stream);
 
   sensor_msgs::msg::CameraInfo camera_info_for(
     const Stream & stream, bool left_eye, const rclcpp::Time & stamp) const;
 
-  rclcpp::Time device_stamp(uint64_t device_nanoseconds);
+  rclcpp::Time device_stamp(uint64_t device_nanoseconds) const;
+  void anchor_on_arrival(uint64_t device_nanoseconds);
+  void refine_stamp_offset(const dsc_image_nv12_t & frame);
+  bool within_anchor_wait() const;
 
   std::string device_model_;
   std::string eeprom_file_;
@@ -295,9 +307,15 @@ private:
   bool native_calibration_valid_ = false;
   bool rectify_calibration_valid_ = false;
 
-  std::once_flag stamp_offset_once_;
-  int64_t stamp_offset_ns_ = 0;
+  // Offset writers (camera and IMU threads) hold offset_mutex_; readers load lock-free.
+  // Every stamp is device time plus this.
+  // 写方（相机线程与 IMU 线程）持 offset_mutex_，读方无锁读取；所有时间戳都是设备时间加此偏移。
+  std::mutex offset_mutex_;
+  std::atomic<int64_t> stamp_offset_ns_{0};
   std::atomic<bool> time_anchored_{false};
+  // False once the frames turned out to carry no kernel clock pair.
+  std::atomic<bool> has_kernel_stamp_{true};
+  std::uint32_t frames_without_kernel_pair_ = 0;
   std::vector<dsc_imu_packet_t> imu_batch_;
   std::chrono::steady_clock::time_point start_tp_;
 
@@ -305,9 +323,9 @@ private:
 
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_publisher_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> tf_broadcaster_;
-  rclcpp::TimerBase::SharedPtr camera_timer_;
-  rclcpp::CallbackGroup::SharedPtr imu_group_;
-  rclcpp::TimerBase::SharedPtr imu_timer_;
+  std::thread camera_thread_;
+  std::thread imu_thread_;
+  std::atomic<bool> running_{false};
 };
 
 DstereoCamNode::DstereoCamNode()
@@ -565,13 +583,62 @@ void DstereoCamNode::publish_static_transforms()
   tf_broadcaster_->sendTransform(transforms);
 }
 
-rclcpp::Time DstereoCamNode::device_stamp(uint64_t device_nanoseconds)
+rclcpp::Time DstereoCamNode::device_stamp(uint64_t device_nanoseconds) const
 {
-  std::call_once(stamp_offset_once_, [this, device_nanoseconds]() {
-    stamp_offset_ns_ = now().nanoseconds() - static_cast<int64_t>(device_nanoseconds);
+  return rclcpp::Time(
+    static_cast<int64_t>(device_nanoseconds) + stamp_offset_ns_.load(std::memory_order_acquire));
+}
+
+void DstereoCamNode::anchor_on_arrival(uint64_t device_nanoseconds)
+{
+  // Arrival-time anchor, used only when the frames carry no kernel clock pair: the age of
+  // the newest sample is then the only lag the stamps carry. 到达时刻锚定，仅在帧不带
+  // 内核钟对时使用；此时时间戳含有的延迟只有最新采样距到达时刻的时差。
+  std::lock_guard<std::mutex> lock(offset_mutex_);
+  if (time_anchored_.load(std::memory_order_acquire)) {
+    return;
+  }
+  stamp_offset_ns_.store(
+    now().nanoseconds() - static_cast<int64_t>(device_nanoseconds), std::memory_order_release);
+  time_anchored_.store(true, std::memory_order_release);
+  RCLCPP_INFO(get_logger(), "clock offset anchored on arrival time");
+}
+
+void DstereoCamNode::refine_stamp_offset(const dsc_image_nv12_t & frame)
+{
+  const int64_t candidate =
+    static_cast<int64_t>(frame.sys_timestamp_ns) - static_cast<int64_t>(frame.timestamp_ns);
+  std::lock_guard<std::mutex> lock(offset_mutex_);
+  if (!time_anchored_.load(std::memory_order_acquire)) {
+    // A frame with a pair proves the library reports them, even after a pairless start.
+    // 带时钟对的帧说明库会上报，即使开头几帧没有。
+    has_kernel_stamp_.store(true, std::memory_order_release);
+    stamp_offset_ns_.store(candidate, std::memory_order_release);
     time_anchored_.store(true, std::memory_order_release);
-  });
-  return rclcpp::Time(static_cast<int64_t>(device_nanoseconds) + stamp_offset_ns_);
+    RCLCPP_INFO_ONCE(
+      get_logger(), "clock offset anchored on the kernel clock pair reported with frames");
+    return;
+  }
+  if (!has_kernel_stamp_.load(std::memory_order_acquire)) {
+    return;
+  }
+  // The kernel reads its clock a few microseconds after the hardware latches tv and never
+  // before, so the smallest difference seen so far is the closest to the true clock offset.
+  // 内核读钟总是晚于硬件锁存 tv 几微秒、不会更早，因此见到的最小差值最接近真实钟差。
+  const int64_t current = stamp_offset_ns_.load(std::memory_order_acquire);
+  if (candidate >= current) {
+    return;
+  }
+  stamp_offset_ns_.store(candidate, std::memory_order_release);
+  if (within_anchor_wait()) {
+    RCLCPP_INFO(get_logger(), "clock offset lowered by %lld ns",
+      static_cast<long long>(current - candidate));
+  }
+}
+
+bool DstereoCamNode::within_anchor_wait() const
+{
+  return std::chrono::steady_clock::now() - start_tp_ < kAnchorWait;
 }
 
 void DstereoCamNode::release_stream(Stream & stream)
@@ -616,6 +683,28 @@ sensor_msgs::msg::CameraInfo DstereoCamNode::camera_info_for(
 
 void DstereoCamNode::publish_stream(Stream & stream)
 {
+  if (stream.left.sys_timestamp_ns != 0) {
+    // With a kernel clock pair the kernel and camera clocks are read for the same instant,
+    // so their difference is the pure offset and carries no arrival latency: the first frame
+    // anchors on it, every later one may lower it. 带内核钟对时，内核钟与相机钟是同一瞬间
+    // 的读数，两者之差即纯钟差，不含到达延迟：首帧据此锚定，之后的帧只可能把它压低。
+    refine_stamp_offset(stream.left);
+  } else if (!time_anchored_.load(std::memory_order_acquire)) {
+    // One frame without a usable clock pair proves nothing; only a run of them means the
+    // library reports none. The IMU then anchors on its newest sample; frames wait for that
+    // during the startup window and anchor on their own arrival afterwards.
+    // 单帧没有可用时钟对说明不了什么；连续多帧没有才说明库不上报。此后由 IMU 以最新采样
+    // 锚定；图像在启动窗口内等它，窗口过后按自身到达时刻锚定。
+    if (++frames_without_kernel_pair_ >= kNoKernelPairFrames) {
+      has_kernel_stamp_.store(false, std::memory_order_release);
+      RCLCPP_INFO_ONCE(
+        get_logger(), "frames carry no sys_timestamp_ns; stamps anchored on arrival time");
+    }
+    if (has_kernel_stamp_.load(std::memory_order_acquire) || within_anchor_wait()) {
+      return;
+    }
+    anchor_on_arrival(stream.left.timestamp_ns);
+  }
   const rclcpp::Time stamp = device_stamp(stream.left.timestamp_ns);
 
   if (subscribed(stream.left_info_publisher)) {
@@ -641,10 +730,11 @@ void DstereoCamNode::publish_stream(Stream & stream)
 
 void DstereoCamNode::camera_callback()
 {
-  // Frames would otherwise anchor the clock offset on a FIFO-aged image.
-  if (!time_anchored_.load(std::memory_order_acquire) &&
-    std::chrono::steady_clock::now() - start_tp_ < kAnchorWait)
-  {
+  const bool anchored = time_anchored_.load(std::memory_order_acquire);
+  // Without a kernel clock pair the offset is anchored on the newest IMU sample; frames
+  // would otherwise anchor it on a FIFO-aged image. 没有内核钟对时，钟差锚定在最新 IMU
+  // 采样上；否则图像会抢先按在队列里放旧了的帧锚定。
+  if (!anchored && !has_kernel_stamp_.load(std::memory_order_acquire) && within_anchor_wait()) {
     return;
   }
 
@@ -652,8 +742,9 @@ void DstereoCamNode::camera_callback()
     if (!stream.enabled) {
       continue;
     }
-    // camera_info needs the frame stamp, so the pair is fetched for it alone.
-    const bool pair_wanted = stream.pair_wanted() || stream.info_wanted();
+    // camera_info needs the frame stamp, so the pair is fetched for it alone; the first
+    // pair also anchors the clock offset that the IMU stamps wait for.
+    const bool pair_wanted = stream.pair_wanted() || stream.info_wanted() || !anchored;
     const bool combined_wanted = stream.combined_wanted();
     if (!pair_wanted && !combined_wanted) {
       continue;
@@ -688,23 +779,36 @@ void DstereoCamNode::imu_callback()
     }
     imu_batch_.push_back(packet);
   }
-  // Anchor the clock offset on the newest sample: its age is the only lag the stamps carry.
-  if (!imu_batch_.empty()) {
-    device_stamp(imu_batch_.back().timestamp_ns);
+  if (!time_anchored_.load(std::memory_order_acquire)) {
+    // Samples before the offset is anchored cannot be mapped. With a kernel clock pair the
+    // first frame anchors within a few tens of milliseconds; without one, or when no frame
+    // shows up at all, the newest sample anchors and its age is the only lag the stamps carry.
+    // 锚定之前的采样无法换算。有内核钟对时首帧几十毫秒内就会锚定；没有内核钟对、或始终
+    // 没有帧时，用最新采样锚定，它距到达时刻的时差是时间戳唯一含有的延迟。
+    if (has_kernel_stamp_.load(std::memory_order_acquire) && within_anchor_wait()) {
+      return;
+    }
+    if (imu_batch_.empty()) {
+      return;
+    }
+    anchor_on_arrival(imu_batch_.back().timestamp_ns);
   }
+  // One offset per batch, so a lowering by the camera thread cannot reorder its samples.
+  // 每批只取一次偏移，相机线程压低偏移时不会打乱批内样本的先后。
+  const int64_t offset_ns = stamp_offset_ns_.load(std::memory_order_acquire);
   for (const auto & packet : imu_batch_) {
-    publish_imu(packet);
+    publish_imu(packet, offset_ns);
   }
 }
 
-void DstereoCamNode::publish_imu(const dsc_imu_packet_t & packet)
+void DstereoCamNode::publish_imu(const dsc_imu_packet_t & packet, int64_t offset_ns)
 {
   if (!subscribed(imu_publisher_)) {
     return;
   }
 
   sensor_msgs::msg::Imu message;
-  message.header.stamp = device_stamp(packet.timestamp_ns);
+  message.header.stamp = rclcpp::Time(static_cast<int64_t>(packet.timestamp_ns) + offset_ns);
   message.header.frame_id = kImuFrame;
   message.orientation.w = 1.0;
   message.orientation_covariance[0] = -1.0;
@@ -730,29 +834,60 @@ void DstereoCamNode::start()
   started_ = true;
   start_tp_ = std::chrono::steady_clock::now();
 
-  camera_timer_ = create_wall_timer(kCameraPeriod, [this]() {camera_callback();});
+  // Each worker blocks in the library until its stream has data, instead of polling it
+  // from a ROS timer. The executor keeps serving the node's parameter services.
+  // 每个工作线程阻塞在库里等各自的流出数据，而不是用 ROS 定时器轮询。执行器只负责节点的参数服务。
+  running_.store(true);
+  camera_thread_ = std::thread([this]() {stream_loop(true);});
   if (imu_present_) {
-    imu_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-    imu_timer_ = create_wall_timer(kImuPeriod, [this]() {imu_callback();}, imu_group_);
+    imu_thread_ = std::thread([this]() {stream_loop(false);});
+  }
+}
+
+void DstereoCamNode::stream_loop(bool frames)
+{
+  const auto wait = frames ? dsc_wait_frames : dsc_wait_imu;
+  const char * name = frames ? "frame" : "IMU";
+  while (running_.load()) {
+    const dsc_err_t error = wait(device_, kWaitTimeoutMs);
+    if (error == DSC_TIMEOUT) {
+      continue;
+    }
+    if (error != DSC_OK) {
+      // Faults stay latched until deinit(), so there is nothing to retry.
+      // 故障会保留到 deinit()，重试没有意义。
+      if (running_.load()) {
+        RCLCPP_ERROR(get_logger(), "%s stream ended: wait returned %d", name, error);
+      }
+      break;
+    }
+    if (frames) {
+      camera_callback();
+    } else {
+      imu_callback();
+    }
   }
 }
 
 DstereoCamNode::~DstereoCamNode()
 {
-  if (camera_timer_) {
-    camera_timer_->cancel();
+  running_.store(false);
+  if (started_) {
+    // Also wakes both workers, which then see the device closed and leave their loop.
+    // 同时唤醒两个工作线程，它们随即发现设备已关闭并退出循环。
+    dsc_stop(device_);
   }
-  if (imu_timer_) {
-    imu_timer_->cancel();
+  if (camera_thread_.joinable()) {
+    camera_thread_.join();
+  }
+  if (imu_thread_.joinable()) {
+    imu_thread_.join();
   }
   for (auto & stream : streams_) {
     release_stream(stream);
   }
 
   if (device_ != nullptr) {
-    if (started_) {
-      dsc_stop(device_);
-    }
     dsc_deinit(device_);
     dsc_destroy(device_);
     device_ = nullptr;

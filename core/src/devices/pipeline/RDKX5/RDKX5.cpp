@@ -115,6 +115,23 @@ uint64_t frame_ts_ns(const hbn_frame_info_t &info)
     return static_cast<uint64_t>(trigger_ns + (frame_start_ns - trigger_ns) / 2);
 }
 
+// Kernel CLOCK_REALTIME at the exposure midpoint: sys_timestamps and tv describe the same
+// instant on the kernel and hardware clocks, so their difference is the pure clock offset.
+// Only a frame start later than the trigger gives a usable pair; otherwise 0, so a frame whose
+// tv is unusable cannot poison the caller's offset with a wrong clock reading.
+// 曝光中点对应的内核实时钟时间：sys_timestamps 与 tv 描述同一时刻、分属内核钟与硬件钟，
+// 两者之差即纯钟差。只有帧起点晚于触发沿时钟对才可用，否则返回 0，tv 不可用的帧
+// 不会用错误的时钟读数污染调用方的钟差。
+uint64_t frame_sys_ts_ns(const hbn_frame_info_t &info)
+{
+    const int64_t trigger_ns = trigger_ts_ns(info);
+    const int64_t frame_start_ns = static_cast<int64_t>(info.tv.tv_sec) * 1000000000LL +
+                                   static_cast<int64_t>(info.tv.tv_usec) * 1000LL;
+    if(info.sys_timestamps == 0 || trigger_ns <= 0 || frame_start_ns <= trigger_ns)return 0;
+    return static_cast<uint64_t>(static_cast<int64_t>(info.sys_timestamps) +
+                                 static_cast<int64_t>(frame_ts_ns(info)) - frame_start_ns);
+}
+
 }
 
 struct Pipeline::Impl {
@@ -122,6 +139,12 @@ struct Pipeline::Impl {
     bool inited = false;
 
     static constexpr std::size_t kStreams = static_cast<std::size_t>(VflowType::Num);
+
+    // The first frame after start() carries kernel timestamps inconsistent with its hardware
+    // timestamp (measured on RDK X5: +9.8 ms), so it is dropped and never reaches a caller.
+    // start() 之后的第一帧，其内核时间戳与硬件时间戳不一致（X5 实测 +9.8 ms），
+    // 直接丢弃，不交给调用方。
+    bool drop_first_frame[static_cast<std::size_t>(CamIndex::Num)][kStreams] = {};
 
     struct CamHw {
         camera_handle_t    cam_fd  = 0;
@@ -453,6 +476,9 @@ Status Pipeline::start(CamIndex first)
 {
     if(!impl_->inited)
         return Status::ParamError;
+    for(auto &eye : impl_->drop_first_frame)
+        for(auto &drop : eye)
+            drop = true;
 
     const std::size_t a = static_cast<std::size_t>(first);
     const std::size_t b = static_cast<std::size_t>(
@@ -484,11 +510,12 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
                            uint32_t width, uint32_t height,
                            uint32_t y_stride, uint32_t uv_stride,
                            uint64_t *timestamp_ns,
+                           uint64_t *sys_timestamp_ns,
                            uint64_t *trigger_ns,
                            uint32_t timeout_ms)
 {
-    if(y == nullptr || uv == nullptr || timestamp_ns == nullptr || trigger_ns == nullptr ||
-       !impl_->inited)
+    if(y == nullptr || uv == nullptr || timestamp_ns == nullptr || sys_timestamp_ns == nullptr ||
+       trigger_ns == nullptr || !impl_->inited)
         return Status::ParamError;
     if(type != VflowType::Native && type != VflowType::Rectify)
         return Status::ParamError;
@@ -510,6 +537,27 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
         return Status::ParamError;
     }
 
+    if(impl_->drop_first_frame[i][s]){
+        impl_->drop_first_frame[i][s] = false;
+        // The dropped frame still hands over its trigger edge: the timestamp tracker counts IMU
+        // FSYNC packets from the first edge it is told about, so skipping it would shift every
+        // IMU stamp by one frame period.
+        // 被丢弃的帧仍交出触发沿：时间戳跟踪器从被告知的第一个沿起数 IMU FSYNC 包，
+        // 漏掉它会让所有 IMU 时间戳整体晚一个帧周期。
+        const int64_t dropped_trigger_ns = trigger_ts_ns(img.info);
+        // Without a trigger edge the caller cannot anchor the tracker and every IMU stamp would
+        // shift by one period; treat it like any other frame that has no trigger.
+        // 没有触发沿时调用方无法锚定跟踪器，所有 IMU 时间戳会整体偏一个周期；
+        // 与其他无触发沿的帧同样按硬件错误处理。
+        if(dropped_trigger_ns <= 0){
+            hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
+            return Status::HwError;
+        }
+        *trigger_ns = static_cast<uint64_t>(dropped_trigger_ns);
+        hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
+        return Status::Timeout;
+    }
+
     const int64_t trigger_value_ns = trigger_ts_ns(img.info);
     const uint64_t ts_ns = frame_ts_ns(img.info);
     if(ts_ns == 0){
@@ -525,6 +573,7 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
                img.buffer.virt_addr[1] + (std::size_t)r * img.buffer.stride, width);
 
     *timestamp_ns = ts_ns;
+    *sys_timestamp_ns = frame_sys_ts_ns(img.info);
     *trigger_ns = static_cast<uint64_t>(trigger_value_ns > 0 ? trigger_value_ns : 0);
 
     hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);

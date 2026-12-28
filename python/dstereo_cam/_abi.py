@@ -172,7 +172,8 @@ class dsc_image_nv12_t(C.Structure):
         ("data", C.POINTER(C.c_uint8)),  # tightly packed NV12, malloc'd
         ("width", C.c_uint32),
         ("height", C.c_uint32),
-        ("timestamp_ns", C.c_uint64),
+        ("timestamp_ns", C.c_uint64),  # mid-exposure on the camera clock
+        ("sys_timestamp_ns", C.c_uint64),  # CLOCK_REALTIME for the same instant; 0 if unavailable
     ]
 
 
@@ -287,6 +288,9 @@ def bind(lib):
     ]
     lib.dsc_get_stereo_frame_nv12.restype = C.c_int
 
+    lib.dsc_wait_frames.argtypes = [dsc_device_p, C.c_uint32]
+    lib.dsc_wait_frames.restype = C.c_int
+
     lib.dsc_available_imu.argtypes = [dsc_device_p]
     lib.dsc_available_imu.restype = C.c_size_t
 
@@ -295,6 +299,9 @@ def bind(lib):
         C.POINTER(dsc_imu_packet_t),
     ]
     lib.dsc_get_imu_packet.restype = C.c_int
+
+    lib.dsc_wait_imu.argtypes = [dsc_device_p, C.c_uint32]
+    lib.dsc_wait_imu.restype = C.c_int
 
     lib.dsc_get_imu_name.argtypes = [dsc_device_p]
     lib.dsc_get_imu_name.restype = C.c_char_p

@@ -137,6 +137,7 @@ When run directly, the node defaults to `device:=GS130WI`, with `none` for both 
 - **Optional IMU**: angular velocity and linear acceleration are published when the device has an IMU; `orientation` is marked unavailable following the `sensor_msgs/msg/Imu` convention.
 - **Standard interfaces**: images, camera information, inertial data and static transforms are published as standard messages; no custom message types are used.
 - **QoS**: images and `CameraInfo` use RELIABLE with a history depth of 10. The IMU uses RELIABLE with a depth of 400 samples (about 2 seconds at the default 200 Hz).
+- **Timestamps**: every `header.stamp` is the camera-clock reading mapped onto the system clock with one offset shared by images and IMU. When the frames carry the kernel clock pair (library 0.3.1 or later on RDK X5), the offset is the pure clock difference reported with the first frame, and later frames may only lower it. Without that pair the offset is anchored on the arrival time of the newest sample. Image stamps are mid-exposure estimates and IMU stamps are group-delay compensated by the SDK; the node adds no compensation of its own.
 
 Not implemented: zero-copy (`hbm_img_msgs` over shared memory), custom messages, IMU filtering, dynamic parameters, and multi-device synchronisation.
 

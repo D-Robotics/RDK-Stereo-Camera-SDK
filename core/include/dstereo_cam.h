@@ -280,6 +280,7 @@ typedef struct dsc_image_nv12_s{
     uint8_t *data; /**< SDK-allocated buffer: Y plane followed by interleaved UV; caller must free(). SDK 分配的缓冲区：Y 平面后跟交错的 UV 平面；调用方必须调用 free()。 */
     uint32_t width, height; /**< Image dimensions in pixels. 图像尺寸，单位为像素。 */
     uint64_t timestamp_ns; /**< Capture timestamp in nanoseconds, aligned to the camera clock. 采集时间戳，单位为纳秒，对齐到相机时钟。 */
+    uint64_t sys_timestamp_ns; /**< Kernel CLOCK_REALTIME in nanoseconds for the same instant as timestamp_ns, so sys_timestamp_ns - timestamp_ns maps the camera clock onto the system clock with no arrival latency; 0 when the platform reports no kernel clock or the frame's clock pair is unusable. 与 timestamp_ns 同一瞬间的内核实时钟时间戳，单位为纳秒；sys_timestamp_ns - timestamp_ns 即相机钟到系统钟的换算，不含到达延迟；平台不上报内核钟、或该帧的时钟对不可用时为 0。 */
 }dsc_image_nv12_t;
 
 /**
@@ -313,9 +314,10 @@ size_t dsc_available_stereo_frames(
  * @brief Fetch separate left and right NV12 frames from the selected stream.
  * @brief 获取指定流中分开的左右目 NV12 帧。
  *
- * This function is non-blocking. On success, each returned data pointer is owned
- * by the caller and must be released with free().
- * 此函数非阻塞。成功时，返回的每个数据指针均归调用方所有，必须用 free() 释放。
+ * This function is non-blocking; use dsc_wait_frames() to block until a frame arrives.
+ * On success, each returned data pointer is owned by the caller and must be released with free().
+ * 此函数非阻塞；需要阻塞等帧时用 dsc_wait_frames()。成功时，返回的每个数据指针均归调用方所有，
+ * 必须用 free() 释放。
  *
  * @param[in]  dev Running device handle. 正在运行的设备句柄。
  * @param[in]  vflow_type Selects the native or rectified stream. 选择未矫正流或矫正流。
@@ -333,8 +335,9 @@ dsc_err_t dsc_get_frame_nv12(
  * @brief Fetch one stitched stereo NV12 image from the selected stream.
  * @brief 获取指定流中的一帧拼接双目 NV12 图像。
  *
- * This function is non-blocking. On success, release image->data with free().
- * 此函数非阻塞。成功时，请用 free() 释放 image->data。
+ * This function is non-blocking; use dsc_wait_frames() to block until a frame arrives.
+ * On success, release image->data with free().
+ * 此函数非阻塞；需要阻塞等帧时用 dsc_wait_frames()。成功时，请用 free() 释放 image->data。
  *
  * @param[in]  dev Running device handle. 正在运行的设备句柄。
  * @param[in]  vflow_type Selects the native or rectified stream. 选择未矫正流或矫正流。
@@ -345,6 +348,33 @@ dsc_err_t dsc_get_stereo_frame_nv12(
     dsc_device_t *dev,
     dsc_vflow_type_t vflow_type,
     dsc_image_nv12_t *image);
+
+/**
+ * @brief Wait until a frame has been queued on any enabled stream.
+ * @brief 等待直到任一已启用的流上有新帧入队。
+ *
+ * Blocks until the camera thread has queued a frame pair or a stitched frame since
+ * the last DSC_OK return of this function, the device leaves the running state,
+ * or the timeout expires. Fetch the frame afterwards with dsc_get_frame_nv12() /
+ * dsc_get_stereo_frame_nv12(); what it returns depends on the configured FIFO
+ * mode and how far the waiter has fallen behind.
+ * 阻塞到相机线程自本函数上次返回 DSC_OK 以来入队了一对帧或一帧拼接帧、设备离开运行态、
+ * 或超时为止。之后用 dsc_get_frame_nv12() / dsc_get_stereo_frame_nv12() 取帧；
+ * 取到什么取决于所配 FIFO 策略以及等待者落后了多少。
+ *
+ * Call dsc_wait_frames() from at most one thread at a time; it may run
+ * concurrently with dsc_wait_imu().
+ * dsc_wait_frames() 同一时间最多从一个线程调用；可与 dsc_wait_imu() 并发。
+ *
+ * @param[in]  dev Running device handle. 正在运行的设备句柄。
+ * @param[in]  timeout_ms Maximum wait in milliseconds. 最长等待时间，单位为毫秒。
+ * @retval DSC_OK A new arrival was recorded. 已记录到一次新到达。
+ * @retval DSC_TIMEOUT No arrival within timeout_ms. timeout_ms 内没有到达。
+ * @retval Error Codes 错误码
+ */
+dsc_err_t dsc_wait_frames(
+    dsc_device_t *dev,
+    uint32_t timeout_ms);
 
 /* ==================== IMU Data IMU 数据 ==================== */
 
@@ -379,8 +409,8 @@ size_t dsc_available_imu(
  * @brief Fetch one IMU packet.
  * @brief 获取一个 IMU 数据包。
  *
- * This function is non-blocking.
- * 此函数是非阻塞的。
+ * This function is non-blocking; use dsc_wait_imu() to block until packets arrive.
+ * 此函数是非阻塞的；需要阻塞等数据时用 dsc_wait_imu()。
  *
  * @param[in]  dev Running device handle. 正在运行的设备句柄。
  * @param[out] out Destination for one IMU packet. 一个 IMU 数据包的目标存放位置。
@@ -389,6 +419,31 @@ size_t dsc_available_imu(
 dsc_err_t dsc_get_imu_packet(
     dsc_device_t *dev,
     dsc_imu_packet_t *out);
+
+/**
+ * @brief Wait until the IMU thread has queued a batch of packets.
+ * @brief 等待直到 IMU 线程入队了一批数据包。
+ *
+ * Blocks until a packet has been queued since the last DSC_OK return of this
+ * function, the device leaves the running state, or the timeout expires. One
+ * wake-up stands for one hardware read, which may hold several packets; drain
+ * with dsc_get_imu_packet() until it returns DSC_TIMEOUT.
+ * 阻塞到自本函数上次返回 DSC_OK 以来有数据包入队、设备离开运行态、或超时为止。一次唤醒
+ * 对应一次硬件读取，其中可能含多个数据包；请循环调用 dsc_get_imu_packet() 直到返回 DSC_TIMEOUT。
+ *
+ * Call dsc_wait_imu() from at most one thread at a time; it may run concurrently
+ * with dsc_wait_frames().
+ * dsc_wait_imu() 同一时间最多从一个线程调用；可与 dsc_wait_frames() 并发。
+ *
+ * @param[in]  dev Running device handle. 正在运行的设备句柄。
+ * @param[in]  timeout_ms Maximum wait in milliseconds. 最长等待时间，单位为毫秒。
+ * @retval DSC_OK A new arrival was recorded. 已记录到一次新到达。
+ * @retval DSC_TIMEOUT No arrival within timeout_ms. timeout_ms 内没有到达。
+ * @retval Error Codes 错误码
+ */
+dsc_err_t dsc_wait_imu(
+    dsc_device_t *dev,
+    uint32_t timeout_ms);
 
 /**
  * @brief Get the model name of the detected IMU.

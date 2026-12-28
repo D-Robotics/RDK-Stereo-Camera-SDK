@@ -136,6 +136,7 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 - **可选 IMU**：设备带 IMU 时发布角速度与线加速度；按 `sensor_msgs/msg/Imu` 惯例把 `orientation` 标为不可用。
 - **标准接口**：图像、相机信息、惯导数据与静态变换都使用标准消息，不引入自定义消息。
 - **QoS**：图像和 `CameraInfo` 使用 RELIABLE，历史深度为 10；IMU 使用 RELIABLE，历史深度为 400（默认 200 Hz 下约 2 秒）。
+- **时间戳**：所有 `header.stamp` 都是相机钟读数经同一个偏移换算到系统钟，图像与 IMU 共用该偏移。帧带内核时钟对时（RDK X5 上 0.3.1 及之后的库），偏移取首帧上报的纯钟差，之后的帧只会把它压低；不带时按最新采样的到达时刻锚定。图像戳为曝光中点估计，IMU 戳已由 SDK 做群延迟补偿，节点自身不做额外补偿。
 
 不提供：零拷贝（共享内存上的 `hbm_img_msgs`）、自定义消息、IMU 滤波、动态参数与多设备同步。
 

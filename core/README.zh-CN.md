@@ -200,7 +200,7 @@ gcc -std=gnu11 example.c -ldstereocam -o example
 | `DSC_UNSUPPORTED` | 不支持的配置或操作 |
 | `DSC_NOT_FOUND` | 未找到双目传感器或未识别到所需的标定数据 |
 | `DSC_HW_ERROR` | 硬件或 I/O 错误 |
-| `DSC_TIMEOUT` | 非阻塞读取时队列为空，可稍后重试 |
+| `DSC_TIMEOUT` | 非阻塞读取时队列为空，或等待接口已到截止时间，可稍后重试 |
 | `DSC_THREAD_CLOSED` | 采集尚未启动或已停止 |
 
 正常调用顺序：`dsc_create()` → `dsc_init()` → `dsc_start()` → 读取数据 → `dsc_stop()` → `dsc_deinit()` → `dsc_destroy()`。
@@ -270,6 +270,7 @@ typedef struct dsc_image_nv12_s{
     uint8_t *data;        /* Y 平面后跟交错 UV；用 free() 释放 */
     uint32_t width, height;
     uint64_t timestamp_ns;
+    uint64_t sys_timestamp_ns;
 }dsc_image_nv12_t;
 ```
 
@@ -289,6 +290,7 @@ dsc_err_t dsc_get_frame_nv12(
     dsc_image_nv12_t *image_left, dsc_image_nv12_t *image_right);
 dsc_err_t dsc_get_stereo_frame_nv12(
     dsc_device_t *dev, dsc_vflow_type_t vflow_type, dsc_image_nv12_t *image);
+dsc_err_t dsc_wait_frames(dsc_device_t *dev, uint32_t timeout_ms);
 ```
 
 `vflow_type` 取 `DSC_VFLOW_TYPE_NATIVE` 或 `DSC_VFLOW_TYPE_RECTIFY`。开启拼接后，SDK 仍保留左右目分离帧。帧对和拼接图分别排队，读取其中一个不会从另一个队列移除数据。
@@ -296,6 +298,7 @@ dsc_err_t dsc_get_stereo_frame_nv12(
 **读取和释放**
 
 - 读取函数不阻塞。采集中，队列为空时返回 `DSC_TIMEOUT`；读取未启用的流或未开启的拼接输出时返回 `DSC_PARAM_ERROR`。只在 `DSC_OK` 时使用输出缓冲区。
+- 需要等待而不是轮询时调用 `dsc_wait_frames()`：阻塞到自它上次返回 `DSC_OK` 以来任一已启用的流入队了帧对或拼接图、设备离开运行态、或 `timeout_ms` 超时（返回 `DSC_TIMEOUT`）。下一次读取拿到什么取决于所配 FIFO 策略和读取者落后了多少。每个等待接口只从一个线程调用，可与 `dsc_wait_imu()` 并发。
 - `dsc_available_frames()` 返回帧对数，`dsc_available_stereo_frames()` 返回拼接图数。计数是瞬时值，设备未启动或发生故障时也会返回 0。需要区分原因时，检查读取函数的返回值。
 - 每张图占 `width × height × 3 / 2` 字节。成功读取后，调用方要分别执行 `free(left.data)` 和 `free(right.data)`，或对拼接图执行 `free(image.data)`。
 
@@ -314,6 +317,8 @@ dsc_err_t dsc_get_stereo_frame_nv12(
 
 左右目分别保留各自的 `timestamp_ns`。SDK 用 LPWM 触发沿与帧起始时刻的中点估算曝光中点。若帧起始时间不晚于触发时间，则使用触发时间；触发时间无效时，读帧接口返回 `DSC_HW_ERROR`。拼接图的时间戳取左右目时间戳的中点。
 
+`sys_timestamp_ns` 是与 `timestamp_ns` 同一瞬间的内核 `CLOCK_REALTIME` 读数，来自帧驱动在帧完成时上报的内核时钟对，因此不含到达延迟。`sys_timestamp_ns - timestamp_ns` 把相机钟（图像与 IMU 共用）换算到系统钟。拼接图在两目都带内核时间戳时取两目的中点，否则为 0。平台不上报内核钟、或该帧的时钟对不可用时该字段为 0，此时不要做换算。RDK X5 上 `dsc_start()` 之后每目的第一帧会被丢弃，因为它的内核时间戳与硬件时间戳不一致。
+
 ### 4.6 读取 IMU 数据
 
 ```c
@@ -329,13 +334,14 @@ typedef struct dsc_imu_packet_s{
 ```c
 size_t    dsc_available_imu(dsc_device_t *dev);
 dsc_err_t dsc_get_imu_packet(dsc_device_t *dev, dsc_imu_packet_t *out);
+dsc_err_t dsc_wait_imu(dsc_device_t *dev, uint32_t timeout_ms);
 const char *dsc_get_imu_name(dsc_device_t *dev);
 const char *dsc_get_imu_info(dsc_device_t *dev);
 ```
 
 初始化后用 `dsc_get_imu_name()` 判断是否检测到 IMU。它与 `dsc_get_imu_info()` 返回的字符串均无须释放。未检测到 IMU 时，两者都返回 `NULL`。
 
-`dsc_available_imu()` 返回当前排队的数据包数。采集中调用 `dsc_get_imu_packet()` 不会阻塞。队列为空时返回 `DSC_TIMEOUT`，没有可用 IMU 时返回 `DSC_PARAM_ERROR`。
+`dsc_available_imu()` 返回当前排队的数据包数。采集中调用 `dsc_get_imu_packet()` 不会阻塞。队列为空时返回 `DSC_TIMEOUT`，没有可用 IMU 时返回 `DSC_PARAM_ERROR`。`dsc_wait_imu()` 阻塞到有一批数据包入队、设备离开运行态或 `timeout_ms` 超时；一次唤醒可能对应多个数据包，请循环调用 `dsc_get_imu_packet()` 直到返回 `DSC_TIMEOUT`。
 
 **IMU 时间戳**
 

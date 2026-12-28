@@ -121,20 +121,41 @@ def prepare_output_dir(path, overwrite):
 # ---------------------------------------------------------------------------
 
 
+def queued_images(device, flow):
+    if device.layout(flow) != dstereo_cam.StereoLayout.NONE:
+        return device.available_stereo_frames(flow)
+    return device.available_frames(flow)
+
+
+def wait_for_frame(device, flow, timeout_ms=1000):
+    """Wait until one flow has a frame; a wake may have been for another flow."""
+    while True:
+        if queued_images(device, flow) > 0:
+            return True
+        if not device.wait_frames(timeout_ms):
+            return False
+
+
+def wait_for_imu(device, timeout_ms=1000):
+    while True:
+        if device.available_imu() > 0:
+            return True
+        if not device.wait_imu(timeout_ms):
+            return False
+
+
 def next_image(device, flow):
     """Wait for the next frame of flow, then take it."""
-    if device.layout(flow) != dstereo_cam.StereoLayout.NONE:
-        while device.available_stereo_frames(flow) == 0:
-            time.sleep(0.005)
-    else:
-        while device.available_frames(flow) == 0:
-            time.sleep(0.005)
+    if not wait_for_frame(device, flow):
+        raise RuntimeError(
+            "no %s frame: wait timed out, or capture stopped/faulted" % flow.name
+        )
     return device.read_image(flow)
 
 
 def next_imu(device):
-    while device.available_imu() == 0:
-        time.sleep(0.001)
+    if not wait_for_imu(device):
+        raise RuntimeError("no IMU packet: wait timed out, or capture stopped/faulted")
     return device.read_imu()
 
 
@@ -158,12 +179,8 @@ def collect_frames(device, flow, count):
 
     timestamps = []
     for _ in range(count):
-        if device.layout(flow) != dstereo_cam.StereoLayout.NONE:
-            while device.available_stereo_frames(flow) == 0:
-                time.sleep(0.002)
-        else:
-            while device.available_frames(flow) == 0:
-                time.sleep(0.002)
+        if not wait_for_frame(device, flow):
+            raise RuntimeError("%s stopped delivering frames" % flow.name)
         images = device.read_image(flow)
         timestamps.append(next(iter(images.values())).timestamp_ns)
     return timestamps
@@ -176,8 +193,8 @@ def collect_imu(device, count):
 
     timestamps = []
     for _ in range(count):
-        while device.available_imu() == 0:
-            time.sleep(0.001)
+        if not wait_for_imu(device):
+            raise RuntimeError("IMU stopped delivering packets")
         timestamps.append(device.read_imu().timestamp_ns)
     return timestamps
 
@@ -300,6 +317,49 @@ def capture_imu(device):
     )
 
 
+def report_waits(device):
+    """Exercise the wait API: a real arrival, a short deadline, and a stopped device."""
+    start = time.monotonic()
+    arrived = device.wait_frames(2000)
+    elapsed_ms = (time.monotonic() - start) * 1000.0
+    print("wait_frames(2000) during capture: %s in %.1f ms" % (arrived, elapsed_ms))
+    if not arrived:
+        raise RuntimeError("wait_frames did not see a frame during capture")
+
+    start = time.monotonic()
+    timed_out = not device.wait_frames(50)
+    elapsed_ms = (time.monotonic() - start) * 1000.0
+    # The result depends on whether the previous wake left an unseen arrival;
+    # either way the call must return by the deadline.
+    print(
+        "wait_frames(50) deadline: returned in %.1f ms (no new arrival=%s)"
+        % (elapsed_ms, timed_out)
+    )
+    if elapsed_ms > 1000:
+        raise RuntimeError("wait_frames overslept its 50 ms deadline")
+
+    if device.imu_name:
+        start = time.monotonic()
+        arrived = device.wait_imu(2000)
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        print("wait_imu(2000) during capture: %s in %.1f ms" % (arrived, elapsed_ms))
+        if not arrived:
+            raise RuntimeError("wait_imu did not see a packet during capture")
+
+    device.stop()
+    start = time.monotonic()
+    stopped = not device.wait_frames(1000)
+    elapsed_ms = (time.monotonic() - start) * 1000.0
+    print(
+        "wait_frames(1000) after stop: no arrival=%s in %.1f ms"
+        % (stopped, elapsed_ms)
+    )
+    if not stopped or elapsed_ms > 1000:
+        raise RuntimeError("a stopped device did not wake the frame wait")
+    if device.wait_imu(1000):
+        raise RuntimeError("a stopped device returned an IMU arrival")
+
+
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
@@ -410,6 +470,7 @@ def main(argv=None):
             capture_imu(dev)
 
         section("Cleanup")
+        report_waits(dev)
         dev.stop()
         print("saved PNG count:", len(list(output_dir.glob("*.png"))))
 

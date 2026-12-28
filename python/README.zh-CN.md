@@ -77,8 +77,7 @@ with dstereo_cam.Device(config) as device:
     device.start()
 
     calibration = device.calibration(dstereo_cam.VflowType.NATIVE)
-    while device.available_frames(dstereo_cam.VflowType.NATIVE) == 0:
-        pass
+    device.wait_frames(1000)
     images = device.read_image(dstereo_cam.VflowType.NATIVE)
     if images is None:
         raise RuntimeError("Failed to read the native frame pair")
@@ -134,6 +133,7 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 | `available_frames(vflow_type)`、`available_stereo_frames(vflow_type)`、`available_imu()` | 队列深度；未开流时为 `0` |
 | `read_image(vflow_type)` | 返回 `{"stitched": Image}` 或 `{"left": Image, "right": Image}`，无数据时为 `None` |
 | `read_imu()` | 返回一个 `ImuPacket`，无数据时为 `None` |
+| `wait_frames(timeout_ms)`、`wait_imu(timeout_ms)` | 阻塞等待新数据；有数据为 `True`，超时或未在采集为 `False` |
 | `calibration(vflow_type)` | 某一路流的完整双目与 IMU 标定 |
 | `camera_intrinsics(camera, vflow_type)`、`imu_intrinsics()` | 某一路流的单目内参，或 IMU 内参 |
 | `relative_R(from_frame, to_frame, vflow_type)`、`relative_T(from_frame, to_frame, vflow_type)` | 两个参考坐标系之间的旋转 `(3, 3)` 与平移 `(3,)` |
@@ -145,7 +145,7 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 
 | 类型 | 说明 |
 | --- | --- |
-| `Image` | `np.ndarray` 子类，形状 `(height * 3 // 2, width)`，`uint8`；携带 `timestamp_ns`、`width`、`height`，并提供零拷贝视图 `y_plane()` / `uv_plane()` |
+| `Image` | `np.ndarray` 子类，形状 `(height * 3 // 2, width)`，`uint8`；携带 `timestamp_ns`、`sys_timestamp_ns`（同一瞬间的内核 `CLOCK_REALTIME`，未上报时为 `0`）、`width`、`height`，并提供零拷贝视图 `y_plane()` / `uv_plane()` |
 | `ImuPacket` | `accel` `(3,)` m/s²、`gyro` `(3,)` rad/s、`temp` ℃、`is_fsync`、`timestamp_ns` |
 | `CameraIntrinsics` | `fx`、`fy`、`cx`、`cy`、`K` `(3, 3)`、`dist_coeffs` `(8,)`、`dist_model` |
 | `ImuIntrinsics` | 加速度计与陀螺仪的轴间耦合、刻度、零偏、噪声与随机游走 |
@@ -174,8 +174,8 @@ bgr = cv2.cvtColor(images["left"], cv2.COLOR_YUV2BGR_NV12)
 
 - **numpy 原生帧**：一帧就是形状 `(height * 3 // 2, width)` 的 `np.ndarray`，`y_plane()` / `uv_plane()` 是零拷贝视图，数据出 SDK 时不复制。
 - **明确的缓冲区归属**：SDK 用 `malloc` 分配帧并转移所有权；`Image` 在最后一个引用消失时释放，因此只要还有视图或切片存活，帧就有效。
-- **时间戳不随切片丢失**：`timestamp_ns` 由 `Image` 及其视图携带。返回普通 `numpy.ndarray` 的操作（例如 `cv2.cvtColor`）会丢掉它，所以要先读时间戳。
-- **非阻塞读取**：`read_image()` 与 `read_imu()` 未读到数据时返回 `None`，无需等待下一帧或下一个采样。
+- **时间戳不随切片丢失**：`timestamp_ns` 与 `sys_timestamp_ns` 由 `Image` 及其视图携带。返回普通 `numpy.ndarray` 的操作（例如 `cv2.cvtColor`）会丢掉它们，所以要先读时间戳。
+- **非阻塞读取**：`read_image()` 与 `read_imu()` 未读到数据时返回 `None`，无需等待下一帧或下一个采样。需要阻塞等待时，先调用 `wait_frames()` 或 `wait_imu()`。
 - **枚举值**：由 `_abi.py` 按 `dstereo_cam.h` 定义，导入时无需加载原生库。
 - **安全的生命周期**：`Device` 是上下文管理器，未关闭时会发 `ResourceWarning`；关闭过程中的失败不会掩盖正在传播的异常。
 - **带类型提示**：包内提供 `py.typed` 与 `__init__.pyi`，编辑器与类型检查器能看到完整 API。
