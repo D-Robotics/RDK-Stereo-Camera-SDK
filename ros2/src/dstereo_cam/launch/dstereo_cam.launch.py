@@ -98,7 +98,6 @@ def generate_launch_description():
         DeclareLaunchArgument(name, default_value=default, description=description)
         for name, default, _, description in ARGUMENTS
     ]
-
     # The size defaults depend on the device model, so the node is created from an
     # opaque function once the device argument has a value.
     return LaunchDescription(arguments + [OpaqueFunction(function=_node)])

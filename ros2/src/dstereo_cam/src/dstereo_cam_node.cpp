@@ -23,6 +23,9 @@
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
+#ifdef DSTEREO_CAM_COMPONENT
+#include "rclcpp_components/register_node_macro.hpp"
+#endif
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/imu.hpp"
@@ -214,10 +217,8 @@ dsc_stereo_layout_t stitch_of(const std::string & stitch)
 class DstereoCamNode : public rclcpp::Node
 {
 public:
-  DstereoCamNode();
+  explicit DstereoCamNode(const rclcpp::NodeOptions & options);
   ~DstereoCamNode() override;
-
-  void start();
 
 private:
   struct Stream {
@@ -266,6 +267,7 @@ private:
     }
   };
 
+  void start();
   void read_parameters();
   void open_device();
   void read_calibration();
@@ -328,14 +330,15 @@ private:
   std::atomic<bool> running_{false};
 };
 
-DstereoCamNode::DstereoCamNode()
-: rclcpp::Node(kNodeName)
+DstereoCamNode::DstereoCamNode(const rclcpp::NodeOptions & options)
+: rclcpp::Node(kNodeName, options)
 {
   read_parameters();
   open_device();
   read_calibration();
   create_publishers();
   publish_static_transforms();
+  start();
 
   RCLCPP_INFO(
     get_logger(), "device %s, eeprom %s, calibration %s, IMU %s",
@@ -896,13 +899,16 @@ DstereoCamNode::~DstereoCamNode()
 
 }  // namespace dstereo_cam
 
+#ifdef DSTEREO_CAM_COMPONENT
+RCLCPP_COMPONENTS_REGISTER_NODE(dstereo_cam::DstereoCamNode)
+#endif
+
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
   int status = 0;
   try {
-    auto node = std::make_shared<dstereo_cam::DstereoCamNode>();
-    node->start();
+    auto node = std::make_shared<dstereo_cam::DstereoCamNode>(rclcpp::NodeOptions());
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
     executor.add_node(node);
     executor.spin();

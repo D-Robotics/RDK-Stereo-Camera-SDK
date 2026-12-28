@@ -24,6 +24,7 @@
 
   <!-- Compile-time and runtime dependencies of the dstereo_cam_node executable. -->
   <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>builtin_interfaces</depend>

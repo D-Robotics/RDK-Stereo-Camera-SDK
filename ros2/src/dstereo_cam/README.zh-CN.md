@@ -85,6 +85,13 @@ ros2 launch dstereo_cam dstereo_cam.launch.py device:=A1P
 
 可执行文件是 `dstereo_cam_node`，节点名是 `dstereo_cam`。launch 文件要求提供 `device`；直接运行节点时使用节点自身的默认值。参数非法或 SDK 初始化失败时，节点会打印错误并退出。
 
+`dstereo_cam.launch.py` 运行独立进程。节点同时是 `rclcpp` component，插件名为 `dstereo_cam::DstereoCamNode`，由 `dstereo_cam_component.launch.py` 放进多线程 component container。`container:=/existing_container` 只能指向已经运行的 `component_container_mt`；进程管理器或单线程 container 不能加载它：
+
+```bash
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P container:=/tros_container
+```
+
 ## 话题
 
 每个启用的流（`native`、`rectify`）都在 `/camera/<stream>` 下发布：
@@ -152,7 +159,16 @@ ros2 launch dstereo_cam dstereo_cam.launch.py --show-args      # 列出全部参
 
 launch 文件按参数类型（字符串、整数或布尔值）转换命令行输入，再传给节点。
 
-### 2. `dstereo_cam_websocket.launch.py` —— 网页预览
+### 2. `dstereo_cam_component.launch.py` —— component container
+
+```bash
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P
+ros2 launch dstereo_cam dstereo_cam_component.launch.py device:=A1P container:=/tros_container
+```
+
+该文件接受与基础 launch 相同的相机参数，把插件 `dstereo_cam::DstereoCamNode` 加载进多线程 component container。`container` 为空时启动 `dstereo_cam_container`；给出名字时加载进那个已经运行的 `component_container_mt`。
+
+### 3. `dstereo_cam_websocket.launch.py` —— 网页预览
 
 ```bash
 ros2 launch dstereo_cam dstereo_cam_websocket.launch.py device:=A1P
@@ -173,7 +189,7 @@ http://<板卡 IP>:8000
 
 它自己的 launch 参数只有 `device` 和 `view`；相机参数与基础 launch 相同。
 
-### 3. `dstereo_cam_stereonet.launch.py` —— 双目深度
+### 4. `dstereo_cam_stereonet.launch.py` —— 双目深度
 
 ```bash
 ros2 launch dstereo_cam dstereo_cam_stereonet.launch.py device:=A1P
