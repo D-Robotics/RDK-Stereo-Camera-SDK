@@ -57,6 +57,13 @@ CAMERA_ARGUMENTS = (
     ),
     ("fps", "10", int, "Camera frames per second (10 puts frames on the 100 ms grid)"),
     ("odr", "200", int, "IMU output data rate, in Hz"),
+    (
+        "gravity",
+        "9.80665",
+        float,
+        "IMU accelerometer scale in m/s^2 per 1 g (standard gravity); "
+        "set 1.0 to publish the acceleration in g units",
+    ),
         (
         "timestamp_exposure_start",
         "true",
@@ -141,6 +148,8 @@ def _camera_node(context):
                 parameters[name] = width if name.endswith("_width") else height
             else:
                 parameters[name] = int(value)
+        elif value_type is float:
+            parameters[name] = float(value)
         else:
             parameters[name] = value
 

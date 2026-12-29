@@ -95,6 +95,7 @@ struct dsc_device_s {
     uint64_t imu_group_delay_ns = 0;
     uint32_t fps = 0;
     uint16_t accel_fsr_g = 0, gyro_fsr_dps = 0;
+    double gravity = 9.80665;   // m/s^2 per 1 g (standard gravity). 每 1g 对应的 m/s²（标准重力）。
     CamIndex fsync_camera = CamIndex::Right;
 };
 
@@ -147,7 +148,7 @@ static std::pair<double*, double*> frame_extrinsics(StereoImuModel &cal, dsc_ref
 
 static void imu_thread_func(dsc_device_t *dev)
 {
-    const double accel_scale = (double)dev->accel_fsr_g * 9.80665 / 32768.0;
+    const double accel_scale = (double)dev->accel_fsr_g * dev->gravity / 32768.0;
     const double gyro_scale  = (double)dev->gyro_fsr_dps * 3.14159265358979323846 / 180.0 / 32768.0;
 
     ImuHwFifo16Packet raw[128]; // hardware FIFO holds up to 128 packets 硬件 FIFO 最多可容纳 128 个数据包
@@ -581,6 +582,7 @@ dsc_err_t dsc_init(
     dev->fps      = cc.fps;
     dev->accel_fsr_g  = cfg->imu_config.accel_fsr_g;
     dev->gyro_fsr_dps = cfg->imu_config.gyro_fsr_dps;
+    dev->gravity = cfg->imu_config.gravity;
     dev->fsync_camera = (cc.fsync_camera == DSC_CAMERA_RIGHT_IDX)
                              ? CamIndex::Right : CamIndex::Left;
 

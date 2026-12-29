@@ -131,6 +131,7 @@ typedef struct dsc_imu_config_s{
     uint32_t odr_hz; /**< Output data rate in Hz. 输出数据速率，单位为 Hz。 */
     uint16_t accel_fsr_g; /**< Accelerometer full-scale range in g. 加速度计量程，单位为 g。 */
     uint16_t gyro_fsr_dps; /**< Gyroscope full-scale range in degrees per second. 陀螺仪量程，单位为度每秒。 */
+    double gravity; /**< Acceleration scale in m/s^2 per 1 g (standard gravity 9.80665); set 1.0 to publish acceleration in g units. 每 1g 对应的加速度换算系数（标准重力 9.80665 m/s²）；设为 1.0 时加速度输出单位为 g。 */
     uint8_t bw_sel; /**< Shared accel/gyro UI-filter bandwidth selector; see dsc_get_imu_info(). 加速度计/陀螺仪共用的 UI 滤波器带宽选择；详见 dsc_get_imu_info()。 */
 }dsc_imu_config_t;
 

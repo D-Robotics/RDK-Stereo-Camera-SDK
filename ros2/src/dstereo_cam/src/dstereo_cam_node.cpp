@@ -238,6 +238,9 @@ private:
   std::string eeprom_file_;
   uint32_t fps_ = 30;
   uint32_t odr_ = 200;
+  // m/s^2 per 1 g for the accelerometer output; 1.0 publishes in g units.
+  // 加速度计每 1g 对应的 m/s² 换算系数；设为 1.0 时输出单位为 g。
+  double gravity_ = 9.80665;
   bool timestamp_exposure_start_ = false;
   bool grid_lock_ = false;
   int64_t grid_phase_us_ = 0;
@@ -311,6 +314,8 @@ void DstereoCamNode::read_parameters()
   rectify_layout_ = stitch_of(declare_parameter<std::string>("rectify_stitch", "none"));
   fps_ = static_cast<uint32_t>(declare_parameter<int64_t>("fps", 30));
   odr_ = static_cast<uint32_t>(declare_parameter<int64_t>("odr", 200));
+  gravity_ = declare_parameter<double>("gravity", 9.80665);
+  RCLCPP_INFO(get_logger(), "IMU accel gravity constant: %.6g m/s^2 per 1 g", gravity_);
   timestamp_exposure_start_ = declare_parameter<bool>("timestamp_exposure_start", false);
   RCLCPP_INFO(get_logger(), "image timestamp semantics: %s",
               timestamp_exposure_start_ ? "exposure start" : "mid-exposure");
@@ -379,6 +384,7 @@ void DstereoCamNode::open_device()
   config.camera_config.grid_lock = grid_lock_;
   config.camera_config.grid_phase_us = grid_phase_us_;
   config.camera_config.grid_latency_us = grid_latency_us_;
+  config.imu_config.gravity = gravity_;
 
   if (!streams_[0].enabled) {
     dsc_config_t raw_config = dstereo_cam_config_from_define(
