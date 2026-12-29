@@ -8,21 +8,30 @@
  * See the LICENSE file in the project root for the full license text.
  */
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef DSC_HAVE_TURBOJPEG
+#include <turbojpeg.h>
+#endif
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
+#include "sensor_msgs/msg/compressed_image.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "tf2_ros/static_transform_broadcaster.h"
@@ -197,6 +206,7 @@ private:
     std::string left_topic;
     std::string right_topic;
     std::string combined_topic;
+    std::string compressed_topic;
     std::string left_info_topic;
     std::string right_info_topic;
 
@@ -213,9 +223,13 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr left_publisher;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr right_publisher;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr combined_publisher;
+    rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_publisher;
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr left_info_publisher;
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr right_info_publisher;
   };
+
+  // 压缩路径每流上下文（定义在下方成员区；此处前向声明供方法签名使用）
+  struct JpegCtx;
 
   void read_parameters();
   void open_device();
@@ -227,6 +241,11 @@ private:
   void imu_callback();
   void log_fps();
   void publish_stream(Stream & stream);
+  void stage_compressed(const Stream & stream, const rclcpp::Time & stamp);
+  void jpeg_worker(std::size_t index);
+  void jpeg_encode_publish(const Stream & stream, JpegCtx & ctx,
+                           uint32_t width, uint32_t height,
+                           const rclcpp::Time & stamp);
   void release_stream(Stream & stream);
 
   sensor_msgs::msg::CameraInfo camera_info_for(
@@ -241,6 +260,52 @@ private:
   // m/s^2 per 1 g for the accelerometer output; 1.0 publishes in g units.
   // 加速度计每 1g 对应的 m/s² 换算系数；设为 1.0 时输出单位为 g。
   double gravity_ = 9.80665;
+  // JPEG-compressed copies of the combined images for feature extractors
+  // (e.g. FAST-LIVO2), whose compressed callback decodes anything but whose
+  // raw path rejects the NV12 topics. scale 1.0 feeds turbojpeg directly
+  // from the NV12 planes (~73 ms on the X5 A55, inside the 100 ms grid at
+  // 10 Hz source); scale 0.5 keeps the 2x2 box BGR downscale for 30 Hz
+  // source. combined 图的 JPEG 压缩副本（供 FAST-LIVO2 等特征提取器——其
+  // 压缩回调任意格式可解，原始路径却读不了 NV12 话题）。scale 1.0 走 NV12
+  // 平面直喂 turbojpeg 快路径（X5 A55 上 ~73ms，10Hz 源下落在 100ms 网格
+  // 内）；0.5 保留 2x2 箱式 BGR 降采样，给 30Hz 源用。
+  bool compressed_enable_ = false;
+  double compressed_scale_ = 0.5;  // 0.5 or 1.0
+  int jpeg_quality_ = 85;
+  // The JPEG encode (~73 ms full-res / ~35 ms half on the X5 A55) must not
+  // run inside the single-threaded executor: camera_callback owns the raw
+  // publish latency and the IMU drain competes for the same thread. One
+  // background worker per stream instead stages a memcpy per frame from the
+  // callback (latest-frame slot; a busy worker just overwrites the slot) and
+  // converts, encodes and publishes from its own thread, keeping the raw
+  // streams and the IMU cadence untouched. JPEG 编码（X5 A55 全幅 ~73ms/
+  // 半幅 ~35ms）不能跑在单线程执行器里：相机回调占据 raw 发布时延，IMU 排水
+  // 与它同线程竞争。改为每流一个后台 worker：回调只做一次 memcpy 落槽
+  // （最新帧槽，worker 忙时直接覆盖），转换/编码/发布都在 worker 线程，
+  // raw 流与 IMU 节拍不受影响。
+  struct JpegCtx {
+    std::vector<unsigned char> slot;  // NV12 latest frame, ping-ponged with work
+    std::vector<unsigned char> work;  // NV12 handed to the encode path
+    std::vector<unsigned char> bgr;   // compressed_scale 0.5 conversion output
+    std::vector<unsigned char> u_plane;  // scale 1.0 de-interleaved chroma
+    std::vector<unsigned char> v_plane;
+    std::vector<unsigned char> jpeg;  // encode output
+    uint32_t width = 0;
+    uint32_t height = 0;
+    rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
+    bool pending = false;
+#ifdef DSC_HAVE_TURBOJPEG
+    // libjpeg 的 setjmp/longjmp 恢复机制不允许两个线程共用一个 handle：
+    // 共享时并发编码会 longjmp 进已失效栈帧，glibc 直接 abort（板端实测
+    // "longjmp causes uninitialized stack frame"）。每流独立 handle 根治。
+    tjhandle handle = nullptr;
+#endif
+  };
+  std::array<JpegCtx, kStreams> jpeg_ctxs_;
+  std::array<std::thread, kStreams> jpeg_threads_;
+  std::mutex jpeg_mutex_;
+  std::condition_variable jpeg_cv_;
+  bool jpeg_running_ = false;
   bool timestamp_exposure_start_ = false;
   bool grid_lock_ = false;
   int64_t grid_phase_us_ = 0;
@@ -284,6 +349,27 @@ DstereoCamNode::DstereoCamNode()
   read_calibration();
   create_publishers();
   publish_static_transforms();
+#ifdef DSC_HAVE_TURBOJPEG
+  if (compressed_enable_) {
+    // One encoder thread per stream: each encodes its own staged frames, so
+    // both streams hold the frame grid even though one full-res encode takes
+    // ~73 ms. Each thread gets its own tjhandle — libjpeg's setjmp/longjmp
+    // error path is not MT-safe, a shared handle aborts the process under
+    // concurrent encodes. The dtor joins them all before the publishers go
+    // away. 每流一个编码线程：各自编各自的入槽帧，单个全幅编码 ~73ms 时双流
+    // 仍能都咬住帧网格。每线程独立 tjhandle（libjpeg 的 setjmp/longjmp 出错
+    // 通路非线程安全，共享 handle 并发编码会整个进程 abort）。析构在发布器
+    // 销毁前 join 全部线程。
+    jpeg_running_ = true;
+    for (std::size_t i = 0; i < kStreams; ++i) {
+      jpeg_ctxs_[i].handle = tjInitCompress();
+      if (jpeg_ctxs_[i].handle == nullptr) {
+        throw std::runtime_error(std::string("tjInitCompress failed: ") + tjGetErrorStr());
+      }
+      jpeg_threads_[i] = std::thread([this, i] {jpeg_worker(i);});
+    }
+  }
+#endif
 
   // Present prints the probed model name so a working IMU is distinguishable
   // from a failed probe at a glance in logs.
@@ -316,6 +402,27 @@ void DstereoCamNode::read_parameters()
   odr_ = static_cast<uint32_t>(declare_parameter<int64_t>("odr", 200));
   gravity_ = declare_parameter<double>("gravity", 9.80665);
   RCLCPP_INFO(get_logger(), "IMU accel gravity constant: %.6g m/s^2 per 1 g", gravity_);
+  compressed_enable_ = declare_parameter<bool>("compressed_enable", false);
+  compressed_scale_ = declare_parameter<double>("compressed_scale", 0.5);
+  jpeg_quality_ = static_cast<int>(declare_parameter<int64_t>("jpeg_quality", 85));
+  if (compressed_scale_ != 0.5 && compressed_scale_ != 1.0) {
+    RCLCPP_WARN(get_logger(),
+      "compressed_scale must be 0.5 or 1.0, got %.2f; using 0.5", compressed_scale_);
+    compressed_scale_ = 0.5;
+  }
+  if (jpeg_quality_ < 1 || jpeg_quality_ > 100) {
+    RCLCPP_WARN(get_logger(), "jpeg_quality out of range, got %d; using 85", jpeg_quality_);
+    jpeg_quality_ = 85;
+  }
+  RCLCPP_INFO(get_logger(), "compressed publish: %s (scale %.2f, jpeg quality %d)",
+    compressed_enable_ ? "enabled" : "disabled", compressed_scale_, jpeg_quality_);
+#ifndef DSC_HAVE_TURBOJPEG
+  if (compressed_enable_) {
+    RCLCPP_WARN(get_logger(),
+      "compressed publishing unavailable (this build has no turbojpeg), ignoring compressed_enable");
+    compressed_enable_ = false;
+  }
+#endif
   timestamp_exposure_start_ = declare_parameter<bool>("timestamp_exposure_start", false);
   RCLCPP_INFO(get_logger(), "image timestamp semantics: %s",
               timestamp_exposure_start_ ? "exposure start" : "mid-exposure");
@@ -355,6 +462,7 @@ void DstereoCamNode::read_parameters()
     stream.left_topic = base_topic + "/left";
     stream.right_topic = base_topic + "/right";
     stream.combined_topic = base_topic + "/combined";
+    stream.compressed_topic = stream.combined_topic + "/compressed";
     stream.left_info_topic = stream.left_topic + "/camera_info";
     stream.right_info_topic = stream.right_topic + "/camera_info";
   }
@@ -469,6 +577,10 @@ void DstereoCamNode::create_publishers()
     if (stream.stitched) {
       stream.combined_publisher =
         create_publisher<sensor_msgs::msg::Image>(stream.combined_topic, image_qos);
+      if (compressed_enable_) {
+        stream.compressed_publisher =
+          create_publisher<sensor_msgs::msg::CompressedImage>(stream.compressed_topic, image_qos);
+      }
     }
     if (stream.calibrated) {
       stream.left_info_publisher =
@@ -646,6 +758,198 @@ void DstereoCamNode::publish_stream(Stream & stream)
     make_image(stream.left, "nv12", nv12_size(stream.left), stream.left_frame, stamp));
   stream.right_publisher->publish(
     make_image(stream.right, "nv12", nv12_size(stream.right), stream.right_frame, stamp));
+  // Compressed copy stages last: the raw NV12 topics keep their priority in
+  // the 100 ms frame grid, and the JPEG conversion/encode runs on a worker
+  // thread outside the raw latency path. 压缩副本最后入槽：NV12 raw 话题在
+  // 100ms 帧网格内的优先序不变，JPEG 转换/编码在 worker 线程、raw 路径之外。
+  if (compressed_enable_ && stream.stitched) {
+    stage_compressed(stream, stamp);
+  }
+}
+
+void DstereoCamNode::stage_compressed(const Stream & stream, const rclcpp::Time & stamp)
+{
+#ifndef DSC_HAVE_TURBOJPEG
+  (void)stream;
+  (void)stamp;
+#endif
+#ifdef DSC_HAVE_TURBOJPEG
+  // Copy the NV12 payload into the per-stream latest-frame slot; the camera
+  // callback must stay cheap so the raw publishes and the IMU timer keep their
+  // cadence. A slot still pending is simply overwritten (latest stamp wins,
+  // which is exactly what FAST-LIVO2 consumes). 把 NV12 载荷拷进每流最新帧
+  // 槽；相机回调必须保持轻量，raw 发布与 IMU 定时节拍才不被拖慢。槽里还有
+  // 未处理的帧就直接覆盖（最新戳胜出，正是 FAST-LIVO2 要消费的）。
+  JpegCtx & ctx = jpeg_ctxs_[&stream - &streams_[0]];
+  const std::size_t nv12 = nv12_size(stream.combined);
+  {
+    std::lock_guard<std::mutex> lock(jpeg_mutex_);
+    if (ctx.slot.size() < nv12) {
+      ctx.slot.resize(nv12);
+    }
+    std::memcpy(ctx.slot.data(), stream.combined.data, nv12);
+    ctx.width = stream.combined.width;
+    ctx.height = stream.combined.height;
+    ctx.stamp = stamp;
+    ctx.pending = true;
+  }
+  jpeg_cv_.notify_all();
+#endif
+}
+
+void DstereoCamNode::jpeg_worker(std::size_t index)
+{
+  JpegCtx & ctx = jpeg_ctxs_[index];
+  while (true) {
+    std::unique_lock<std::mutex> lock(jpeg_mutex_);
+    jpeg_cv_.wait(lock, [this, &ctx] { return !jpeg_running_ || ctx.pending; });
+    if (!jpeg_running_) {
+      return;
+    }
+    // Hand the slot buffer to the worker and leave ours behind in the slot for
+    // the next stage; both keep their capacity, so no allocation in steady
+    // state. 槽里的缓冲交给 worker，worker 手头的留在槽里给下一帧用；两边
+    // 容量都不丢，稳态零分配。
+    ctx.slot.swap(ctx.work);
+    const uint32_t width = ctx.width;
+    const uint32_t height = ctx.height;
+    const rclcpp::Time stamp = ctx.stamp;
+    ctx.pending = false;
+    lock.unlock();
+
+    jpeg_encode_publish(streams_[index], ctx, width, height, stamp);
+  }
+}
+
+void DstereoCamNode::jpeg_encode_publish(const Stream & stream, JpegCtx & ctx,
+                                         uint32_t width, uint32_t height,
+                                         const rclcpp::Time & stamp)
+{
+#ifndef DSC_HAVE_TURBOJPEG
+  (void)stream;
+  (void)ctx;
+  (void)width;
+  (void)height;
+  (void)stamp;
+#endif
+#ifdef DSC_HAVE_TURBOJPEG
+  const auto time0 = std::chrono::steady_clock::now();
+  const uint8_t * nv12 = ctx.work.data();
+  uint32_t out_w = width;
+  uint32_t out_h = height;
+  unsigned long out_size = 0;
+  unsigned char * jpeg_out = nullptr;
+
+  if (compressed_scale_ == 0.5) {
+    out_w = width / 2;
+    out_h = height / 2;
+    // NV12 -> BGR8, ITU-R BT.601 full-range coefficients: the 2x2 box merges
+    // each luma block with its shared chroma pair, so the downscale and the
+    // color conversion happen in one pass. This is what keeps two streams of
+    // a 30 fps source inside one frame period. NV12 -> BGR8（BT.601 全范围
+    // 系数）：2x2 箱式把亮度块与共享色度对一次合并，降采样与颜色转换一趟
+    // 完成；30fps 源的双流靠它才落进单帧周期。
+    const std::size_t bgr_size = static_cast<std::size_t>(out_w) * out_h * 3;
+    if (ctx.bgr.size() < bgr_size) {
+      ctx.bgr.resize(bgr_size);
+    }
+    const uint8_t * y_plane = nv12;
+    const uint8_t * uv_plane = nv12 + static_cast<std::size_t>(width) * height;
+    uint8_t * dst = ctx.bgr.data();
+    const auto clamp8 = [](int v) {
+      return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+    };
+    for (uint32_t oy = 0; oy < out_h; ++oy) {
+      const uint32_t py0 = oy * 2;
+      const uint8_t * y0 = y_plane + static_cast<std::size_t>(py0) * width;
+      const uint8_t * y1 = y0 + width;
+      const uint8_t * uv_row = uv_plane + static_cast<std::size_t>(py0 / 2) * width;
+      uint8_t * row_out = dst + static_cast<std::size_t>(oy) * out_w * 3;
+      for (uint32_t ox = 0; ox < out_w; ++ox) {
+        const uint32_t x2 = ox * 2;
+        const int yy = (y0[x2] + y0[x2 + 1] + y1[x2] + y1[x2 + 1]) / 4;
+        // Chroma column j = x2 / 2 covers luma 2j, 2j+1; the interleaved
+        // NV12 chroma byte offset is 2j = x2 (x2 is always even here).
+        // 色度列 j = x2/2 覆盖亮度 2j、2j+1；NV12 交错色度字节偏移为 2j = x2
+        // （此处 x2 恒为偶）。
+        const int u = uv_row[x2] - 128;
+        const int v = uv_row[x2 + 1] - 128;
+        row_out[ox * 3 + 0] = clamp8(yy + (454 * u) / 256);
+        row_out[ox * 3 + 1] = clamp8(yy - (88 * u + 183 * v) / 256);
+        row_out[ox * 3 + 2] = clamp8(yy + (359 * v) / 256);
+      }
+    }
+    const std::size_t jpeg_size = tjBufSize(out_w, out_h, TJSAMP_420);
+    if (ctx.jpeg.size() < jpeg_size) {
+      ctx.jpeg.resize(jpeg_size);
+    }
+    jpeg_out = ctx.jpeg.data();
+    out_size = ctx.jpeg.size();
+    if (tjCompress2(ctx.handle, ctx.bgr.data(), static_cast<int>(out_w), 0,
+                    static_cast<int>(out_h), TJPF_BGR, &jpeg_out, &out_size,
+                    TJSAMP_420, jpeg_quality_, TJFLAG_FASTDCT) != 0) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
+        "jpeg encode failed: %s", tjGetErrorStr());
+      return;
+    }
+  } else {
+    // Full-res fast path: turbojpeg consumes the YUV planes directly, skipping
+    // the BGR conversion entirely — the 1088x2560 combined frame then encodes
+    // in ~73 ms on the X5 A55, inside the 100 ms frame grid. NV12's interleaved
+    // UV is split into separate U/V planes first. 全幅快路径：turbojpeg 直接
+    // 吃 YUV 平面、完全跳过 BGR 转换——1088x2560 拼接帧在 X5 A55 上编码约
+    // 73ms，落在 100ms 帧网格内。NV12 交错的 UV 先拆成独立 U/V 平面。
+    const std::size_t cw = width / 2;
+    const std::size_t ch = height / 2;
+    if (ctx.u_plane.size() < cw * ch) {
+      ctx.u_plane.resize(cw * ch);
+      ctx.v_plane.resize(cw * ch);
+    }
+    const uint8_t * uv_src = nv12 + static_cast<std::size_t>(width) * height;
+    uint8_t * u = ctx.u_plane.data();
+    uint8_t * v = ctx.v_plane.data();
+    for (std::size_t j = 0; j < ch; ++j) {
+      const uint8_t * uv = uv_src + j * width;
+      uint8_t * ur = u + j * cw;
+      uint8_t * vr = v + j * cw;
+      for (std::size_t i = 0; i < cw; ++i) {
+        ur[i] = uv[2 * i];
+        vr[i] = uv[2 * i + 1];
+      }
+    }
+    const std::size_t jpeg_size = tjBufSize(width, height, TJSAMP_420);
+    if (ctx.jpeg.size() < jpeg_size) {
+      ctx.jpeg.resize(jpeg_size);
+    }
+    const unsigned char * planes[3] = {nv12, u, v};
+    const int strides[3] = {static_cast<int>(width), static_cast<int>(cw),
+                            static_cast<int>(cw)};
+    jpeg_out = ctx.jpeg.data();
+    out_size = ctx.jpeg.size();
+    if (tjCompressFromYUVPlanes(ctx.handle, planes, static_cast<int>(width),
+                                strides, static_cast<int>(height), TJSAMP_420,
+                                &jpeg_out, &out_size, jpeg_quality_,
+                                TJFLAG_FASTDCT) != 0) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
+        "jpeg encode failed: %s", tjGetErrorStr());
+      return;
+    }
+  }
+
+  auto message = std::make_unique<sensor_msgs::msg::CompressedImage>();
+  message->header.stamp = stamp;
+  message->header.frame_id = stream.left_frame;
+  message->format = "jpeg";
+  message->data.assign(jpeg_out, jpeg_out + out_size);
+  stream.compressed_publisher->publish(std::move(message));
+
+  const double ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - time0).count();
+  RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), kFpsLogIntervalSec * 1000,
+    "%s compressed %ux%u q%d jpeg -> %lu KB in %.1f ms",
+    stream_name(stream.type), out_w, out_h, jpeg_quality_,
+    static_cast<unsigned long>(out_size / 1024), ms);
+#endif
 }
 
 void DstereoCamNode::camera_callback()
@@ -778,9 +1082,34 @@ DstereoCamNode::~DstereoCamNode()
   if (fps_timer_) {
     fps_timer_->cancel();
   }
+#ifdef DSC_HAVE_TURBOJPEG
+  // Stop the JPEG worker before the streams (and the publishers they own) are
+  // torn down: it must finish any in-flight encode and hand back its slot
+  // swallow. 在释放流（及其发布器）之前先停掉 JPEG worker：让在途的编码结束、
+  // 槽位回交，避免 worker 用到已释放的帧缓冲。
+  {
+    std::lock_guard<std::mutex> lock(jpeg_mutex_);
+    jpeg_running_ = false;
+  }
+  jpeg_cv_.notify_all();
+  for (auto & thread : jpeg_threads_) {
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+#endif
   for (auto & stream : streams_) {
     release_stream(stream);
   }
+
+#ifdef DSC_HAVE_TURBOJPEG
+  for (auto & ctx : jpeg_ctxs_) {
+    if (ctx.handle != nullptr) {
+      tjDestroy(ctx.handle);
+      ctx.handle = nullptr;
+    }
+  }
+#endif
 
   if (device_ != nullptr) {
     if (started_) {

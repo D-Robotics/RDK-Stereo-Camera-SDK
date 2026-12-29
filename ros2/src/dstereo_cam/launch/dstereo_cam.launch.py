@@ -46,6 +46,27 @@ ARGUMENTS = (
         "set 1.0 to publish the acceleration in g units",
     ),
     (
+        "compressed_enable",
+        "false",
+        bool,
+        "Publish a JPEG copy of each stitched combined image (format jpeg) on "
+        "<combined topic>/compressed; requires a TurboJPEG build of the node",
+    ),
+    (
+        "compressed_scale",
+        "0.5",
+        float,
+        "Downscale factor of the JPEG copy (0.5 or 1.0; 1.0 = full "
+        "resolution). Half keeps the encode time inside one frame period on "
+        "RDK X5 (full resolution measures ~85 ms there)",
+    ),
+    (
+        "jpeg_quality",
+        "85",
+        int,
+        "JPEG quality of the compressed copy, 1-100",
+    ),
+    (
         "timestamp_exposure_start",
         "false",
         bool,

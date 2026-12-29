@@ -13,6 +13,7 @@
 #   ./run_dstereo_cam.sh --native_stitch none
 #   ./run_dstereo_cam.sh --timestamp_exposure_start False
 #   ./run_dstereo_cam.sh --gravity 1.0   # IMU 加速度发布单位变为 g
+#   ./run_dstereo_cam.sh --compressed_enable True
 #
 # 参数 (均可省略, 用下方默认值):
 #   --device --eeprom_file --fps --odr
@@ -20,11 +21,17 @@
 #                    设为 1.0 时 /imu 加速度单位就是 g, 不再是 m/s²)
 #   --native_enable --native_width --native_height --native_stitch
 #   --rectify_enable --rectify_width --rectify_height --rectify_stitch
+#   --compressed_enable (True=发布 combined 帧的 JPEG 压缩图; 需节点编译时带 TurboJPEG)
+#   --compressed_scale  (压缩图降采样系数: 0.5 或 1.0; X5 全分辨率编码约 85ms,
+#                        默认 0.5 半分辨率可落入单帧预算)
+#   --jpeg_quality (JPEG 质量 1-100)
 #   --log_level
 #   --timestamp_exposure_start (True=曝光起点/触发沿, False=曝光中点近似)
 #
 # 话题 (固定): /camera/native/{left,right,combined}(/camera_info) 原生流
 #              /camera/rectify/{left,right,combined}(/camera_info) 矫正流
+#              /camera/native/combined/compressed  原生 combined 压缩图 (需压缩开关打开)
+#              /camera/rectify/combined/compressed 矫正 combined 压缩图 (需压缩开关打开)
 #              /imu                    IMU (若相机带 IMU)
 #
 # native_stitch/rectify_stitch 取值: none | left_right | right_left | top_bottom | bottom_top
@@ -44,6 +51,9 @@ fps=30                  # camera frame rate
 odr=200                 # IMU output data rate, Hz
 gravity=9.80665   # IMU 加速度每 1g 对应的 m/s²（标准重力）；设为 1.0 时发布单位为 g
 timestamp_exposure_start=True # 帧时间戳语义: True=曝光起点(触发沿), False=曝光中点近似
+compressed_enable=False # JPEG 压缩图发布（/camera/*/combined/compressed，供 FAST-LIVO2 等外部消费）
+compressed_scale=0.5  # 压缩图降采样系数 0.5/1.0；X5 全分辨率编码约 85ms，0.5 半分辨率落入单帧预算
+jpeg_quality=85       # JPEG 质量 1-100
 native_enable=True      # native stream: sensor-resolution fisheye
 native_width=1088       # native eye width
 native_height=1280      # native eye height (竖屏)
@@ -62,6 +72,9 @@ while [[ $# -gt 0 ]]; do
     --odr) odr=$2; shift 2 ;;
     --gravity) gravity=$2; shift 2 ;;
     --timestamp_exposure_start) timestamp_exposure_start=$2; shift 2 ;;
+    --compressed_enable) compressed_enable=$2; shift 2 ;;
+    --compressed_scale) compressed_scale=$2; shift 2 ;;
+    --jpeg_quality) jpeg_quality=$2; shift 2 ;;
     --native_enable) native_enable=$2; shift 2 ;;
     --native_width) native_width=$2; shift 2 ;;
     --native_height) native_height=$2; shift 2 ;;
@@ -83,6 +96,9 @@ exec ros2 run dstereo_cam dstereo_cam_node --ros-args \
 -p fps:=$fps -p odr:=$odr \
 -p gravity:=$gravity \
 -p timestamp_exposure_start:=$timestamp_exposure_start \
+-p compressed_enable:=$compressed_enable \
+-p compressed_scale:=$compressed_scale \
+-p jpeg_quality:=$jpeg_quality \
 -p native_enable:=$native_enable \
 -p native_width:=$native_width -p native_height:=$native_height \
 -p native_stitch:=$native_stitch \

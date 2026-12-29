@@ -14,14 +14,20 @@
 #   ./run_sync_all.sh --rectify_width 960 --rectify_height 540
 #   ./run_sync_all.sh --odr 400
 #   ./run_sync_all.sh --gravity 9.80665   # IMU 加速度发布单位变回 m/s²
+#   ./run_sync_all.sh --compressed_enable True   # 发布 JPEG 压缩图给 FAST-LIVO2
 #
 # 参数 (均可省略, 用下方默认值):
 #   --native_width --native_height   native 流单目分辨率 (默认 1088x1280 竖屏)
-#   --rectify_width --rectify_height rectify 流单目分辨率 (默认 640x352)
+#   --rectify_width --rectify_height rectify 流单目分辨率 (默认 1088x1280 竖屏)
 #   --odr                            IMU 输出频率, Hz (默认 200)
 #   --gravity                  IMU 加速度每 1g 对应的 m/s² 换算系数 (默认 1.0,
 #                                    即加速度直接以 g 为单位发布; 设为 9.80665
 #                                    时发布单位变回 m/s²)
+#   --compressed_enable        True=每个 combined 帧发布 JPEG 压缩图
+#                                    (/camera/*/combined/compressed; 默认 True)
+#   --compressed_scale         压缩图降采样系数 0.5/1.0 (默认 1.0; 1.0 全幅走
+#                                    NV12 直喂快路径 ~73ms 落进 100ms 网格, 0.5 半幅给 30fps 部署)
+#   --jpeg_quality             JPEG 质量 1-100 (默认 85)
 #
 # 同步部署的其余配置固定写死不暴露: device=A1P、fps=10（帧挂雷达 100ms
 # 网格）、timestamp_exposure_start=True（曝光起点对齐雷达）、native/rectify
@@ -40,16 +46,22 @@ export DSC_TRACKER_FSYNC_DEBUG=0
 
 odr=200                 # IMU output data rate, Hz
 gravity=1.0             # IMU 加速度每 1g 对应的 m/s² 换算系数；默认 1.0 即单位 g，设 9.80665 则发布 m/s²
+compressed_enable=True  # JPEG 压缩图发布（/camera/*/combined/compressed，供 FAST-LIVO2 等外部消费）
+compressed_scale=1.0    # 压缩图降采样系数 0.5/1.0；1.0 全幅走 NV12 直喂快路径（~73ms 落 100ms 网格），0.5 半幅给 30fps 部署
+jpeg_quality=85         # JPEG 质量 1-100
 native_width=1088       # native eye width
 native_height=1280      # native eye height (竖屏)
-rectify_width=640       # rectify eye width
-rectify_height=352      # rectify eye height
+rectify_width=1088       # rectify eye width
+rectify_height=1280      # rectify eye height
 
 LAUNCH_ARGS=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --odr) odr=$2; shift 2 ;;
     --gravity) gravity=$2; shift 2 ;;
+    --compressed_enable) compressed_enable=$2; shift 2 ;;
+    --compressed_scale) compressed_scale=$2; shift 2 ;;
+    --jpeg_quality) jpeg_quality=$2; shift 2 ;;
     --native_width) native_width=$2; shift 2 ;;
     --native_height) native_height=$2; shift 2 ;;
     --rectify_width) rectify_width=$2; shift 2 ;;
@@ -68,6 +80,9 @@ exec ros2 launch dstereo_cam sync_all.launch.py \
   rectify_stitch:=top_bottom \
   odr:="$odr" \
   gravity:="$gravity" \
+  compressed_enable:="$compressed_enable" \
+  compressed_scale:="$compressed_scale" \
+  jpeg_quality:="$jpeg_quality" \
   native_width:="$native_width" \
   native_height:="$native_height" \
   rectify_width:="$rectify_width" \

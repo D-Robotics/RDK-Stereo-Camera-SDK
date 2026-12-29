@@ -32,6 +32,8 @@
 | `ros2/src/dstereo_cam/launch/sync_all.launch.py`    | **新增（untracked）**。同步部署统一启动：一个 launch 拉起雷达驱动 + 相机节点，默认 fps=10、grid_lock=true、**grid_phase_us=250**、timestamp_exposure_start=true、native 1088×1280 + rectify 640×352 均 top_bottom、domain=52、`LD_LIBRARY_PATH=install/lib 优先`                                                                                                                         |
 | `ros2/src/dstereo_cam/launch/sync_check.launch.py`  | **新增（untracked）**。观察节点启动（话题参数化，默认 native/combined + /livox/lidar）                                                                                                                                                                                                                                                                                                   |
 | `ros2/src/dstereo_cam/src/sync_check_node.cpp`      | **新增（untracked）**。观察节点：ApproximateTime 把两条 10Hz 流逐帧配对（相机 /camera/native/combined + 雷达 /livox/lidar），每配上一对打印一行 `[sync] img=… lidar=… delta=…`；不做统计、不设阈值、不进链路                                                                                                                                                                             |
+| `ros2/src/dstereo_cam/src/dstereo_cam_node.cpp`（压缩图特性） | 直发 `/camera/{native,rectify}/combined/compressed` JPEG（turbojpeg）；每流一个后台编码线程 + latest-wins 槽；scale 1.0 走 **NV12 直喂** tjCompressFromYUVPlanes（跳 BGR），0.5 走 2×2 BGR 降采样 tjCompress2；每流独立 tjhandle（libjpeg 非线程安全）；实现与实测见第 7 章 |
+| `ros2/src/dstereo_cam/CMakeLists.txt`（压缩图特性）  | turbojpeg 探测 + `DSC_HAVE_TURBOJPEG` 条件编译：带库编译压缩发布，缺库环境自动降级（不编压缩路径，行为不变）                                                                                                                                                                                                                                                              |
 
 ## 1.3 本仓库外配套（随板走，不进仓）
 
@@ -512,13 +514,14 @@ sshpass -p root ssh root@10.112.148.37 '
 
 ## 4.3 起同步栈：`run_sync_all.sh`
 
-### 脚本内容（板端现役原文；已把一处临时注释改写为无代号表述）
+### 脚本内容（板端现役原文；仓库同路径文件已与其保持一致）
 
 ```bash
 #!/bin/bash
 #
-# RDK X5 雷达-相机-IMU 同步栈统一启动（Mid360s + A1P 双目 + 板载 IMU）
-# 一个 launch 拉起 livox_ros_driver2 + dstereo_cam 两个节点。
+# RDK X5 雷达-相机-IMU 同步栈统一启动（Mid360s + A1P 双目 + ICM-42688-P）
+# 一个 launch 拉起 livox_ros_driver2 + dstereo_cam 两个节点，替代
+# run_mid360s.sh + run_dstereo_cam.sh 分启。
 #
 # PTP 主钟 / 系统时钟纪律由 systemd 服务 livox-ptp4l / livox-phc2sys 常驻
 # 管理（开机自启），不在本脚本内启动。雷达自行锁定 PTP 主钟，相机门闩时间戳
@@ -529,11 +532,21 @@ sshpass -p root ssh root@10.112.148.37 '
 #   ./run_sync_all.sh --native_width 640 --native_height 400
 #   ./run_sync_all.sh --rectify_width 960 --rectify_height 540
 #   ./run_sync_all.sh --odr 400
+#   ./run_sync_all.sh --gravity 9.80665   # IMU 加速度发布单位变回 m/s²
+#   ./run_sync_all.sh --compressed_enable True   # 发布 JPEG 压缩图给 FAST-LIVO2
 #
 # 参数 (均可省略, 用下方默认值):
 #   --native_width --native_height   native 流单目分辨率 (默认 1088x1280 竖屏)
-#   --rectify_width --rectify_height rectify 流单目分辨率 (默认 640x352)
+#   --rectify_width --rectify_height rectify 流单目分辨率 (默认 1088x1280 竖屏)
 #   --odr                            IMU 输出频率, Hz (默认 200)
+#   --gravity                  IMU 加速度每 1g 对应的 m/s² 换算系数 (默认 1.0,
+#                                    即加速度直接以 g 为单位发布; 设为 9.80665
+#                                    时发布单位变回 m/s²)
+#   --compressed_enable        True=每个 combined 帧发布 JPEG 压缩图
+#                                    (/camera/*/combined/compressed; 默认 True)
+#   --compressed_scale         压缩图降采样系数 0.5/1.0 (默认 1.0; 1.0 全幅走
+#                                    NV12 直喂快路径 ~73ms 落进 100ms 网格, 0.5 半幅给 30fps 部署)
+#   --jpeg_quality             JPEG 质量 1-100 (默认 85)
 #
 # 同步部署的其余配置固定写死不暴露: device=A1P、fps=10（帧挂雷达 100ms
 # 网格）、timestamp_exposure_start=True（曝光起点对齐雷达）、native/rectify
@@ -546,20 +559,28 @@ source "$SCRIPT_DIR/install/setup.bash"
 export ROS_DOMAIN_ID=52
 # .so 路径无需手写 export：source install/setup.bash 时包的 ament 钩子已把
 # install/lib 前置进 LD_LIBRARY_PATH（部署的 libdstereocam/livox SDK 优先于系统旧库）。
-# tracker 调试插桩（测试期）：每 FSYNC 打印 count/dt/measured/period 一行，
-# 野值拒绝另打 REJECTED 行；定位 IMU 戳阶跃问题后关闭此行。
-export DSC_TRACKER_FSYNC_DEBUG=1
+# M1 插桩（测试期）：tracker 每 FSYNC 打印 count/dt/measured/period 一行，
+# 野值拒绝另打 REJECTED 行；定位 IMU 戳 +2.1s 阶跃根因后关掉此行。
+export DSC_TRACKER_FSYNC_DEBUG=0
 
 odr=200                 # IMU output data rate, Hz
+gravity=1.0             # IMU 加速度每 1g 对应的 m/s² 换算系数；默认 1.0 即单位 g，设 9.80665 则发布 m/s²
+compressed_enable=True  # JPEG 压缩图发布（/camera/*/combined/compressed，供 FAST-LIVO2 等外部消费）
+compressed_scale=1.0    # 压缩图降采样系数 0.5/1.0；1.0 全幅走 NV12 直喂快路径（~73ms 落 100ms 网格），0.5 半幅给 30fps 部署
+jpeg_quality=85         # JPEG 质量 1-100
 native_width=1088       # native eye width
 native_height=1280      # native eye height (竖屏)
-rectify_width=640       # rectify eye width
-rectify_height=352      # rectify eye height
+rectify_width=1088       # rectify eye width
+rectify_height=1280      # rectify eye height
 
 LAUNCH_ARGS=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --odr) odr=$2; shift 2 ;;
+    --gravity) gravity=$2; shift 2 ;;
+    --compressed_enable) compressed_enable=$2; shift 2 ;;
+    --compressed_scale) compressed_scale=$2; shift 2 ;;
+    --jpeg_quality) jpeg_quality=$2; shift 2 ;;
     --native_width) native_width=$2; shift 2 ;;
     --native_height) native_height=$2; shift 2 ;;
     --rectify_width) rectify_width=$2; shift 2 ;;
@@ -577,6 +598,10 @@ exec ros2 launch dstereo_cam sync_all.launch.py \
   native_stitch:=top_bottom \
   rectify_stitch:=top_bottom \
   odr:="$odr" \
+  gravity:="$gravity" \
+  compressed_enable:="$compressed_enable" \
+  compressed_scale:="$compressed_scale" \
+  jpeg_quality:="$jpeg_quality" \
   native_width:="$native_width" \
   native_height:="$native_height" \
   rectify_width:="$rectify_width" \
@@ -594,10 +619,12 @@ bash run_sync_all.sh                                            # 默认同步�
 bash run_sync_all.sh --rectify_width 960 --rectify_height 540   # 手动控制 rectify 分辨率
 bash run_sync_all.sh --native_width 640 --native_height 400     # 手动控制 native 分辨率
 bash run_sync_all.sh --odr 400                                  # 手动控制 IMU 频率
+bash run_sync_all.sh --compressed_enable False                  # 关掉压缩图（省 CPU）
+bash run_sync_all.sh --compressed_scale 0.5                     # 压缩图降至半幅（30fps 部署档）
 bash run_sync_all.sh grid_phase_us:=250                         # 其余 launch 参数仍可透传
 ```
 
-按打印顺序应看到以下六个签名（示例数值每次运行略有不同）：
+按打印顺序应看到以下七个签名（示例数值每次运行略有不同）：
 
 1. **相机节点初始化行**
    `[INFO] [...] [dstereo_cam_node]: device A1P, eeprom hardware, calibration loaded, IMU present (ICM-42607-C)`
@@ -618,9 +645,12 @@ bash run_sync_all.sh grid_phase_us:=250                         # 其余 launch 
    `0` 或不设关闭，拒绝行常开）
    `[tracker] fsync#N imu_samples_per_fsync=... fsync_edge_phase=...ms imu_measured_period=...ms imu_estimated_period=...ms accept`
    —— 每 FSYNC 一行，正常应全是 accept；偶尔 `reject`（野值过滤拦下毛刺）也属正常。
+7. **压缩图编码行**（压缩流每流每 5 秒打一行，实现见第 7 章）
+   `native compressed 1088x2560 q85 jpeg -> 8xx KB in ~5x ms`（rectify 流同款）
+   —— 全幅 NV12 直喂编码落在 100ms 网格内（典型 52-80ms）；不打印即 `--compressed_enable` 关闭。
 
-1–3 是相机的（第 3 条每 5 秒一次），4–5 与雷达相关，6 是 tracker（IMU 侧）调试行。
-1–5 全部出现即第 2 层健康。
+1–3 是相机的（第 3 条每 5 秒一次），4–5 与雷达相关，6 是 tracker（IMU 侧）调试行，
+7 是压缩图流（后台线程，不影响 3 的节拍）。1–5 全部出现即第 2 层健康。
 
 ## 4.4 观察同步质量：`run_sync_check.sh`
 
@@ -682,12 +712,14 @@ bash run_sync_check.sh
 | 1   | 服务 | `systemctl is-active livox-ptp4l livox-phc2sys livox-ntp-once` | 三 active                                                                                                                                                                                         |
 | 2   | 服务 | ntp 禁用 + one-shot 完成（§4.2 全查命令）                      | ntp 两项 `disabled`；one-shot 日志出现 `done. step=+…`（只向前）；`hwclock` ≈ 真实时间                                                                                                            |
 | 3   | 服务 | ptp4l / phc2sys 日志（§4.2 全查命令）                          | 主钟判定行出现；phc2sys 持续刷 offset 行（ns~µs 级）                                                                                                                                              |
-| 4   | 栈   | `run_sync_all.sh` 输出                                         | 相机初始化行 + `[grid-lock] ... -> converged` + 相机 `publish FPS: native = 10.0 Hz, rectify = 10.0 Hz, imu = 200.0 Hz` + `publish FPS: lidar = 10.0 Hz, imu = 200.0 Hz` + `Synchronized by PTP!` |
-| 5   | 栈   | 伺服意外降级                                                   | 极少数情况出 `servo did not converge: ... camera keeps last phase`：保留末次相位继续出流，属设计内降级，相位仍接近目标带（只是没进 ±50µs 判据）                                                   |
-| 6   | 观测 | `run_sync_check.sh` 输出                                       | 持续 `[sync]` 行且 delta 亚 ms 级                                                                                                                                                                 |
+| 4   | 栈   | `run_sync_all.sh` 输出                                         | 相机初始化行 + `[grid-lock] ... -> converged` + 相机 `publish FPS: native = 10.0 Hz, rectify = 10.0 Hz, imu = 200.0 Hz` + `publish FPS: lidar = 10.0 Hz, imu = 200.0 Hz` + `Synchronized by PTP!` + 每流每 5s 的 `xxx compressed 1088x2560 q85 jpeg -> ... in ~5x ms` |
+| 5   | 栈   | 四话题 `ros2 topic hz`（IP 同域 52，各测 ~16s）                | native/rectify 的 combined 与 combined/compressed 四话题均 ~10.0 Hz；压缩图 `imdecode` 解出全幅 (2560,1088,3)（§7.3 实测表）        |
+| 6   | 栈   | 伺服意外降级                                                   | 极少数情况出 `servo did not converge: ... camera keeps last phase`：保留末次相位继续出流，属设计内降级，相位仍接近目标带（只是没进 ±50µs 判据）                                                   |
+| 7   | 观测 | `run_sync_check.sh` 输出                                       | 持续 `[sync]` 行且 delta 亚 ms 级                                                                                                                                                                 |
 
-1、2、3、4、6 全绿 = 雷达-相机-IMU 已正常同步：三源同域（PTP 墙钟）、相机曝光起点
-落网格 +250µs、雷达帧戳落网格 +246µs（固件天然）、IMU 与相机同沿锁相。
+1、2、3、4、5、7 全绿 = 雷达-相机-IMU 已正常同步且压缩图流满帧：三源同域（PTP 墙钟）、
+相机曝光起点落网格 +250µs、雷达帧戳落网格 +246µs（固件天然）、IMU 与相机同沿锁相、
+两条全幅 JPEG 压缩流各 10Hz（每流独立编码线程，不挤占 raw/IMU 节拍）。
 
 ## 4.6 常见异常与停机
 
@@ -1057,3 +1089,70 @@ livox-ntp-once + 纪元门闩）在本次会话同样成立。
 
 **局限**：单板（37）单次连续 ~1h 会话的结论；跨重启与更长时长的行为不在
 本量测范围内。原始采集日志留存板端 `/root/zhikang.zeng/mid360/c3_longrun_1229/`。
+
+# 7 压缩图流：NV12→JPEG 直喂实现与测试（2026-12-29）
+
+## 7.1 动机与话题
+
+FAST-LIVO2 等消费端订阅一张图即可多格式解码（CompressedImage 走 cv::imdecode），
+但原始路径 cv_bridge 只认 bgr8，读不了本节点发布的 NV12 Image。因此节点为每个
+combined 帧直发一张 JPEG 压缩图，与原始话题并存：
+
+| 话题 | 类型 | 默认分辨率 |
+| --- | --- | --- |
+| `/camera/native/combined/compressed` | `sensor_msgs/msg/CompressedImage` (JPEG) | 1088×2560 全幅 top_bottom |
+| `/camera/rectify/combined/compressed` | `sensor_msgs/msg/CompressedImage` (JPEG) | 1088×2560 全幅 top_bottom |
+
+frame_id 沿用对应流。控制参数：`--compressed_enable`（默认 True）、
+`--compressed_scale`（0.5/1.0，默认 1.0）、`--jpeg_quality`（默认 85）；
+scale 传其它值被节点参数校验拒绝并回落 0.5（打 WARN 日志）。
+
+## 7.2 实现：NV12 → JPEG 的两条路径
+
+**异步线程模型（关键边界）**——同步编码会把单线程 executor 饿死（实测 raw 掉到
+12Hz、IMU 掉到 6.6Hz）。落法：
+
+- camera_callback 只 memcpy NV12 进每流最新帧槽（latest-wins，worker 忙时直接
+  覆盖旧槽）+ notify；mutex 不进编码
+- 每个流一个后台编码线程（共 2 个），槽 ⇄ 工作缓冲 `swap` 乒乓零分配
+- **每流独立 tjhandle**：libjpeg 的 setjmp/longjmp 出错恢复非线程安全，两个线程
+  共用一个 handle 时 A 线程的 jmp_buf 被 B 覆盖，出错 longjmp 进失效栈帧 → glibc
+  直接 abort（板端实测 `*** longjmp causes uninitialized stack frame ***`，exit -6）。
+  独立 handle 根治。析构先 notify+join 全部线程再 release_stream/tjDestroy
+- 参数 `compressed_scale`/`jpeg_quality` 在每个 combined 帧上即时生效
+
+**scale=1.0（sync 部署默认）——NV12 平面直喂**：
+
+1. 把 NV12 交织的 UV 区剥离成独立 U/V 平面（各 w/2 × h/2，步长 w/2）——纯内存搬移；
+2. `tjCompressFromYUVPlanes(handle, {Y, U, V}, w, {w, w/2, w/2}, h, TJSAMP_420,
+   quality, TJFLAG_FASTDCT)`——turbojpeg 直接吃 YUV 平面，**整体跳过 BGR 转换**。
+   板端实测单帧 52–80ms、677–839KB（旧 BGR 管线的 0.5 半幅≈35ms、全幅 118–142ms，
+   快路径全幅只比旧半幅贵约一倍，才让 10Hz 网格装得下）。
+
+**scale=0.5（30fps 部署档）**——2×2 箱式 BGR 降采样 + `tjCompress2`，544×1280
+约 35ms。`run_dstereo_cam.sh`（30fps）默认 `compressed_enable=False` 不变，需要时显式开。
+
+## 7.3 测试结果（37 板，2026-12-29）
+
+起栈：`run_sync_all.sh` 无参（即 enable=True / scale=1.0 / q85，native 与 rectify
+均为 1088×1280）。四个 combined 话题逐次 `ros2 topic hz` 测 ~16s：
+
+| 话题 | 实测频率 | 分辨率验证 |
+| --- | --- | --- |
+| `/camera/native/combined` | 10.001 Hz | 原始 1088×2560 |
+| `/camera/rectify/combined` | 9.999 Hz | 原始 1088×2560 |
+| `/camera/native/combined/compressed` | **10.011 Hz**（26s 稳态窗） | cv2.imdecode 解出 **(2560, 1088, 3)** 全幅 |
+| `/camera/rectify/combined/compressed` | 10.006 Hz | cv2.imdecode 解出 **(2560, 1088, 3)** 全幅 |
+
+要点：
+
+- **两路压缩与两路原始全部跑满 10Hz**，达成「compressed 也是 1088×1280 全分辨率」
+  的要求（无半幅）。启动后最先一帧编码约 80ms 属首帧分配瞬态，之后稳态 ~52–68ms；
+  首次测量曾得 9.922Hz（128 样本里落 1 帧）即此瞬态所致，长窗复测 10.011Hz。
+- **raw/IMU 节拍完全不受压缩负载影响**：相机 `native=rectify=10.0 Hz, imu=199.2 Hz`、
+  雷达 `lidar=10.0 Hz, imu=200.0 Hz`、PTP 锁定全程不变（编码在独立后台线程）。
+- 容量模型（供调参参考）：压缩 Hz ≈ 每帧编码耗时倒数 ÷ 流数。v1 单 worker + BGR
+  管线全幅只能 4.2Hz/流；v2 每流 worker + YUV 直喂后 10Hz 源双流全幅满覆盖。
+- 停机干净：相机节点 `process has finished cleanly`、无 core；三 unit 存活。
+  livox 节点 TERM 退出 exit -11 是既有驱动退出怪癖（SDK deinit 后段错误），与本特性无关。
+- 编码日志签名：`native compressed 1088x2560 q85 jpeg -> 838 KB in 53.0 ms`（每流每 5s）。

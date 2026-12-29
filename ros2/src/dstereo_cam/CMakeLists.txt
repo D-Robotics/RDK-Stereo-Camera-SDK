@@ -58,6 +58,22 @@ target_link_libraries(dstereo_cam_node ${DSC_LIBRARY})
 ament_target_dependencies(dstereo_cam_node
   rclcpp sensor_msgs geometry_msgs builtin_interfaces tf2_ros)
 
+# Optional TurboJPEG for the compressed-image publisher: present on X5-class
+# sysroots, absent on others - a build without it logs a warning and disables
+# the feature (compressed_enable then degrades to off at runtime).
+# 压缩图发布的可选依赖 TurboJPEG：X5 类 sysroot 有、其它平台可能没有——没有时
+# 配置期告警并禁用该特性（compressed_enable 运行时降级为关闭）。
+find_path(TURBOJPEG_INCLUDE_DIR turbojpeg.h)
+find_library(TURBOJPEG_LIBRARY NAMES turbojpeg)
+if(TURBOJPEG_INCLUDE_DIR AND TURBOJPEG_LIBRARY)
+  message(STATUS "turbojpeg found: ${TURBOJPEG_LIBRARY} (compressed publish enabled)")
+  target_include_directories(dstereo_cam_node PRIVATE ${TURBOJPEG_INCLUDE_DIR})
+  target_link_libraries(dstereo_cam_node ${TURBOJPEG_LIBRARY})
+  target_compile_definitions(dstereo_cam_node PRIVATE DSC_HAVE_TURBOJPEG=1)
+else()
+  message(WARNING "turbojpeg not found; compressed publish disabled in this build")
+endif()
+
 # Stamp-sync observer: ApproximateTime-syncs the camera image stream against
 # the Livox LiDAR CustomMsg stream and prints the stamp delta of every pair.
 # Built only when the Livox driver package is present (B2).
