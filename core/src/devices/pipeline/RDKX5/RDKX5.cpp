@@ -173,6 +173,19 @@ struct Pipeline::Impl {
         uint32_t height = 0;
     };
     Stream stream[kStreams] = {};
+
+    // Pristine per-stream calibration, snapshotted once at the entry of init().
+    // stereo_rectify/stereo_resize edit their working copy and write the edited
+    // model back through the caller's pointer for camera_info publication; the
+    // grid-lock servo re-opens the pipeline and must NOT feed that edited model
+    // (pinhole, zero distortion, re-scaled) into another rectification pass --
+    // it turned the rectify grid into an identity and published a near-native
+    // image after every reopen.
+    // 每个流的原始标定，在 init() 入口一次性快照。stereo_rectify/stereo_resize
+    // 会改写工作副本并把改写后的模型经调用方指针回写（供 camera_info 发布）；
+    // 网格伺服的流水线重开绝不能把改写后的模型（针孔、零畸变、已缩放）再喂给
+    // 下一次矫正——那会使 rectify 网格退化为恒等，每次重开后发布近似 native 的图。
+    StereoImuModel cal_input[kStreams] = {};
 };
 
 Pipeline::Pipeline(
@@ -232,6 +245,16 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
     const int install_angle =
         ((cfg.rectify_enable ? rectify_cal : native_cal)->install_angle % 360 + 360) % 360;
     if(install_angle % 90 != 0)return Status::ParamError;
+
+    // Snapshot the pristine source models once per init(): every servo reopen
+    // re-runs the rectification over THIS calibration, never over the edited
+    // model that stereo_rectify/stereo_resize write back through native_cal /
+    // rectify_cal for camera_info publication.
+    // 每次 init() 只快照一次原始模型：伺服每次重开都在这份标定上重新矫正，
+    // 绝不在 stereo_rectify/stereo_resize 经 native_cal / rectify_cal 回写
+    // 发布过的改写模型上再算。
+    if(native_cal)impl_->cal_input[static_cast<std::size_t>(VflowType::Native)] = *native_cal;
+    if(rectify_cal)impl_->cal_input[static_cast<std::size_t>(VflowType::Rectify)] = *rectify_cal;
 
     /* P0/C2: wrap the open pass in a lambda so the in-process phase servo can run
        it up to six times: measure the exposure-start phase -> calibrate the
@@ -376,7 +399,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
     std::vector<RemapPoint> rectify_left, rectify_right;
 
     if(native_stream.enabled){
-        StereoImuModel cal = *native_cal;
+        StereoImuModel cal = impl_->cal_input[static_cast<std::size_t>(VflowType::Native)];
         scale_calibration(cal, static_cast<double>(native_vse_width) / impl_->input_w);
         const Status st = base::stereo_resize(&cal, native_vse_width, native_vse_height,
                                               native_stream.width, native_stream.height,
@@ -389,7 +412,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
     }
 
     if(rectify_stream.enabled){
-        StereoImuModel cal = *rectify_cal;
+        StereoImuModel cal = impl_->cal_input[static_cast<std::size_t>(VflowType::Rectify)];
         scale_calibration(cal, static_cast<double>(rectify_vse_width) / impl_->input_w);
         const Status st = base::stereo_rectify(&cal, rectify_vse_width, rectify_vse_height,
                                                rectify_stream.width, rectify_stream.height,
