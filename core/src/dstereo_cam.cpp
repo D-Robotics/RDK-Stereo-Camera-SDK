@@ -188,7 +188,14 @@ static void imu_thread_func(dsc_device_t *dev)
             pkt.is_fsync = p.is_fsync;
             // Compensate the published sample, not the tracker's FSYNC timebase.
             // 补偿对外发布的采样，而不是跟踪器的 FSYNC 时基。
-            pkt.timestamp_ns = timestamp_ns - dev->imu_group_delay_ns;
+            // The slave clock is anchored on the raw boot-epoch trigger latch,
+            // so inherit the pipeline's boot-epoch -> wall shift to land the
+            // packet in the same time domain as the image stamps.
+            // 从钟锚定裸开机纪元触发门闩，故继承流水线的开机纪元→墙上平移，
+            // 使包与图像戳落在同一时间域。
+            pkt.timestamp_ns = static_cast<uint64_t>(
+                static_cast<int64_t>(timestamp_ns - dev->imu_group_delay_ns) +
+                dev->pipeline->wall_offset_ns());
             dev->imu_fifo->push(pkt);
         }
         if(dev->state.load() != Status::Ok)break;

@@ -75,6 +75,17 @@ public:
      */
     bool frame_stamp_wall_domain() const;
 
+    /**
+     * The boot-epoch -> wall shift that get_frame adds to every frame stamp.
+     * IMU packet timestamps must inherit the same shift so images and IMU
+     * leave the SDK in one time domain. Platforms without a wall mapping
+     * (RDKS100) return 0.
+     * get_frame 加到每个帧戳上的开机纪元→墙上平移。IMU 包时间戳必须继承
+     * 同一平移，图像与 IMU 离开 SDK 时处于同一时间域。无墙上映射的平台
+     * （RDKS100）返回 0。
+     */
+    int64_t wall_offset_ns() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

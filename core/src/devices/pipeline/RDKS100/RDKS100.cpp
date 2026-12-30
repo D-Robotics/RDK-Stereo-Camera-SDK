@@ -600,6 +600,15 @@ bool Pipeline::frame_stamp_wall_domain() const
     return false;
 }
 
+int64_t Pipeline::wall_offset_ns() const
+{
+    // No wall mapping on this pipeline: IMU packets stay boot-epoch exactly
+    // like the frames and the node's device_stamp handles both.
+    // 本平台无墙上映射：IMU 包与帧一样保持开机纪元，由节点的 device_stamp
+    // 统一处理。
+    return 0;
+}
+
 Status Pipeline::start(CamIndex first)
 {
     if(!impl_->inited)

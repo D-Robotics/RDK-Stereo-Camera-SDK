@@ -166,6 +166,14 @@ struct Pipeline::Impl {
     // 真；REALTIME-MONOTONIC 兜底除不掉开机可变的整秒门闩纪元差，其平移
     // 不能宣告为墙上域戳。
     bool wall_domain_valid = false;
+    // Set once the first live frame re-anchored the fallback shift
+    // (grid_lock=false): the REALTIME-MONOTONIC sample can sit whole seconds
+    // away from the latch epoch, so the fallback is calibrated on the latch
+    // itself instead. The servo's anchor-pair value always supersedes it.
+    // 首个活帧重锚兜底平移（grid_lock=false）后置位：REALTIME-MONOTONIC 采样
+    // 可能与门闩纪元差整秒，故兜底改在门闩本身上校准。伺服的锚点对值总是
+    // 覆盖它。
+    bool wall_fallback_calibrated = false;
 
     struct Stream {
         bool     enabled = false;
@@ -285,6 +293,7 @@ Status Pipeline::init(const PipelineConfig &cfg, StereoImuModel *native_cal, Ste
     // 校准写入生效值。
     impl_->wall_offset_ns = 0;
     impl_->wall_domain_valid = false;
+    impl_->wall_fallback_calibrated = false;
 
     auto &native_stream = impl_->stream[static_cast<std::size_t>(VflowType::Native)];
     native_stream.enabled = cfg.native_enable;
@@ -706,6 +715,11 @@ bool Pipeline::frame_stamp_wall_domain() const
     return impl_ && impl_->wall_domain_valid;
 }
 
+int64_t Pipeline::wall_offset_ns() const
+{
+    return impl_ ? impl_->wall_offset_ns : 0;
+}
+
 void Pipeline::deinit()
 {
     if(!impl_->inited)
@@ -825,6 +839,28 @@ Status Pipeline::get_frame(CamIndex idx, VflowType type,
     if(ts_ns == 0){
         hbn_vnode_releaseframe(c.out_node[s], c.out_chn[s], &img);
         return Status::HwError;
+    }
+
+    /* Without the grid servo (grid_lock=false) the REALTIME-MONOTONIC sample
+       from init_pass may sit whole seconds away from the latch epoch, so
+       re-anchor the wall shift on the first live frame latch itself. Both
+       image and IMU stamps inherit this single mapping, keeping the two
+       streams mutually consistent to the latch's own precision. The constant
+       one-pipeline-latency lead (~115-140 ms) left in every stamp is absorbed
+       by the fusion side. The servo's anchor-pair calibration always wins
+       (wall_domain_valid is already true when it ran).
+       未开网格伺服（grid_lock=false）时，init_pass 的 REALTIME-MONOTONIC 采样
+       可能与门闩纪元差整秒，故在首个活帧门闩本身上重锚墙上平移。图像与 IMU
+       戳继承同一映射，双流在门闩自身精度上互相对齐。每个戳里残留的一个
+       流水线延迟常数提前量（~115-140ms）由融合侧吸收。伺服锚点对校准始终
+       优先（其运行后 wall_domain_valid 已为真）。 */
+    if(!impl_->wall_domain_valid && !impl_->wall_fallback_calibrated){
+        struct timespec rt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        impl_->wall_offset_ns =
+            static_cast<int64_t>(rt.tv_sec) * 1000000000LL +
+            static_cast<int64_t>(rt.tv_nsec) - static_cast<int64_t>(ts_ns);
+        impl_->wall_fallback_calibrated = true;
     }
 
     for(uint32_t r = 0; r < height; ++r)
