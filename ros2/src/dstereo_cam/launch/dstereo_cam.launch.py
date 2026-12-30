@@ -36,6 +36,14 @@ ARGUMENTS = (
         "Raw .bin EEPROM image to use instead of the hardware EEPROM; "
         "empty reads the hardware",
     ),
+    (
+        "tuning_file",
+        "",
+        str,
+        "ISP tuning JSON name resolved in the sensor effect library path, e.g. "
+        "sc132gs_tuning_f2.0.json or sc132gsstd_tuning.json on RDK X5; empty "
+        "passes 'disable' and the driver loads its default sc132gs_tuning.json",
+    ),
     ("fps", "30", int, "Camera frames per second"),
     ("odr", "200", int, "IMU output data rate, in Hz"),
     (

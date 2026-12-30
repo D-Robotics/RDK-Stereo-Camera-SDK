@@ -255,6 +255,11 @@ private:
 
   std::string device_model_;
   std::string eeprom_file_;
+  // ISP tuning file name for the sensor effect library; empty passes "disable"
+  // and the driver loads its default tuning (sc132gs_tuning.json on RDK X5).
+  // 传感器效果库的 ISP tuning 文件名；空串传 "disable"，由驱动回退默认档
+  // （RDK X5 上为 sc132gs_tuning.json）。
+  std::string tuning_file_;
   uint32_t fps_ = 30;
   uint32_t odr_ = 200;
   // m/s^2 per 1 g for the accelerometer output; 1.0 publishes in g units.
@@ -396,6 +401,9 @@ void DstereoCamNode::read_parameters()
 {
   device_model_ = declare_parameter<std::string>("device", "GS130WI");
   eeprom_file_ = declare_parameter<std::string>("eeprom_file", "");
+  tuning_file_ = declare_parameter<std::string>("tuning_file", "");
+  RCLCPP_INFO(get_logger(), "ISP tuning file: %s",
+              tuning_file_.empty() ? "driver default" : tuning_file_.c_str());
   native_layout_ = stitch_of(declare_parameter<std::string>("native_stitch", "none"));
   rectify_layout_ = stitch_of(declare_parameter<std::string>("rectify_stitch", "none"));
   fps_ = static_cast<uint32_t>(declare_parameter<int64_t>("fps", 30));
@@ -493,6 +501,14 @@ void DstereoCamNode::open_device()
   config.camera_config.grid_phase_us = grid_phase_us_;
   config.camera_config.grid_latency_us = grid_latency_us_;
   config.imu_config.gravity = gravity_;
+  // Override the preset tuning: an empty parameter keeps the preset value
+  // (NULL on RDK X5, i.e. "disable" -> the driver default tuning); a name such
+  // as sc132gs_tuning_f2.0.json selects that effect file in the sensor library.
+  // 覆盖预设 tuning：参数留空保持预设值（RDK X5 上为 NULL，即 "disable" ->
+  // 驱动默认档）；填名（如 sc132gs_tuning_f2.0.json）则选择该效果库文件。
+  if (!tuning_file_.empty()) {
+    config.camera_config.tuning_file = tuning_file_.c_str();
+  }
 
   if (!streams_[0].enabled) {
     dsc_config_t raw_config = dstereo_cam_config_from_define(
