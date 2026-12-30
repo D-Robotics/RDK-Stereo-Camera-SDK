@@ -112,6 +112,9 @@ struct dsc_device_s {
     // 相机触发上升沿到 FSYNC 锁存边沿的时长（LPWM 脉宽）；FSYNC 锁存上升沿时为 0。
     uint64_t imu_fsync_edge_delay_ns = 0;
     uint32_t fps = 0;
+    // IMU output rate the sensor was configured for, Hz
+    // 传感器配置的 IMU 输出频率，单位 Hz
+    uint32_t imu_odr_hz = 0;
     uint16_t accel_fsr_g = 0, gyro_fsr_dps = 0;
     CamIndex fsync_camera = CamIndex::Right;
 };
@@ -693,6 +696,7 @@ dsc_err_t dsc_init(
     }
 
     dev->fps      = cc.fps;
+    dev->imu_odr_hz  = cfg->imu_config.odr_hz;
     dev->accel_fsr_g  = cfg->imu_config.accel_fsr_g;
     dev->gyro_fsr_dps = cfg->imu_config.gyro_fsr_dps;
     dev->fsync_camera = (cc.fsync_camera == DSC_CAMERA_RIGHT_IDX)
@@ -761,11 +765,11 @@ dsc_err_t dsc_start(
     if(st != Status::ThreadClosed)return to_err(st);               // faulted: deinit() first 已故障：请先 deinit()
     if(!dev->pipeline)return DSC_PARAM_ERROR;
     if(dev->imu){
-        if(dev->fps == 0)return DSC_PARAM_ERROR;
+        if(dev->fps == 0 || dev->imu_odr_hz == 0)return DSC_PARAM_ERROR;
         // Match vin.c: truncate the LPWM period to whole microseconds before converting to ns.
         // 与 vin.c 一致：LPWM 周期先截断到整微秒，再换算为纳秒。
         dev->tracker = std::make_unique<base::TimestampTracker>(
-            (1000000U / dev->fps) * 1000U);
+            (1000000U / dev->fps) * 1000U, 1000000000ULL / dev->imu_odr_hz);
     }
 
     dev->camera_on = false;
