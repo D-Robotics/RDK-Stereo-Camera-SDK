@@ -25,8 +25,6 @@
 #                                    时发布单位变回 m/s²)
 #   --compressed_enable        True=每个 combined 帧发布 JPEG 压缩图
 #                                    (/camera/*/combined/compressed; 默认 True)
-#   --compressed_scale         压缩图降采样系数 0.5/1.0 (默认 1.0; 1.0 全幅走
-#                                    NV12 直喂快路径 ~73ms 落进 100ms 网格, 0.5 半幅给 30fps 部署)
 #   --jpeg_quality             JPEG 质量 1-100 (默认 85)
 #
 # 同步部署的其余配置固定写死不暴露: device=A1P、fps=10（帧挂雷达 100ms
@@ -47,7 +45,6 @@ export DSC_TRACKER_FSYNC_DEBUG=0
 odr=200                 # IMU output data rate, Hz
 gravity=1.0             # IMU 加速度每 1g 对应的 m/s² 换算系数；默认 1.0 即单位 g，设 9.80665 则发布 m/s²
 compressed_enable=True  # JPEG 压缩图发布（/camera/*/combined/compressed，供 FAST-LIVO2 等外部消费）
-compressed_scale=1.0    # 压缩图降采样系数 0.5/1.0；1.0 全幅走 NV12 直喂快路径（~73ms 落 100ms 网格），0.5 半幅给 30fps 部署
 jpeg_quality=85         # JPEG 质量 1-100
 native_width=1088       # native eye width
 native_height=1280      # native eye height (竖屏)
@@ -60,7 +57,6 @@ while [[ $# -gt 0 ]]; do
     --odr) odr=$2; shift 2 ;;
     --gravity) gravity=$2; shift 2 ;;
     --compressed_enable) compressed_enable=$2; shift 2 ;;
-    --compressed_scale) compressed_scale=$2; shift 2 ;;
     --jpeg_quality) jpeg_quality=$2; shift 2 ;;
     --native_width) native_width=$2; shift 2 ;;
     --native_height) native_height=$2; shift 2 ;;
@@ -81,7 +77,6 @@ exec ros2 launch dstereo_cam sync_all.launch.py \
   odr:="$odr" \
   gravity:="$gravity" \
   compressed_enable:="$compressed_enable" \
-  compressed_scale:="$compressed_scale" \
   jpeg_quality:="$jpeg_quality" \
   native_width:="$native_width" \
   native_height:="$native_height" \

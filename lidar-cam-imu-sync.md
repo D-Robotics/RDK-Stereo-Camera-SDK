@@ -544,8 +544,6 @@ sshpass -p root ssh root@10.112.148.37 '
 #                                    时发布单位变回 m/s²)
 #   --compressed_enable        True=每个 combined 帧发布 JPEG 压缩图
 #                                    (/camera/*/combined/compressed; 默认 True)
-#   --compressed_scale         压缩图降采样系数 0.5/1.0 (默认 1.0; 1.0 全幅走
-#                                    NV12 直喂快路径 ~73ms 落进 100ms 网格, 0.5 半幅给 30fps 部署)
 #   --jpeg_quality             JPEG 质量 1-100 (默认 85)
 #
 # 同步部署的其余配置固定写死不暴露: device=A1P、fps=10（帧挂雷达 100ms
@@ -566,7 +564,6 @@ export DSC_TRACKER_FSYNC_DEBUG=0
 odr=200                 # IMU output data rate, Hz
 gravity=1.0             # IMU 加速度每 1g 对应的 m/s² 换算系数；默认 1.0 即单位 g，设 9.80665 则发布 m/s²
 compressed_enable=True  # JPEG 压缩图发布（/camera/*/combined/compressed，供 FAST-LIVO2 等外部消费）
-compressed_scale=1.0    # 压缩图降采样系数 0.5/1.0；1.0 全幅走 NV12 直喂快路径（~73ms 落 100ms 网格），0.5 半幅给 30fps 部署
 jpeg_quality=85         # JPEG 质量 1-100
 native_width=1088       # native eye width
 native_height=1280      # native eye height (竖屏)
@@ -579,7 +576,6 @@ while [[ $# -gt 0 ]]; do
     --odr) odr=$2; shift 2 ;;
     --gravity) gravity=$2; shift 2 ;;
     --compressed_enable) compressed_enable=$2; shift 2 ;;
-    --compressed_scale) compressed_scale=$2; shift 2 ;;
     --jpeg_quality) jpeg_quality=$2; shift 2 ;;
     --native_width) native_width=$2; shift 2 ;;
     --native_height) native_height=$2; shift 2 ;;
@@ -600,7 +596,6 @@ exec ros2 launch dstereo_cam sync_all.launch.py \
   odr:="$odr" \
   gravity:="$gravity" \
   compressed_enable:="$compressed_enable" \
-  compressed_scale:="$compressed_scale" \
   jpeg_quality:="$jpeg_quality" \
   native_width:="$native_width" \
   native_height:="$native_height" \
@@ -620,7 +615,6 @@ bash run_sync_all.sh --rectify_width 960 --rectify_height 540   # 手动控制 r
 bash run_sync_all.sh --native_width 640 --native_height 400     # 手动控制 native 分辨率
 bash run_sync_all.sh --odr 400                                  # 手动控制 IMU 频率
 bash run_sync_all.sh --compressed_enable False                  # 关掉压缩图（省 CPU）
-bash run_sync_all.sh --compressed_scale 0.5                     # 压缩图降至半幅（30fps 部署档）
 bash run_sync_all.sh grid_phase_us:=250                         # 其余 launch 参数仍可透传
 ```
 
@@ -1104,10 +1098,9 @@ combined 帧直发一张 JPEG 压缩图，与原始话题并存：
 | `/camera/rectify/combined/compressed` | `sensor_msgs/msg/CompressedImage` (JPEG) | 1088×2560 全幅 top_bottom |
 
 frame_id 沿用对应流。控制参数：`--compressed_enable`（默认 True）、
-`--compressed_scale`（0.5/1.0，默认 1.0）、`--jpeg_quality`（默认 85）；
-scale 传其它值被节点参数校验拒绝并回落 0.5（打 WARN 日志）。
+`--jpeg_quality`（默认 85）；压缩图恒为全幅（NV12 直喂快路径，无降采样）。
 
-## 7.2 实现：NV12 → JPEG 的两条路径
+## 7.2 实现：NV12 → JPEG 直喂路径
 
 **异步线程模型（关键边界）**——同步编码会把单线程 executor 饿死（实测 raw 掉到
 12Hz、IMU 掉到 6.6Hz）。落法：
@@ -1119,18 +1112,15 @@ scale 传其它值被节点参数校验拒绝并回落 0.5（打 WARN 日志）�
   共用一个 handle 时 A 线程的 jmp_buf 被 B 覆盖，出错 longjmp 进失效栈帧 → glibc
   直接 abort（板端实测 `*** longjmp causes uninitialized stack frame ***`，exit -6）。
   独立 handle 根治。析构先 notify+join 全部线程再 release_stream/tjDestroy
-- 参数 `compressed_scale`/`jpeg_quality` 在每个 combined 帧上即时生效
+- 参数 `jpeg_quality` 在每个 combined 帧上即时生效
 
-**scale=1.0（sync 部署默认）——NV12 平面直喂**：
+**NV12 平面直喂（唯一路径，恒全幅）**：
 
 1. 把 NV12 交织的 UV 区剥离成独立 U/V 平面（各 w/2 × h/2，步长 w/2）——纯内存搬移；
 2. `tjCompressFromYUVPlanes(handle, {Y, U, V}, w, {w, w/2, w/2}, h, TJSAMP_420,
    quality, TJFLAG_FASTDCT)`——turbojpeg 直接吃 YUV 平面，**整体跳过 BGR 转换**。
    板端实测单帧 52–80ms、677–839KB（旧 BGR 管线的 0.5 半幅≈35ms、全幅 118–142ms，
    快路径全幅只比旧半幅贵约一倍，才让 10Hz 网格装得下）。
-
-**scale=0.5（30fps 部署档）**——2×2 箱式 BGR 降采样 + `tjCompress2`，544×1280
-约 35ms。`run_dstereo_cam.sh`（30fps）默认 `compressed_enable=False` 不变，需要时显式开。
 
 ## 7.3 测试结果（37 板，2026-12-29）
 
