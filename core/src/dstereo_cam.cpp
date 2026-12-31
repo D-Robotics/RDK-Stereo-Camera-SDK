@@ -27,6 +27,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
+#include <sched.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -199,6 +201,13 @@ static void latch_state(dsc_device_t *dev, Status st)
 
 static void imu_thread_func(dsc_device_t *dev)
 {
+    // SCHED_FIFO 50: 100 kHz I2C polling runs near capacity; preemption
+    // shows as 15-30 ms late samples.
+    // SCHED_FIFO 50：100 kHz I2C 轮询接近满负荷，被抢占几毫秒就是 15~30 ms 晚到。
+    sched_param sp{};
+    sp.sched_priority = 50;
+    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+
     const double accel_scale = (double)dev->accel_fsr_g * 9.80665 / 32768.0;
     const double gyro_scale  = (double)dev->gyro_fsr_dps * 3.14159265358979323846 / 180.0 / 32768.0;
 

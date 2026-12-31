@@ -16,6 +16,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
+#include <sched.h>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -849,6 +851,14 @@ void DstereoCamNode::start()
 
 void DstereoCamNode::stream_loop(bool frames)
 {
+  if (!frames) {
+    // SCHED_FIFO 50 for the IMU publish thread: wakeup delay does not
+    // add to the sample's age.
+    // IMU 发布线程用 SCHED_FIFO 50，避免唤醒延迟加到样本年龄上。
+    sched_param sp{};
+    sp.sched_priority = 50;
+    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+  }
   const auto wait = frames ? dsc_wait_frames : dsc_wait_imu;
   const char * name = frames ? "frame" : "IMU";
   while (running_.load()) {
