@@ -53,7 +53,11 @@ private:
 
 class TimestampTracker {
 public:
-    explicit TimestampTracker(uint32_t master_cycle_ns);
+    // master_cycle_ns is the frame period. sample_period_ns is the interval
+    // between two IMU samples, 1e9 / odr: the IMU time base is built on it.
+    // master_cycle_ns 为帧周期。sample_period_ns 为相邻两个 IMU 采样的间隔，即 1e9 / odr：
+    // IMU 时间基准建立在它之上。
+    explicit TimestampTracker(uint32_t master_cycle_ns, uint32_t sample_period_ns);
 
     // copying disabled
     // 禁止拷贝。
@@ -80,12 +84,13 @@ private:
         uint64_t first_trig_fsync_dt_ns = UINT64_MAX; // the first dt 第一个 dt。
 
         uint32_t sample_count = 0;                    // slave clock sample count, used for the PTP computation slave 时钟数量统计，用于 PTP 计算
-        uint32_t fsync_count = 0;                     // slave clock FSYNC count, used for the PTP computation slave 时钟数量统计，用于 PTP 计算。
 
         uint32_t period_ns = 0;                       // slave clock period, updated in real time slave 时钟周期，实时更新。
     };
 
     uint32_t master_cycle_ns_;
+    // The IMU sample interval the sensor was configured for.
+    uint32_t sample_period_ns_;
     MasterState master_;
     SlaveState slave_;
 

@@ -14,8 +14,9 @@
 namespace dsc {
 namespace base {
 
-TimestampTracker::TimestampTracker(uint32_t master_cycle_ns)
+TimestampTracker::TimestampTracker(uint32_t master_cycle_ns, uint32_t sample_period_ns)
     : master_cycle_ns_(master_cycle_ns),
+      sample_period_ns_(sample_period_ns),
       pi_controller_(0.2, 0.0, 0.0)
 {}
 
@@ -40,7 +41,6 @@ uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsy
 
     ++slave_.sample_count;
 
-    if(is_fsync)++slave_.fsync_count;
 
     // Normal computation only starts from the first fsync after the master clock is valid
     // 主时钟有效后的第一个 fsync 开始才有正常的计算逻辑。
@@ -52,22 +52,28 @@ uint64_t TimestampTracker::get_slave_timestamp(bool is_fsync, uint64_t *trig_fsy
         // Logic under the first fsync
         // 首个 fsync 下的逻辑。
         if(slave_.last_fsync_ts_ns == 0){
-            --slave_.fsync_count;
             --slave_.sample_count;
 
-            // Compute the current timestamp
-            // 计算当前时间戳。
-            uint64_t trigger_ts_ns = master_.first_ts_ns + slave_.fsync_count * master_cycle_ns_;
-            // Correct to the newest master clock phase within one period
-            // 周期内矫正到最新主时钟相位。
-            uint64_t tmp_trigger_ts_ns = master_.last_ts_ns;
-            while(tmp_trigger_ts_ns < trigger_ts_ns - master_cycle_ns_ / 2)tmp_trigger_ts_ns += master_cycle_ns_;
-            while(tmp_trigger_ts_ns > trigger_ts_ns + master_cycle_ns_ / 2)tmp_trigger_ts_ns -= master_cycle_ns_;
-            uint64_t ts_ns = tmp_trigger_ts_ns + *trig_fsync_dt_ns;
+            // The anchor is placed on the IMU's own time: the trigger edge of the first
+            // frame, plus the samples counted since the first sync packet, plus that
+            // packet's offset from its edge. Nothing here assumes a frame period. A
+            // trigger interval that came out longer or shorter holds just that many more
+            // or fewer samples, which is the interval's true length on the IMU; one frame
+            // period per sync packet would displace every stamp that follows.
+            // 锚点按 IMU 自身的时间安放：第一帧的触发沿，加上自首个同步包以来数到的采样数乘以
+            // 采样间隔，再加上首个同步包离其触发沿的偏移。这里不假设帧周期。触发间隔变长或变短时，
+            // 其中恰好多出或少掉相应的采样数，这就是该间隔在 IMU 上的真实长度；若按每个同步包
+            // 一个帧周期计算，之后的每个时间戳都会跟着偏掉。
+            uint64_t ts_ns = master_.first_ts_ns
+                           + static_cast<uint64_t>(slave_.sample_count) * sample_period_ns_
+                           + slave_.first_trig_fsync_dt_ns;
 
-            // Compute the slave period
-            // 计算 slave 周期。
-            slave_.period_ns = (ts_ns - master_.first_ts_ns - slave_.first_trig_fsync_dt_ns) / slave_.sample_count;
+            // The slave period starts from the configured sample interval: dividing one
+            // frame period by the samples of a longer interval would leave the time base
+            // short for the rest of the run. The frames that follow measure the period.
+            // slave 周期从配置的采样间隔起步：用一个帧周期除以更长区间里的采样数，会让时间基准在
+            // 之后的整次运行中都偏短。周期由随后的各个帧实测得到。
+            slave_.period_ns = sample_period_ns_;
 
             // Update the state
             // 更新状态。
